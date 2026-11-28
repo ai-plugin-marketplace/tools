@@ -22,20 +22,25 @@ environment. The workflow requests `id-token: write` to authenticate with npm.
 
 Release artifacts must go through `pnpm build` and `pnpm pack`. Changesets selects the
 unpublished versions and their dist-tags. The release command runs the selected packages'
-prepublish hooks, packs each final artifact once, and verifies the pair before handing either
-tarball to npm. The verifier checks core's bundled CLI name and version against the CLI tarball
-and requires core's runtime and types entry files. Use package versions npm publishes unchanged.
-The verifier rejects versions npm would rewrite, including versions with build identifiers.
+prepublish hooks, then packs and checks the selected tarballs. The verifier requires each
+package's declared runtime, types, and binary files and follows every path in its root exports.
+When core is selected, the verifier also checks its bundled CLI name and version against the
+CLI tarball. Use package versions npm publishes unchanged. The pair verifier rejects versions
+npm would rewrite, including versions with build identifiers.
 
-The release command publishes the verified CLI tarball first and waits for npm to accept it
-before publishing core. If Changesets skips an already-published CLI version, the command
-retrieves that exact version's tarball from the registry and verifies core against it.
-A raw TypeScript build cannot prepare a release. To check the tarballs locally:
+The release command keeps the checked archives in memory and confirms their integrity against
+npm's publish output. npm must accept the CLI before core uploads. If Changesets skips an
+already-published CLI version, the command retrieves and checks that exact version's tarball
+from the registry before uploading core. A CLI-only release packs and checks the CLI archive.
+The release command runs publish and postpublish hooks after the uploads finish.
+
+A raw TypeScript build cannot prepare a release. To pack and verify a local pair:
 
 ```sh
 pnpm build
-pnpm --filter @ai-plugin-marketplace/core pack
-pnpm --filter @ai-plugin-marketplace/cli pack
+pnpm --filter @ai-plugin-marketplace/cli pack --out cli.tgz
+pnpm --filter @ai-plugin-marketplace/core pack --out core.tgz
+node .github/scripts/verify-npm-publish.mjs core.tgz cli.tgz
 ```
 
 A **minor or patch** toolkit release never requires downstream plugin authors to change their
@@ -44,9 +49,9 @@ manifests (architecture spec §9.3). Major releases may require running
 
 ### Known limitations
 
-- Core's release verifier checks the files named by the root `import` and `types` exports.
-  An earlier `default` condition introduced by `publishConfig.exports` can take precedence
-  and point to a missing file even when verification passes.
+- Export conditions are evaluated in package manifest order. A `default` condition introduced
+  before `import` by `publishConfig.exports` can change which file consumers load. The verifier
+  checks that all declared root export files exist in the tarball.
 - When testing local CLI and core tarballs, pnpm can resolve the CLI's core dependency to an
   older registry version even with the local core tarball installed directly. That older core
   can cause `aipm init` to write the core version as the CLI range. Use a pnpm override to

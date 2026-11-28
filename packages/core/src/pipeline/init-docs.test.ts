@@ -95,12 +95,13 @@ describe('init and upgrade documentation', () => {
   );
 
   it.each(['CONTRIBUTING.md', 'RELEASING.md'])(
-    '%s builds and packs the two publishable workspace packages',
+    '%s builds, packs, and verifies the two publishable workspace packages',
     (file) => {
       expect(shellBlocks(read(file)).map(({ commands }) => commands)).toContainEqual([
         'pnpm build',
-        'pnpm --filter @ai-plugin-marketplace/core pack',
-        'pnpm --filter @ai-plugin-marketplace/cli pack',
+        'pnpm --filter @ai-plugin-marketplace/cli pack --out cli.tgz',
+        'pnpm --filter @ai-plugin-marketplace/core pack --out core.tgz',
+        'node .github/scripts/verify-npm-publish.mjs core.tgz cli.tgz',
       ]);
     },
   );

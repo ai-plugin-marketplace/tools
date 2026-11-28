@@ -32,6 +32,7 @@ agent-plugins
 /gemini-extension.json
 /GEMINI.md
 /POWER.md
+/plugin.json
 /mcp.json
 /skills
 /commands

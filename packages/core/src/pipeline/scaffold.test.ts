@@ -159,10 +159,10 @@ describe('runScaffold', () => {
       '.claude-plugin/plugin.json',
       '.codex-plugin/plugin.json',
       '.cursor-plugin/plugin.json',
-      '.plugin/plugin.json',
+      // Open Plugins and Kiro: root `plugin.json` (Agent Plugins 1.0.0 §5.1).
+      'plugin.json',
       'gemini-extension.json',
       'GEMINI.md',
-      'POWER.md',
     ]) {
       expect(fs.existsSync(path.join(pluginDir, rel)), `expected ${rel}`).toBe(true);
     }
@@ -358,7 +358,7 @@ describe('runCheckSupport', () => {
     const report = await runCheckSupport(pluginDir);
 
     expect(report.declared).toStrictEqual(['claude', 'kiro']);
-    expect(report.missingArtifacts).toStrictEqual([{ target: 'kiro', missing: ['POWER.md'] }]);
+    expect(report.missingArtifacts).toStrictEqual([{ target: 'kiro', missing: ['plugin.json'] }]);
   });
 
   it('suggests undeclared targets with the files the author would need', async () => {
@@ -371,7 +371,7 @@ describe('runCheckSupport', () => {
     expect(byTarget.get('codex')).toStrictEqual(['.codex-plugin/plugin.json']);
     expect(byTarget.get('cursor')).toStrictEqual(['.cursor-plugin/plugin.json']);
     expect(byTarget.get('gemini')).toStrictEqual(['gemini-extension.json']);
-    expect(byTarget.get('kiro')).toStrictEqual(['POWER.md']);
+    expect(byTarget.get('kiro')).toStrictEqual(['plugin.json']);
     // Vercel's requirement is a directory-scan rule rendered as a guidance path.
     expect(byTarget.get('vercel')).toStrictEqual(['skills/<skill-name>/SKILL.md']);
     // Claude is declared, so it must not be suggested.

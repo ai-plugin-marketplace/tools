@@ -28,18 +28,20 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { scaffoldClaudeFiles } from '../targets/claude/scaffold.js';
-import { scaffoldCodexFiles } from '../targets/codex/scaffold.js';
-import { scaffoldCursorFiles } from '../targets/cursor/scaffold.js';
-import { scaffoldGeminiFiles } from '../targets/gemini/scaffold.js';
-import { scaffoldKiroFiles } from '../targets/kiro/scaffold.js';
-import { scaffoldOpenPluginsFiles } from '../targets/open-plugins/scaffold.js';
-import { scaffoldVercelFiles } from '../targets/vercel/scaffold.js';
-import type { ScaffoldedFile, TargetScaffoldOptions } from '../targets/scaffold-kit.js';
-import { INITIAL_PLUGIN_VERSION } from '../targets/scaffold-kit.js';
+import {
+  INITIAL_PLUGIN_VERSION,
+  scaffoldClaudeFiles,
+  scaffoldCodexFiles,
+  scaffoldCursorFiles,
+  scaffoldGeminiFiles,
+  scaffoldKiroFiles,
+  scaffoldOpenPluginsFiles,
+  scaffoldVercelFiles,
+} from '@ai-plugin-marketplace/normalizer';
+import type { ScaffoldedFile, TargetScaffoldOptions } from '@ai-plugin-marketplace/normalizer';
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
 import type { AddTargetOutcome, ScaffoldOptions, SupportReport, TargetId } from './types.js';
-import { TARGET_MIN_REQUIRED } from './validate.js';
+import { TARGET_MIN_REQUIRED, hasMinRequiredArtifact } from './validate.js';
 
 // ---------------------------------------------------------------------------
 // Per-target scaffold dispatch
@@ -395,7 +397,7 @@ export async function runScaffold(
   }
 
   fs.mkdirSync(pluginDir, { recursive: true });
-  for (const file of files) {
+  for (const file of mergeSharedScaffoldFiles(files)) {
     writeFileEnsuringDir(path.join(pluginDir, file.path), file.content);
   }
 
@@ -404,6 +406,32 @@ export async function runScaffold(
   registerPluginInMarketplaces(path.dirname(pluginsDir), pluginDir, targets);
 
   return Promise.resolve();
+}
+
+/**
+ * Combine scaffolded files that two targets both write. Kiro and Open Plugins both scaffold the
+ * root `plugin.json` (the Agent Plugins manifest), and Kiro requires fields Open Plugins leaves
+ * optional, so the JSON objects are merged: the first writer's fields stay as written and later
+ * writers add the fields it lacks. Any other repeated path is a toolkit bug.
+ */
+function mergeSharedScaffoldFiles(files: readonly ScaffoldedFile[]): ScaffoldedFile[] {
+  const byPath = new Map<string, ScaffoldedFile>();
+  for (const file of files) {
+    const earlier = byPath.get(file.path);
+    if (earlier === undefined) {
+      byPath.set(file.path, file);
+      continue;
+    }
+    if (!file.path.endsWith('.json')) {
+      throw new Error(`Two targets scaffold ${file.path}; this is a toolkit bug.`);
+    }
+    const merged = {
+      ...(JSON.parse(file.content) as Record<string, unknown>),
+      ...(JSON.parse(earlier.content) as Record<string, unknown>),
+    };
+    byPath.set(file.path, { path: file.path, content: `${JSON.stringify(merged, null, 2)}\n` });
+  }
+  return [...byPath.values()];
 }
 
 // ---------------------------------------------------------------------------
@@ -580,7 +608,9 @@ function missingMinRequired(pluginDir: string, target: TargetId): string[] {
   if (target === 'vercel') {
     return hasAnyVercelSkill(pluginDir) ? [] : ['skills/<skill-name>/SKILL.md'];
   }
-  return TARGET_MIN_REQUIRED[target].filter((rel) => !fs.existsSync(path.join(pluginDir, rel)));
+  return TARGET_MIN_REQUIRED[target].filter(
+    (rel) => !hasMinRequiredArtifact(pluginDir, target, rel),
+  );
 }
 
 /** The concrete files an author would write to add `target` (mirrors `missingMinRequired`). */

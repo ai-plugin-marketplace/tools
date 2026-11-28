@@ -3,9 +3,8 @@
  *
  * `runBuild` loads each plugin's envelope, dispatches to the per-target build steps, writes the
  * generated artifacts, and (per §5.4) runs validation before returning. The pipeline holds no
- * target-specific transformation logic — it dispatches to the per-target internal modules under
- * `targets/<id>/` (§7.2). Cross-target imports between `targets/<X>` and `targets/<Y>` are
- * forbidden, but the pipeline is permitted to orchestrate all of them.
+ * target-specific transformation logic — it dispatches to the per-target functions exported by
+ * `@ai-plugin-marketplace/normalizer` (§7.2) and orchestrates all of them.
  *
  * **Sentinel scope (§4.3).** Only the in-plugin-dir generated hook files carry a sentinel:
  * `hooks/cursor.json` inline as a `_generated` JSON field, and `hooks/hooks.json` (Claude) in a
@@ -23,20 +22,20 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
-import { PAYLOAD_ADAPTER_FILENAME, PAYLOAD_ADAPTER_SOURCE } from '../hooks/payload-adapter.js';
 import {
   CLAUDE_HOOKS_FILENAME,
   CLAUDE_HOOKS_SOURCES,
-  parseClaudeHooksYaml,
-  serializeClaudeHooksJson,
-} from '../targets/claude/transform.js';
-import {
+  CURSOR_SHIM_FILENAME,
+  CURSOR_SHIM_RUNNER_SOURCE,
+  PAYLOAD_ADAPTER_FILENAME,
+  PAYLOAD_ADAPTER_SOURCE,
+  bundleGeminiPlugin,
+  bundleKiroPlugin,
   convertClaudeHooksYamlToCursorJson,
   cursorDocHasGatingHook,
-} from '../targets/cursor/transform.js';
-import { CURSOR_SHIM_FILENAME, CURSOR_SHIM_RUNNER_SOURCE } from '../targets/cursor/shim-runner.js';
-import { bundleGeminiPlugin } from '../targets/gemini/bundle.js';
-import { bundleKiroPlugin } from '../targets/kiro/bundle.js';
+  parseClaudeHooksYaml,
+  serializeClaudeHooksJson,
+} from '@ai-plugin-marketplace/normalizer';
 
 import type { AipmWorkspace } from '../config.js';
 

@@ -14,13 +14,16 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { defineConfig } from '../config.js';
 import type { AipmConfigInput } from '../config.js';
-import { validateClaudePlugin } from '../targets/claude/validate.js';
-import { validateCodexPlugin } from '../targets/codex/validate.js';
-import { validateCursorPlugin } from '../targets/cursor/validate.js';
-import { validateGeminiPlugin } from '../targets/gemini/validate.js';
-import { validateKiroPlugin } from '../targets/kiro/validate.js';
-import { validateOpenPluginsPlugin } from '../targets/open-plugins/validate.js';
-import { validateVercelPlugin } from '../targets/vercel/validate.js';
+import {
+  CLAUDE_HOOKS_SOURCES,
+  validateClaudePlugin,
+  validateCodexPlugin,
+  validateCursorPlugin,
+  validateGeminiPlugin,
+  validateKiroPlugin,
+  validateOpenPluginsPlugin,
+  validateVercelPlugin,
+} from '@ai-plugin-marketplace/normalizer';
 import {
   collectFilesRelative,
   collectRegistryPlugins,
@@ -50,8 +53,7 @@ import {
 import type { ConfigCache } from './load-config.js';
 import type { AipmWorkspace } from '../config.js';
 import type { Finding, TargetId, ValidateOptions, ValidationResult } from './types.js';
-import { isToolkitSentinelFor, withoutGeneratorVersion } from './sentinel.js';
-import { CLAUDE_HOOKS_SOURCES } from '../targets/claude/transform.js';
+import { isToolkitSentinelFor, sidecarPath, withoutGeneratorVersion } from './sentinel.js';
 import { createRuleContext } from '../lint/context.js';
 import { diagnosticToFinding } from '../lint/diagnostic.js';
 import {
@@ -89,22 +91,45 @@ const TARGET_OWNED_ARTIFACTS: Record<TargetId, string[]> = {
   codex: ['.codex-plugin/plugin.json', '.codex-plugin'],
   cursor: ['.cursor-plugin/plugin.json', '.cursor-plugin'],
   gemini: ['gemini-extension.json', 'GEMINI.md'],
-  kiro: ['POWER.md', 'mcp.json'],
-  'open-plugins': ['.plugin/plugin.json', '.plugin'],
+  kiro: ['POWER.md'],
+  // Root `plugin.json` is read by both Kiro and Open Plugins, so it is a shared artifact below.
+  'open-plugins': [],
   vercel: [],
 };
 
 /**
  * Shared artifacts that require at least one of the listed targets in the envelope.
  * `.mcp.json` is the Claude/Cursor/Codex MCP config format, shared between those targets.
- * `hooks/hooks.json` is the hooks file those hosts read by default.
+ * `hooks/hooks.json` is the hooks file Claude Code, Codex and Open Plugins read by default.
+ * Root `plugin.json` and `mcp.json` are read by both Kiro and Open Plugins (Agent Plugins 1.0.0
+ * §5.2, §7.2), so neither target owns them exclusively.
+ * @see https://agent-plugins.org/specification.md
  */
 const SHARED_ARTIFACTS: { file: string; anyOf: TargetId[] }[] = [
-  { file: '.mcp.json', anyOf: ['claude', 'codex', 'cursor', 'open-plugins'] },
+  { file: '.mcp.json', anyOf: ['claude', 'codex', 'cursor'] },
+  { file: 'mcp.json', anyOf: ['kiro', 'open-plugins'] },
+  // The Agent Plugins manifest: Open Plugins' manifest and Kiro's current power format.
+  { file: 'plugin.json', anyOf: ['kiro', 'open-plugins'] },
   // The native default hooks file for Claude Code, Codex and Open Plugins. Its toolkit-generated
   // form is marked by the Claude-owned `hooks/hooks.json.generated` sidecar.
   { file: 'hooks/hooks.json', anyOf: ['claude', 'codex', 'open-plugins'] },
 ];
+
+/**
+ * The `$schema` identifiers Agent Plugins 1.0.0 requires on the root `plugin.json` (§5.2) and the
+ * root `mcp.json` (§7.2). They appear in migration hints for plugins still on the pre-1.0 layout.
+ * @see https://github.com/agentplugins/agent-plugins-spec/blob/v1.0.0/spec/1.0.0.md
+ */
+const AGENT_PLUGINS_MANIFEST_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
+const AGENT_PLUGINS_MCP_SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
+
+/**
+ * The pre-1.0 Open Plugins metadata directory. Agent Plugins 1.0.0 has no such directory and no
+ * target reads it, so its presence only means a plugin has not finished migrating to root
+ * `plugin.json`.
+ */
+const LEGACY_OPEN_PLUGINS_DIR = '.plugin';
+const LEGACY_OPEN_PLUGINS_MANIFEST = '.plugin/plugin.json';
 
 /**
  * Minimum required artifacts for each target. Missing any of these when the target is
@@ -116,10 +141,32 @@ export const TARGET_MIN_REQUIRED: Record<TargetId, string[]> = {
   codex: ['.codex-plugin/plugin.json'],
   cursor: ['.cursor-plugin/plugin.json'],
   gemini: ['gemini-extension.json'],
-  kiro: ['POWER.md'],
-  'open-plugins': ['.plugin/plugin.json'],
+  kiro: ['plugin.json'],
+  'open-plugins': ['plugin.json'],
   vercel: [],
 };
+
+/**
+ * Legacy files that satisfy a minimum required artifact in its place. Kiro still reads a power
+ * written as `POWER.md`; the normalizer warns that it is the legacy format.
+ */
+const MIN_REQUIRED_LEGACY: Partial<Record<TargetId, Record<string, string>>> = {
+  kiro: { 'plugin.json': 'POWER.md' },
+};
+
+/**
+ * Whether `artifact`, a minimum required artifact of `target`, is present in `pluginDir`, either
+ * itself or as the legacy file that stands in for it.
+ */
+export function hasMinRequiredArtifact(
+  pluginDir: string,
+  target: TargetId,
+  artifact: string,
+): boolean {
+  if (fs.existsSync(path.join(pluginDir, artifact))) return true;
+  const legacy = MIN_REQUIRED_LEGACY[target]?.[artifact];
+  return legacy !== undefined && fs.existsSync(path.join(pluginDir, legacy));
+}
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -500,7 +547,8 @@ export function validateEnvelopeShape(rawConfig: unknown, pluginName: string): F
  * For each target in the envelope: verify the plugin provides the minimum required artifacts.
  * For each target NOT in the envelope: verify no target-specific artifacts exist for it.
  *
- * Emits `envelope-adherence` findings.
+ * Emits `envelope-adherence` findings: hard for a missing or out-of-envelope artifact, soft for a
+ * leftover pre-1.0 `.plugin/` directory that no target reads.
  */
 export function validateEnvelopeAdherence(
   pluginDir: string,
@@ -540,7 +588,7 @@ export function validateEnvelopeAdherence(
           'envelope-adherence',
           pluginName,
           `Artifact '${file}' exists but none of [${anyOf.join(', ')}] is in the support envelope.`,
-          `Remove '${file}' or add at least one of [${anyOf.join(', ')}] to the targets array in aipm.config.ts.`,
+          sharedArtifactHint(pluginDir, file, anyOf, envelopeSet),
         ),
       );
     }
@@ -576,17 +624,24 @@ export function validateEnvelopeAdherence(
   }
 
   // Check minimum required artifacts for targets IN the envelope
+  let legacyManifestMoveHinted = false;
   for (const target of envelope) {
     const required = TARGET_MIN_REQUIRED[target];
     for (const artifact of required) {
-      const full = path.join(pluginDir, artifact);
-      if (!fs.existsSync(full)) {
+      if (!hasMinRequiredArtifact(pluginDir, target, artifact)) {
+        const movesLegacyManifest =
+          target === 'open-plugins' &&
+          artifact === 'plugin.json' &&
+          fs.existsSync(path.join(pluginDir, LEGACY_OPEN_PLUGINS_MANIFEST));
+        if (movesLegacyManifest) legacyManifestMoveHinted = true;
         findings.push(
           hard(
             'envelope-adherence',
             pluginName,
             `Target '${target}' is in the support envelope but required artifact '${artifact}' is missing.`,
-            `Create '${artifact}' to satisfy the '${target}' target.`,
+            movesLegacyManifest
+              ? `Move '${LEGACY_OPEN_PLUGINS_MANIFEST}' to 'plugin.json', replace 'schemaVersion' with "$schema": "${AGENT_PLUGINS_MANIFEST_SCHEMA}", and delete the empty '${LEGACY_OPEN_PLUGINS_DIR}/' directory.`
+              : `Create '${artifact}' to satisfy the '${target}' target.`,
           ),
         );
       }
@@ -625,7 +680,87 @@ export function validateEnvelopeAdherence(
     }
   }
 
+  // A leftover pre-1.0 `.plugin/` directory is read by no target. It is advice rather than a
+  // failure, and it is skipped when the missing-manifest finding above already says to move it.
+  if (!legacyManifestMoveHinted && fs.existsSync(path.join(pluginDir, LEGACY_OPEN_PLUGINS_DIR))) {
+    findings.push({
+      severity: 'soft',
+      code: 'envelope-adherence',
+      plugin: pluginName,
+      message: `Directory '${LEGACY_OPEN_PLUGINS_DIR}/' is the pre-1.0 Open Plugins metadata location, which no target reads.`,
+      hint: `Delete '${LEGACY_OPEN_PLUGINS_DIR}/'. The Open Plugins manifest is the plugin root's 'plugin.json' (Agent Plugins 1.0.0).`,
+    });
+  }
+
   return findings;
+}
+
+/**
+ * The remediation hint for a shared artifact that no target in the envelope reads. The generic
+ * hint (remove the file or add a reading target) is wrong for one case: an `open-plugins` plugin
+ * still carrying `.mcp.json` from the pre-1.0 layout, whose MCP configuration belongs in root
+ * `mcp.json` instead (Agent Plugins 1.0.0 §7.2). That case gets a move hint, unless `mcp.json`
+ * already exists, in which case `.mcp.json` is simply redundant.
+ */
+function sharedArtifactHint(
+  pluginDir: string,
+  file: string,
+  anyOf: readonly TargetId[],
+  envelopeSet: ReadonlySet<TargetId>,
+): string {
+  if (
+    file === '.mcp.json' &&
+    envelopeSet.has('open-plugins') &&
+    !fs.existsSync(path.join(pluginDir, 'mcp.json'))
+  ) {
+    return `Open Plugins hosts read MCP configuration only from the plugin root's 'mcp.json'. Move '.mcp.json' to 'mcp.json', add "$schema": "${AGENT_PLUGINS_MCP_SCHEMA}", and give each server a 'type' (for example "stdio"), or add at least one of [${anyOf.join(', ')}] to the targets array in aipm.config.ts.`;
+  }
+  return `Remove '${file}' or add at least one of [${anyOf.join(', ')}] to the targets array in aipm.config.ts.`;
+}
+
+/** Name mismatch between a root `plugin.json` (Open Plugins, or a Kiro power) and its directory. */
+function rootManifestNameFindings(pluginDir: string, expectedName: string): Finding[] {
+  const manifestPath = path.join(pluginDir, 'plugin.json');
+  if (!fs.existsSync(manifestPath)) return [];
+  const manifest = tryReadJson(manifestPath);
+  const parsed = z.object({ name: z.string().optional() }).loose().safeParse(manifest);
+  if (!parsed.success || parsed.data.name === undefined || parsed.data.name === expectedName) {
+    return [];
+  }
+  return [
+    hard(
+      'name-consistency',
+      expectedName,
+      `Root 'plugin.json' has name '${parsed.data.name}' but plugin directory is '${expectedName}'.`,
+    ),
+  ];
+}
+
+/** Version mismatch between a root `plugin.json` (Open Plugins, or a Kiro power) and the config. */
+function rootManifestVersionFindings(
+  pluginDir: string,
+  pluginName: string,
+  expectedVersion: string,
+): Finding[] {
+  const manifestPath = path.join(pluginDir, 'plugin.json');
+  if (!fs.existsSync(manifestPath)) return [];
+  const manifest = tryReadJson(manifestPath);
+  const parsed = z.object({ version: z.string().optional() }).loose().safeParse(manifest);
+  if (
+    !parsed.success ||
+    parsed.data.version === undefined ||
+    parsed.data.version === expectedVersion
+  ) {
+    return [];
+  }
+  return [
+    hard(
+      'version-consistency',
+      pluginName,
+      `Root 'plugin.json' has version '${parsed.data.version}' but aipm.config.ts declares version '${expectedVersion}'.`,
+      `Bump the manifest's version to match aipm.config.ts, which is the source of truth for the plugin's version.`,
+    ),
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +852,14 @@ export function validateNameConsistency(
         break;
       }
       case 'kiro': {
+        // A root `plugin.json` is the power's manifest when present; the open-plugins case checks
+        // it, so it is checked here only when that target is not also declared.
+        if (fs.existsSync(path.join(pluginDir, 'plugin.json'))) {
+          if (!envelope.includes('open-plugins')) {
+            findings.push(...rootManifestNameFindings(pluginDir, expectedName));
+          }
+          break;
+        }
         const powerMdPath = path.join(pluginDir, 'POWER.md');
         if (!fs.existsSync(powerMdPath)) break;
         const fm = tryParseFrontmatter(powerMdPath);
@@ -734,20 +877,7 @@ export function validateNameConsistency(
         break;
       }
       case 'open-plugins': {
-        const manifestPath = path.join(pluginDir, '.plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
-        const parsed = z.object({ name: z.string().optional() }).loose().safeParse(manifest);
-        if (!parsed.success || parsed.data.name === undefined) break;
-        if (parsed.data.name !== expectedName) {
-          findings.push(
-            hard(
-              'name-consistency',
-              expectedName,
-              `'.plugin/plugin.json' has name '${parsed.data.name}' but plugin directory is '${expectedName}'.`,
-            ),
-          );
-        }
+        findings.push(...rootManifestNameFindings(pluginDir, expectedName));
         break;
       }
       case 'vercel': {
@@ -863,6 +993,13 @@ export async function validateVersionConsistency(
         break;
       }
       case 'kiro': {
+        // As for names: a root `plugin.json` is checked here only without the open-plugins target.
+        if (fs.existsSync(path.join(pluginDir, 'plugin.json'))) {
+          if (!envelope.includes('open-plugins')) {
+            findings.push(...rootManifestVersionFindings(pluginDir, pluginName, expectedVersion));
+          }
+          break;
+        }
         const powerMdPath = path.join(pluginDir, 'POWER.md');
         if (!fs.existsSync(powerMdPath)) break;
         const fm = tryParseFrontmatter(powerMdPath);
@@ -881,21 +1018,7 @@ export async function validateVersionConsistency(
         break;
       }
       case 'open-plugins': {
-        const manifestPath = path.join(pluginDir, '.plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
-        const parsed = z.object({ version: z.string().optional() }).loose().safeParse(manifest);
-        if (!parsed.success || parsed.data.version === undefined) break;
-        if (parsed.data.version !== expectedVersion) {
-          findings.push(
-            hard(
-              'version-consistency',
-              pluginName,
-              `'.plugin/plugin.json' has version '${parsed.data.version}' but aipm.config.ts declares version '${expectedVersion}'.`,
-              `Bump the manifest's version to match aipm.config.ts, which is the source of truth for the plugin's version.`,
-            ),
-          );
-        }
+        findings.push(...rootManifestVersionFindings(pluginDir, pluginName, expectedVersion));
         break;
       }
       case 'vercel': {
@@ -1174,8 +1297,21 @@ export function validateCrossTarget(
  * target's `validate.ts` entry point and returns its findings (mostly `schema-invalid`). The
  * orchestrator dispatches only for targets in the envelope.
  */
+/**
+ * Whether the Claude hooks file at `hooksPath` has a `.generated` sidecar this toolkit wrote. The
+ * normalizer asks, because only the build knows which `hooks/hooks.json` it generated (§4.3).
+ */
+function isGeneratedClaudeHooksFile(hooksPath: string): boolean {
+  const sidecar = sidecarPath(hooksPath);
+  return (
+    fs.statSync(sidecar, { throwIfNoEntry: false })?.isFile() === true &&
+    isToolkitSentinelFor(fs.readFileSync(sidecar, 'utf-8'), 'sidecar', CLAUDE_HOOKS_SOURCES)
+  );
+}
+
 const TARGET_VALIDATORS: Record<TargetId, (pluginDir: string) => Finding[]> = {
-  claude: validateClaudePlugin,
+  claude: (pluginDir) =>
+    validateClaudePlugin(pluginDir, { isGeneratedHooksFile: isGeneratedClaudeHooksFile }),
   codex: validateCodexPlugin,
   cursor: validateCursorPlugin,
   gemini: validateGeminiPlugin,

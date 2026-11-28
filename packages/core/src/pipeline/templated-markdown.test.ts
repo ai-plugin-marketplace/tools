@@ -87,7 +87,7 @@ describe('templated Markdown outputs never contain literal backslash-backtick by
     }
   });
 
-  it('aipm scaffold: every target Markdown output (incl. POWER.md) emits real backtick bytes (issue #93 AC1/AC2)', async () => {
+  it('aipm scaffold: every target Markdown output emits real backtick bytes (issue #93 AC1/AC2)', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'templated-md-scaffold-test-'));
     try {
       const pluginsDir = path.join(tmpDir, 'plugins');
@@ -95,37 +95,13 @@ describe('templated Markdown outputs never contain literal backslash-backtick by
 
       const pluginDir = path.join(pluginsDir, 'my-plugin');
       const mdFiles = collectMarkdownFiles(pluginDir);
-      // Every target that scaffolds Markdown is exercised, including Kiro's POWER.md.
-      expect(mdFiles).toContain('POWER.md');
+      // Every target that scaffolds Markdown is exercised. Kiro now scaffolds a plugin.json
+      // rather than the legacy POWER.md, so it contributes no Markdown here.
       expect(mdFiles).toContain('README.md');
       expect(mdFiles.length).toBeGreaterThan(0);
       for (const rel of mdFiles) {
         expectNoLiteralBackslashBacktick(path.join(pluginDir, rel));
       }
-
-      // Spot-check: POWER.md's "Related Files" bullet renders a real backtick-quoted code span.
-      const powerMd = fs.readFileSync(path.join(pluginDir, 'POWER.md'), 'utf-8');
-      expect(powerMd).toContain('`steering/`');
-      expect(powerMd).not.toContain('\\`');
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true });
-    }
-  });
-
-  it("POWER.md's steering/ reference no longer reads as an existing sibling file (issue #93 AC3)", async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'templated-md-power-steering-test-'));
-    try {
-      const pluginsDir = path.join(tmpDir, 'plugins');
-      await runScaffold('my-plugin', pluginsDir, { targets: ['kiro'] });
-
-      const pluginDir = path.join(pluginsDir, 'my-plugin');
-      const powerMd = fs.readFileSync(path.join(pluginDir, 'POWER.md'), 'utf-8');
-
-      // A freshly-scaffolded plugin has no `steering/` directory yet — Kiro's only contributed
-      // file is POWER.md. The "Related Files" bullet must not present `steering/` as an existing
-      // related file; it should be clearly marked optional/hand-authored.
-      expect(fs.existsSync(path.join(pluginDir, 'steering'))).toBe(false);
-      expect(powerMd).toMatch(/`steering\/`\s*\(optional/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true });
     }

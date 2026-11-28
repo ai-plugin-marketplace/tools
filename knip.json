@@ -5,7 +5,7 @@
   "ignore": ["agent-plugins/**", "aipm.repo.ts", "aipm.workspace.ts"],
   "workspaces": {
     ".": {
-      "entry": [".github/scripts/verify-npm-publish.mjs"]
+      "entry": [".github/scripts/plan-npm-publish.mjs"]
     },
     "packages/core": {
       "entry": ["src/**/*.test.ts"],

@@ -20,14 +20,17 @@ environment. The workflow requests `id-token: write` to authenticate with npm.
    package versions. Maintainers can also run the workflow manually from the **Release** workflow
    page in GitHub Actions.
 
-Release artifacts must go through `pnpm build` and `pnpm pack`. The release workflow runs the
-workspace build and packs a CLI reference tarball. Changesets publishes through pnpm with
-lifecycle scripts enabled. The release workflow also verifies the tarballs pnpm hands to npm.
-It checks core's bundled CLI name and version against the CLI reference, requires core's runtime
-and types files, and checks the CLI tarball's identity against the same reference. Use package
-versions npm publishes unchanged. The verifier rejects versions npm would rewrite, including
-versions with build identifiers. A raw TypeScript build cannot prepare a release. To check the
-tarballs locally:
+Release artifacts must go through `pnpm build` and `pnpm pack`. Changesets selects the
+unpublished versions and their dist-tags. The release command runs the selected packages'
+prepublish hooks, packs each final artifact once, and verifies the pair before handing either
+tarball to npm. The verifier checks core's bundled CLI name and version against the CLI tarball
+and requires core's runtime and types entry files. Use package versions npm publishes unchanged.
+The verifier rejects versions npm would rewrite, including versions with build identifiers.
+
+The release command publishes the verified CLI tarball first and waits for npm to accept it
+before publishing core. If Changesets skips an already-published CLI version, the command
+retrieves that exact version's tarball from the registry and verifies core against it.
+A raw TypeScript build cannot prepare a release. To check the tarballs locally:
 
 ```sh
 pnpm build
@@ -38,6 +41,16 @@ pnpm --filter @ai-plugin-marketplace/cli pack
 A **minor or patch** toolkit release never requires downstream plugin authors to change their
 manifests (architecture spec §9.3). Major releases may require running
 `pnpm exec aipm migrate` before `pnpm exec aipm build` (migration is a no-op today).
+
+### Known limitations
+
+- Core's release verifier checks the files named by the root `import` and `types` exports.
+  An earlier `default` condition introduced by `publishConfig.exports` can take precedence
+  and point to a missing file even when verification passes.
+- When testing local CLI and core tarballs, pnpm can resolve the CLI's core dependency to an
+  older registry version even with the local core tarball installed directly. That older core
+  can cause `aipm init` to write the core version as the CLI range. Use a pnpm override to
+  point the CLI's core dependency at the matching local core tarball when testing the pair.
 
 ## How downstream consumes this
 

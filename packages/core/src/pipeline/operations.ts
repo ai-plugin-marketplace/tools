@@ -68,6 +68,10 @@ export function validate(targetPath: string, opts?: ValidateOptions): Promise<Va
  * verified CLI release metadata and the installed core version. Returns an {@link InitOutcome}
  * flagging an ancestor `pnpm-workspace.yaml`, if present.
  *
+ * @remarks
+ * Use a valid SemVer base version for `opts.cliVersion`. Loose normalization of malformed
+ * ranges can produce a range ending in an archive suffix that npm interprets as a local file.
+ *
  * @throws If the CLI range cannot be verified or the target path is occupied.
  *
  * @public

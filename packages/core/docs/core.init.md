@@ -70,3 +70,7 @@ Promise&lt;[InitOutcome](./core.initoutcome.md)<!-- -->&gt;
 
 If the CLI range cannot be verified or the target path is occupied.
 
+## Remarks
+
+Use a valid SemVer base version for `opts.cliVersion`<!-- -->. Loose normalization of malformed ranges can produce a range ending in an archive suffix that npm interprets as a local file.
+

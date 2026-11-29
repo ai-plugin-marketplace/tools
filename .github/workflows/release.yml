@@ -9,7 +9,6 @@ concurrency: ${{ github.workflow }}-${{ github.ref }}
 
 env:
   HUSKY: 0 # changesets may commit during versioning; skip hooks in CI
-  npm_config_ignore_scripts: 'false'
 
 permissions:
   contents: write

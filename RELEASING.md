@@ -20,19 +20,19 @@ environment. The workflow requests `id-token: write` to authenticate with npm.
    package versions. Maintainers can also run the workflow manually from the **Release** workflow
    page in GitHub Actions.
 
-Release artifacts must go through `pnpm build` and `pnpm pack`. Changesets selects the
-unpublished versions and their dist-tags. The release command runs the selected packages'
-prepublish hooks, then packs and checks the selected tarballs. The verifier requires each
-package's declared runtime, types, and binary files and follows every path in its root exports.
-When core is selected, the verifier also checks its bundled CLI name and version against the
-CLI tarball. Use package versions npm publishes unchanged. The pair verifier rejects versions
-npm would rewrite, including versions with build identifiers.
+The release command runs Changesets twice, first for CLI and then for core. Changesets selects
+the unpublished versions and dist-tags, and pnpm runs the publish lifecycle and invokes npm.
+A rerun skips versions already on npm and can finish a core release after CLI has published.
 
-The release command keeps the checked archives in memory and confirms their integrity against
-npm's publish output. npm must accept the CLI before core uploads. If Changesets skips an
-already-published CLI version, the command retrieves and checks that exact version's tarball
-from the registry before uploading core. A CLI-only release packs and checks the CLI archive.
-The release command runs publish and postpublish hooks after the uploads finish.
+Before npm publishes core, the release check downloads the exact CLI version named in the
+packed core metadata from the registry. It checks that CLI tarball with the same verifier
+used for a CLI-only release. The verifier checks package names and versions, requires the
+declared runtime, types, and binary files, and resolves every root export target with Node,
+including targets in nested conditions. Package versions must survive npm publishing unchanged.
+Versions with build identifiers are rejected.
+
+pnpm stages the core tarball on disk. npm reads it after verification, so the check cannot
+guarantee that npm uploads the exact bytes it checked.
 
 A raw TypeScript build cannot prepare a release. To pack and verify a local pair:
 

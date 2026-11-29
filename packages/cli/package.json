@@ -28,6 +28,7 @@
     "check:lint-ts": "eslint src",
     "fix:lint-ts": "eslint src --fix",
     "test": "vitest run",
+    "postpack": "node ../../.github/scripts/check-npm-publish.mjs",
     "clean": "rimraf dist *.tsbuildinfo"
   },
   "dependencies": {

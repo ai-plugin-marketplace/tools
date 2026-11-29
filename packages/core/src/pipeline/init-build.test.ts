@@ -46,6 +46,9 @@ beforeEach(() => {
   ]) {
     cpSync(join(workspace, file), join(checkout, file), { recursive: true });
   }
+  cpSync(join(workspace, '.github/scripts'), join(checkout, '.github/scripts'), {
+    recursive: true,
+  });
   for (const pkg of ['core', 'cli']) {
     const relative = join('packages', pkg);
     cpSync(join(workspace, relative), join(checkout, relative), {
@@ -124,14 +127,15 @@ async function assertPnpm(...args: string[]): Promise<void> {
   expect(status, stdout + stderr).toBe(0);
 }
 
-function readManifest(
-  file: string,
-  directory = checkout,
-): { version: string; devDependencies?: Record<string, string> } {
-  return JSON.parse(readFileSync(join(directory, file), 'utf8')) as {
-    version: string;
-    devDependencies?: Record<string, string>;
-  };
+interface PackageManifest {
+  version: string;
+  devDependencies?: Record<string, string>;
+  scripts?: Record<string, string>;
+  publishConfig?: Record<string, unknown>;
+}
+
+function readManifest(file: string, directory = checkout): PackageManifest {
+  return JSON.parse(readFileSync(join(directory, file), 'utf8')) as PackageManifest;
 }
 
 function assertScaffoldedRelease(dir: string, version: string): void {
@@ -420,8 +424,6 @@ it.skipIf(process.platform === 'win32')(
   'checks both final tarballs before publishing',
   async () => {
     const verifier = '.github/scripts/verify-npm-publish.mjs';
-    mkdirSync(join(checkout, '.github/scripts'), { recursive: true });
-    cpSync(join(workspace, verifier), join(checkout, verifier));
     await assertPnpm('build');
     const cliTarball = join(checkout, 'cli.tgz');
     const coreTarball = join(checkout, 'core.tgz');
@@ -451,9 +453,10 @@ it.skipIf(process.platform === 'win32')(
     const bundledPath = join(checkout, bundledManifest);
     const identity = readManifest(bundledManifest);
     const differentVersion = semver.inc(identity.version, 'major');
+    if (differentVersion === null) throw new Error('Expected a valid CLI release.');
     const cli = join(checkout, cliManifest);
     const cliContents = readFileSync(cli);
-    const releaseWithBuild = '0.8.1-review.0+qa.1';
+    const releaseWithBuild = '0.8.1-rc.0+qa.1';
     writeFileSync(cli, JSON.stringify({ ...readManifest(cliManifest), version: releaseWithBuild }));
     writeFileSync(bundledPath, JSON.stringify({ ...identity, version: releaseWithBuild }));
     await assertPnpm('--filter', cliPackageName, 'pack', '--out', cliTarball);
@@ -481,7 +484,7 @@ it.skipIf(process.platform === 'win32')(
     writeFileSync(bundledPath, JSON.stringify({ ...identity, name: '@example/invalid-cli' }));
     await assertRejected('Invalid CLI release metadata');
     writeFileSync(bundledPath, JSON.stringify({ ...identity, version: differentVersion }));
-    await assertRejected('Bundled CLI release metadata must contain only');
+    await assertRejected(`got ${cliPackageName}@${identity.version}`);
     writeFileSync(bundledPath, JSON.stringify({ ...identity, dependencies: {} }));
     await assertRejected('Bundled CLI release metadata must contain only');
     writeFileSync(bundledPath, JSON.stringify(identity));
@@ -507,17 +510,14 @@ it.skipIf(process.platform === 'win32')(
 
     writeFileSync(cli, JSON.stringify({ ...readManifest(cliManifest), version: differentVersion }));
     await assertPnpm('--filter', cliPackageName, 'pack', '--out', cliTarball);
-    await assertRejected('Bundled CLI release metadata must contain only');
+    await assertRejected(`got ${cliPackageName}@${differentVersion}`);
   },
   120_000,
 );
 
 it.skipIf(process.platform === 'win32')(
-  'gates Changesets core publication on verification and npm accepting the CLI',
+  'publishes CLI before core and checks releases through Changesets and npm',
   async () => {
-    cpSync(join(workspace, '.github/scripts'), join(checkout, '.github/scripts'), {
-      recursive: true,
-    });
     cpSync(join(workspace, '.changeset/config.json'), join(checkout, '.changeset/config.json'));
     const git = await runCommand('git', 'init', '--initial-branch=main');
     expect(git.status, git.stderr).toBe(0);
@@ -536,29 +536,64 @@ it.skipIf(process.platform === 'win32')(
     expect(commit.status, commit.stderr).toBe(0);
 
     const cli = readManifest(cliManifest);
-    const cliPath = join(checkout, cliManifest);
-    const cliSource = readFileSync(cliPath);
     const core = readManifest('packages/core/package.json');
-    await assertPnpm('build');
-    await assertPnpm('--filter', cliPackageName, 'pack', '--out', 'registry-cli.tgz');
-    const registryTarball = readFileSync(join(checkout, 'registry-cli.tgz'));
-    const replacementCore = join(checkout, 'replacement-core.tgz');
-    const staging = join(checkout, 'staging');
-    mkdirSync(staging);
+    const cliPath = join(checkout, cliManifest);
+    const corePath = join(checkout, 'packages/core/package.json');
+    const cliSource = readFileSync(cliPath);
+    const cliTag = `${cliPackageName}@${cli.version}`;
+    const coreTag = `${corePackageName}@${core.version}`;
+    const nested = {
+      '.': {
+        node: { import: ['./dist/index.js'], types: './dist/index.d.ts' },
+        default: './dist/index.js',
+      },
+    };
+    const hookScript = 'node record-hook.cjs';
+    const hooksPath = join(checkout, 'publish-hooks');
+    writeFileSync(
+      join(checkout, 'packages/cli/record-hook.cjs'),
+      String.raw`const fs = require('node:fs');
+      fs.appendFileSync('../../publish-hooks', process.env.npm_lifecycle_event + '\n');`,
+    );
 
-    function stagedArchive(name: string) {
-      const dir = readdirSync(staging).find((entry) => entry.startsWith('aipm-release-'));
-      if (!dir) throw new Error('Expected a staged release.');
-      return join(staging, dir, name);
+    function setCli(overrides: Record<string, unknown> = {}) {
+      writeFileSync(
+        cliPath,
+        JSON.stringify({
+          ...cli,
+          ...overrides,
+        }),
+      );
     }
+
+    async function packCli(overrides: Record<string, unknown> & { name?: string }) {
+      setCli(overrides);
+      await assertPnpm(
+        '--filter',
+        overrides.name ?? cliPackageName,
+        'pack',
+        '--out',
+        'fixture-cli.tgz',
+      );
+      const bytes = readFileSync(join(checkout, 'fixture-cli.tgz'));
+      writeFileSync(cliPath, cliSource);
+      return bytes;
+    }
+
+    await assertPnpm('build');
+    const invalidExport = { '.': { node: { default: './dist/../dist/index.js' } } };
+    const wrongVersion = await packCli({ version: '9.0.0' });
+    const wrongName = await packCli({ name: '@example/cli' });
+    const missingTypes = await packCli({ types: './dist/missing.d.ts' });
+    const badTarget = await packCli({ exports: invalidExport });
 
     let publishedCli: Buffer | undefined;
     let publishedCore = false;
-    let cliResponse: 201 | 403 | 504 | 'disconnect' = 201;
-    let cliDownloads = 0;
+    let cliStatus = 201;
+    let retainCli = true;
+    let rejectCore = false;
     const handoffs: string[] = [];
-    const uploads = new Map<string, Buffer>();
-    const beforeUpload = new Map<string, Buffer>();
+    const events: string[] = [];
     const distTags = new Map<string, unknown>();
     const registry = createServer((req, res) => {
       const name = decodeURIComponent(new URL(req.url ?? '/', url).pathname.slice(1));
@@ -575,65 +610,35 @@ it.skipIf(process.platform === 'win32')(
           };
           const attachment = Object.values(payload._attachments)[0];
           if (!attachment) throw new Error('Expected a tarball attachment.');
-          const bytes = Buffer.from(attachment.data, 'base64');
           handoffs.push(name);
-          let status = 201;
-          if (name === cliPackageName) {
-            beforeUpload.set(name, readFileSync(stagedArchive('cli.tgz')));
-            if (!publishedCore) {
-              const coreArchive = stagedArchive('core.tgz');
-              beforeUpload.set(corePackageName, readFileSync(coreArchive));
-              if (existsSync(replacementCore)) cpSync(replacementCore, coreArchive);
-            }
-            if (cliResponse === 'disconnect') {
-              res.destroy();
-              return;
-            }
-            status = cliResponse;
-          } else if (!beforeUpload.has(corePackageName)) {
-            beforeUpload.set(corePackageName, readFileSync(stagedArchive('core.tgz')));
-          }
+          events.push(name);
+          const status = name === cliPackageName ? cliStatus : rejectCore ? 403 : 201;
+          if (status === 504) cliStatus = 201;
           if (status === 201) {
-            uploads.set(name, bytes);
             distTags.set(name, payload['dist-tags']);
-            if (name === corePackageName) writeFileSync(join(checkout, 'accepted-core'), '');
+            if (name === cliPackageName && retainCli) {
+              publishedCli = Buffer.from(attachment.data, 'base64');
+            }
+            if (name === corePackageName) publishedCore = true;
           }
           res.writeHead(status, { 'content-type': 'application/json' });
-          res.end(
-            JSON.stringify(
-              status === 201
-                ? { ok: true }
-                : { error: status === 403 ? 'CLI publish rejected' : 'Registry timeout' },
-            ),
-          );
+          res.end(JSON.stringify(status === 201 ? { ok: true } : { error: 'Publish rejected' }));
         });
-      } else if (name.startsWith('cli-') && publishedCli) {
-        cliDownloads++;
-        res.setHeader('cache-control', 'no-store');
+      } else if (name === 'cli.tgz' && publishedCli) {
+        events.push('download CLI');
         res.end(publishedCli);
-      } else if (name === corePackageName && publishedCore) {
+      } else if (
+        (name === corePackageName && publishedCore) ||
+        (name === cliPackageName && publishedCli)
+      ) {
+        const version = name === cliPackageName ? cli.version : core.version;
         res.setHeader('content-type', 'application/json');
         res.end(
           JSON.stringify({
             name,
-            'dist-tags': { latest: core.version },
+            'dist-tags': { next: version },
             versions: {
-              [core.version]: { name, version: core.version },
-            },
-          }),
-        );
-      } else if (name === cliPackageName && publishedCli) {
-        res.setHeader('content-type', 'application/json');
-        res.end(
-          JSON.stringify({
-            name,
-            'dist-tags': { latest: cli.version },
-            versions: {
-              [cli.version]: {
-                name,
-                version: cli.version,
-                dist: { tarball: `${url}cli-${String(cliDownloads)}.tgz` },
-              },
+              [version]: { name, version, dist: { tarball: `${url}cli.tgz` } },
             },
           }),
         );
@@ -647,206 +652,168 @@ it.skipIf(process.platform === 'win32')(
     const npmrc = join(checkout, 'release-test.npmrc');
     writeFileSync(npmrc, `//${new URL(url).host}/:_authToken=release-test\n`);
 
-    function release() {
+    function release(...args: string[]) {
       handoffs.length = 0;
-      beforeUpload.clear();
-      uploads.clear();
+      events.length = 0;
       distTags.clear();
       return runCommand(
         'env',
-        `TMPDIR=${staging}`,
         `npm_config_registry=${url}`,
         `npm_config_userconfig=${npmrc}`,
         'GIT_COMMITTER_NAME=AIPM',
         'GIT_COMMITTER_EMAIL=aipm@example.test',
-        'npm_config_fetch_retries=0',
         'npm_config_fetch_retry_mintimeout=10',
         'npm_config_fetch_retry_maxtimeout=10',
         'pnpm',
-        'release',
+        ...args,
         '--tag',
         'next',
       );
     }
 
+    async function assertRefused(message: string, writes: string[] = []) {
+      const result = await release('release');
+      expect(result.status, result.stdout + result.stderr).not.toBe(0);
+      expect(result.stdout + result.stderr).toContain(message);
+      expect(handoffs).toEqual(writes);
+    }
+
+    async function assertTags(tags: string[]) {
+      const result = await runCommand('git', 'tag', '--list');
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim().split('\n').filter(Boolean)).toEqual(tags);
+    }
+
     try {
-      // Exercise the final archive check even if core's prepack check has been bypassed.
-      const corePath = join(checkout, 'packages/core/package.json');
-      const coreSource = readFileSync(corePath);
-      const coreWithoutPrepack = JSON.parse(coreSource.toString()) as {
-        scripts: { prepack?: string };
-      };
-      delete coreWithoutPrepack.scripts.prepack;
-      writeFileSync(corePath, JSON.stringify(coreWithoutPrepack));
-      // prepublishOnly runs before packing. Core still contains the CLI version from the build.
-      writeFileSync(
-        join(checkout, 'packages/cli/bump.cjs'),
-        "const fs = require('node:fs'); const p = require('./package.json'); p.version = '9.0.0'; fs.writeFileSync('package.json', JSON.stringify(p));",
-      );
-      writeFileSync(
-        cliPath,
-        JSON.stringify({ ...cli, scripts: { prepublishOnly: 'node bump.cjs' } }),
-      );
-      const stale = await release();
-      expect(stale.status).not.toBe(0);
-      expect(stale.stderr).toContain(
-        `Bundled CLI release metadata must contain only the name and version of ${cliPackageName}@9.0.0`,
-      );
-      expect(handoffs).toEqual([]);
-      writeFileSync(corePath, coreSource);
-
-      for (const [override, entry] of [
-        [{ main: './dist/missing.js' }, 'missing.js'],
-        [{ types: './dist/missing.d.ts' }, 'missing.d.ts'],
-        [{ bin: { aipm: './dist/missing-bin.js' } }, 'missing-bin.js'],
-        [
-          {
-            publishConfig: {
-              access: 'public',
-              exports: {
-                '.': {
-                  node: { default: './dist/missing-node.js' },
-                  import: './dist/index.js',
-                  types: './dist/index.d.ts',
-                },
-              },
-            },
-          },
-          'missing-node.js',
-        ],
+      publishedCore = true;
+      for (const [override, message] of [
+        [{ version: `${cli.version}+build.1` }, 'to have a version npm publishes unchanged'],
+        [{ exports: invalidExport }, 'ERR_INVALID_PACKAGE_TARGET'],
+        [{ main: './dist/missing.js' }, 'package/dist/missing.js'],
+        [{ types: './dist/missing.d.ts' }, 'package/dist/missing.d.ts'],
+        [{ bin: { aipm: './dist/missing-bin.js' } }, 'package/dist/missing-bin.js'],
       ] as const) {
-        writeFileSync(cliPath, JSON.stringify({ ...cli, ...override }));
-        const missingEntry = await release();
-        expect(missingEntry.status, missingEntry.stdout + missingEntry.stderr).not.toBe(0);
-        expect(missingEntry.stderr).toContain(`package/dist/${entry}`);
-        expect(handoffs).toEqual([]);
+        setCli(override);
+        await assertRefused(message);
       }
+      setCli({
+        scripts: {
+          ...cli.scripts,
+          prepare: 'node change-export.cjs',
+        },
+      });
+      writeFileSync(
+        join(checkout, 'packages/cli/change-export.cjs'),
+        `const fs = require('node:fs');
+         const p = require('./package.json');
+         p.exports = ${JSON.stringify(invalidExport)};
+         fs.writeFileSync('package.json', JSON.stringify(p));`,
+      );
+      await assertRefused('ERR_INVALID_PACKAGE_TARGET');
+      await assertTags([]);
 
-      const corePackage = JSON.parse(coreSource.toString()) as {
-        exports: Record<'.', Record<string, string>>;
-        publishConfig: { access: string; exports?: unknown };
-      };
-      corePackage.publishConfig.exports = {
-        ...corePackage.exports,
-        '.': { default: './dist/missing-default.js', ...corePackage.exports['.'] },
-      };
-      writeFileSync(corePath, JSON.stringify(corePackage));
-      writeFileSync(cliPath, cliSource);
-      const missingCoreExport = await release();
-      expect(missingCoreExport.status).not.toBe(0);
-      expect(missingCoreExport.stderr).toContain('package/dist/missing-default.js');
+      setCli({
+        exports: nested,
+        scripts: {
+          ...cli.scripts,
+          prepublishOnly: hookScript,
+          prepublish: hookScript,
+          prepack: hookScript,
+          prepare: hookScript,
+          publish: hookScript,
+          postpublish: hookScript,
+        },
+      });
+      const cliNpmrc = join(checkout, 'packages/cli/.npmrc');
+      writeFileSync(cliNpmrc, `provenance-file=${join(checkout, 'missing-provenance.json')}\n`);
+      const provenance = await release('changeset', 'publish');
+      expect(provenance.status, provenance.stdout + provenance.stderr).not.toBe(0);
+      expect(provenance.stdout + provenance.stderr).toContain('missing-provenance.json');
+      const baselineBeforeUpload = readFileSync(hooksPath, 'utf8');
       expect(handoffs).toEqual([]);
-      writeFileSync(corePath, coreSource);
+      rmSync(hooksPath);
+      await assertRefused('missing-provenance.json');
+      expect(readFileSync(hooksPath, 'utf8')).toBe(baselineBeforeUpload);
+      rmSync(cliNpmrc);
+      rmSync(hooksPath);
 
-      cliResponse = 403;
-      const rejected = await release();
-      expect(rejected.status).not.toBe(0);
-      expect(rejected.stderr).toContain('CLI publish rejected');
+      const baseline = await release('changeset', 'publish');
+      expect(baseline.status, baseline.stdout + baseline.stderr).toBe(0);
       expect(handoffs).toEqual([cliPackageName]);
-      expect(uploads.size).toBe(0);
+      expect(distTags.get(cliPackageName)).toEqual({ next: cli.version });
+      const baselineHooks = readFileSync(hooksPath, 'utf8');
+      expect(baselineHooks).toBe(
+        'prepublishOnly\nprepublish\nprepack\nprepare\npublish\npostpublish\n',
+      );
+      await assertTags([cliTag]);
+      const cliTagObject = await runCommand('git', 'rev-parse', cliTag);
+      rmSync(hooksPath);
 
-      for (const response of [504, 'disconnect'] as const) {
-        cliResponse = response;
-        const interrupted = await release();
-        expect(interrupted.status, interrupted.stderr).not.toBe(0);
-        expect(handoffs).toContain(cliPackageName);
-        expect(handoffs).not.toContain(corePackageName);
-        expect(uploads.size).toBe(0);
+      publishedCore = false;
+      const acceptedCli = publishedCli;
+      for (const [tarball, message] of [
+        [wrongVersion, `Expected ${cliTag}`],
+        [wrongName, `Expected ${cliTag}`],
+        [missingTypes, 'package/dist/missing.d.ts'],
+        [badTarget, 'ERR_INVALID_PACKAGE_TARGET'],
+      ] as const) {
+        publishedCli = tarball;
+        await assertRefused(message);
+        expect(events).toEqual(['download CLI']);
       }
-      cliResponse = 201;
 
-      const metadataPath = join(checkout, bundledManifest);
-      const originalMetadata = readFileSync(metadataPath);
-      writeFileSync(metadataPath, JSON.stringify({ name: cliPackageName, version: '9.0.0' }));
-      await assertPnpm(
-        '--filter',
-        corePackageName,
-        'pack',
-        '--config.ignore-scripts=true',
-        '--out',
-        replacementCore,
-      );
-      writeFileSync(metadataPath, originalMetadata);
+      publishedCli = undefined;
+      cliStatus = 403;
+      await assertRefused('Publish rejected', [cliPackageName]);
+      cliStatus = 201;
+      retainCli = false;
+      await assertRefused('E404', [cliPackageName]);
+      expect(events).toEqual([cliPackageName]);
+      expect((await runCommand('git', 'rev-parse', cliTag)).stdout).toBe(cliTagObject.stdout);
+      const deleteTag = await runCommand('git', 'tag', '-d', cliTag);
+      expect(deleteTag.status, deleteTag.stderr).toBe(0);
+      retainCli = true;
+      rmSync(hooksPath);
+
+      publishedCli = acceptedCli;
+      writeFileSync(corePath, JSON.stringify({ ...core, exports: invalidExport }));
+      await assertRefused('ERR_INVALID_PACKAGE_TARGET');
       writeFileSync(
-        join(checkout, 'packages/cli/replace-core.cjs'),
-        String.raw`const fs = require('node:fs');
-         const path = require('node:path');
-         const phase = process.argv[2];
-         const accepted = fs.existsSync('../../accepted-core');
-         if (phase !== 'prepublish') {
-           const staging = process.env.TMPDIR;
-           const dir = fs.readdirSync(staging).find((entry) => entry.startsWith('aipm-release-'));
-           fs.copyFileSync('../../replacement-core.tgz', path.join(staging, dir, 'core.tgz'));
-         }
-         fs.appendFileSync('../../publish-hooks', phase + ':' + accepted + '\n');`,
-      );
-      writeFileSync(
-        cliPath,
+        corePath,
         JSON.stringify({
-          ...cli,
-          scripts: {
-            prepublish: 'node replace-core.cjs prepublish',
-            publish: 'node replace-core.cjs publish',
-            postpublish: 'node replace-core.cjs postpublish',
+          ...core,
+          publishConfig: {
+            ...core.publishConfig,
+            exports: {
+              '.': {
+                node: { import: './dist/index.js', types: './dist/core.d.ts' },
+                default: './dist/index.js',
+              },
+              './package.json': './package.json',
+            },
           },
         }),
       );
-      const success = await release();
-      expect(success.status, success.stdout + success.stderr).toBe(0);
-      expect(handoffs).toEqual([cliPackageName, corePackageName]);
-      expect(uploads).toEqual(beforeUpload);
-      expect(distTags).toEqual(
-        new Map([
-          [cliPackageName, { next: cli.version }],
-          [corePackageName, { next: core.version }],
-        ]),
-      );
-      expect(readFileSync(join(checkout, 'publish-hooks'), 'utf8')).toBe(
-        'prepublish:false\npublish:true\npostpublish:true\n',
-      );
-      const acceptedCli = uploads.get(cliPackageName);
-      writeFileSync(cliPath, cliSource);
-      expect(success.stdout).toContain(`New tag:  ${cliPackageName}@${cli.version}`);
-      expect(success.stdout).toContain(`New tag:  ${corePackageName}@${core.version}`);
-      await runCommand('git', 'tag', '-d', `${corePackageName}@${core.version}`);
 
-      // Changesets skips the CLI. Reject a registry response carrying a different CLI tarball.
-      writeFileSync(cliPath, JSON.stringify({ ...cli, version: '9.0.0' }));
-      await assertPnpm('--filter', cliPackageName, 'pack', '--out', 'wrong-cli.tgz');
-      writeFileSync(cliPath, JSON.stringify(cli));
-      publishedCli = readFileSync(join(checkout, 'wrong-cli.tgz'));
-      const wrongRegistryCli = await release();
-      expect(wrongRegistryCli.status).not.toBe(0);
-      expect(wrongRegistryCli.stderr).toContain('Bundled CLI release metadata must contain only');
-      expect(handoffs).toEqual([]);
-
-      writeFileSync(cliPath, JSON.stringify({ ...cli, types: './dist/missing.d.ts' }));
-      await assertPnpm('--filter', cliPackageName, 'pack', '--out', 'incomplete-cli.tgz');
-      writeFileSync(cliPath, cliSource);
-      publishedCli = readFileSync(join(checkout, 'incomplete-cli.tgz'));
-      const incompleteRegistryCli = await release();
-      expect(incompleteRegistryCli.status).not.toBe(0);
-      expect(incompleteRegistryCli.stderr).toContain('package/dist/missing.d.ts');
-      expect(handoffs).toEqual([]);
-
-      publishedCli = acceptedCli;
-      const previousDownloads = cliDownloads;
-      const skipped = await release();
-      expect(skipped.status, skipped.stdout + skipped.stderr).toBe(0);
-      expect(cliDownloads).toBeGreaterThan(previousDownloads);
-      expect(handoffs).toEqual([corePackageName]);
-      expect(uploads).toEqual(beforeUpload);
-
-      // Changesets skips core. Core's packaging error must have no effect on the CLI release.
       publishedCli = undefined;
-      publishedCore = true;
-      await runCommand('git', 'tag', '-d', `${cliPackageName}@${cli.version}`);
-      writeFileSync(join(checkout, 'packages/core/dist/.npmignore'), 'core.d.ts\n');
-      const cliOnly = await release();
-      expect(cliOnly.status, cliOnly.stdout + cliOnly.stderr).toBe(0);
-      expect(handoffs).toEqual([cliPackageName]);
-      expect(uploads).toEqual(beforeUpload);
-      expect(uploads.get(cliPackageName)).toEqual(registryTarball);
+      rejectCore = true;
+      cliStatus = 504;
+      await assertRefused('Publish rejected', [cliPackageName, cliPackageName, corePackageName]);
+      expect(events).toEqual([cliPackageName, cliPackageName, 'download CLI', corePackageName]);
+      expect(distTags.get(cliPackageName)).toEqual({ next: cli.version });
+      expect(readFileSync(hooksPath, 'utf8')).toBe(baselineHooks);
+      await assertTags([cliTag]);
+      expect((await runCommand('git', 'rev-parse', cliTag + '^{}')).stdout).toBe(
+        (await runCommand('git', 'rev-parse', 'HEAD')).stdout,
+      );
+
+      rejectCore = false;
+      const rerun = await release('release');
+      expect(rerun.status, rerun.stdout + rerun.stderr).toBe(0);
+      expect(events).toEqual(['download CLI', corePackageName]);
+      expect(distTags.get(corePackageName)).toEqual({ next: core.version });
+      expect(readFileSync(hooksPath, 'utf8')).toBe(baselineHooks);
+      await assertTags([cliTag, coreTag]);
     } finally {
       await new Promise<void>((resolve) => {
         registry.close(() => {

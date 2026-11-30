@@ -104,7 +104,30 @@ function rootExportPaths(exports) {
   });
 }
 
-export function entryPaths({ name, main, types, bin, exports }, source) {
+function legacyMainPath(archive, main) {
+  const path = posix.normalize(main);
+  if (main.includes('\\') || path === '..' || path.startsWith('../') || posix.isAbsolute(path)) {
+    throw new Error(`Invalid entry point '${main}' in '${archive}'.`);
+  }
+
+  // Node's legacy package import probes the main, its extensions, and directory indexes.
+  const extensions = ['.js', '.json', '.node'];
+  const indexes = extensions.map((extension) => 'index' + extension);
+  const candidates = [
+    ...(main
+      ? [
+          path,
+          ...extensions.map((extension) => posix.normalize(main + extension)),
+          ...indexes.map((index) => posix.join(path, index)),
+        ]
+      : []),
+    ...indexes,
+  ];
+  const files = new Set(execFileSync('tar', ['-ztf', archive], { encoding: 'utf8' }).split('\n'));
+  return candidates.find((entry) => files.has('package/' + entry)) ?? path;
+}
+
+function entryPaths({ name, main, types, bin, exports }, source) {
   if (typeof main !== 'string' || typeof types !== 'string') {
     const label = name === CORE_PACKAGE_NAME ? 'Core' : name;
     throw new Error(`${label} must declare runtime and types entry points.`);
@@ -116,7 +139,7 @@ export function entryPaths({ name, main, types, bin, exports }, source) {
   ) {
     throw new Error(`Invalid bin in '${source}'.`);
   }
-  const entries = [main, types, ...(typeof bin === 'string' ? [bin] : Object.values(bin ?? {}))];
+  const entries = [types, ...(typeof bin === 'string' ? [bin] : Object.values(bin ?? {}))];
   const paths = entries.map((entry) =>
     typeof entry === 'string' && !entry.endsWith('/') && !entry.includes('\\')
       ? posix.normalize(entry)
@@ -134,6 +157,7 @@ export function entryPaths({ name, main, types, bin, exports }, source) {
       throw new Error(`Invalid entry point '${path}' in '${source}'.`);
     }
   }
+  points.add(legacyMainPath(source, main));
   return points;
 }
 

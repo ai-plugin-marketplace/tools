@@ -358,7 +358,7 @@ it('fails closed after a clean direct TypeScript build', async () => {
   expect(existsSync(join(checkout, 'compiler-only'))).toBe(false);
 }, 60_000);
 
-it('refuses to pack core with missing, invalid, or stale metadata or missing entry points', async () => {
+it('refuses to pack core with missing, invalid, or stale CLI metadata', async () => {
   const pack = ['--filter', corePackageName, 'pack', '--out', 'core.tgz'];
 
   async function assertPackRefused(message: string) {
@@ -406,18 +406,6 @@ it('refuses to pack core with missing, invalid, or stale metadata or missing ent
   if (version === null) throw new Error('Expected a valid CLI release.');
   writeFileSync(bundledPath, JSON.stringify({ ...bundled, version }));
   await assertPackRefused('Bundled CLI release metadata is stale');
-  writeFileSync(bundledPath, JSON.stringify(bundled));
-
-  for (const entry of ['dist/index.js', 'dist/core.d.ts']) {
-    const path = join(checkout, 'packages/core', entry);
-    const contents = readFileSync(path);
-    rmSync(path);
-    await assertPackRefused(`Core entry point is missing (./${entry})`);
-    writeFileSync(path, contents);
-  }
-
-  writeFileSync(join(checkout, 'packages/core/dist/.npmignore'), 'core.d.ts\n');
-  await assertPackRefused("Core package would omit './dist/core.d.ts'");
 }, 120_000);
 
 it.skipIf(process.platform === 'win32')(
@@ -651,6 +639,7 @@ it.skipIf(process.platform === 'win32')(
     const url = `http://127.0.0.1:${String((registry.address() as AddressInfo).port)}/`;
     const npmrc = join(checkout, 'release-test.npmrc');
     writeFileSync(npmrc, `//${new URL(url).host}/:_authToken=release-test\n`);
+    const publishTmp = mkdtempSync(join(tmpdir(), 'aipm-publish-'));
 
     function release(...args: string[]) {
       handoffs.length = 0;
@@ -658,6 +647,7 @@ it.skipIf(process.platform === 'win32')(
       distTags.clear();
       return runCommand(
         'env',
+        `TMPDIR=${publishTmp}`,
         `npm_config_registry=${url}`,
         `npm_config_userconfig=${npmrc}`,
         'GIT_COMMITTER_NAME=AIPM',
@@ -814,7 +804,65 @@ it.skipIf(process.platform === 'win32')(
       expect(distTags.get(corePackageName)).toEqual({ next: core.version });
       expect(readFileSync(hooksPath, 'utf8')).toBe(baselineHooks);
       await assertTags([cliTag, coreTag]);
+
+      writeFileSync(
+        join(checkout, 'packages/cli/write-temp-archive.cjs'),
+        `const { copyFileSync } = require('node:fs');
+         const { tmpdir } = require('node:os');
+         const { join } = require('node:path');
+         copyFileSync('../../fixture-cli.tgz', join(tmpdir(), 'unrelated.tgz'));`,
+      );
+      writeFileSync(
+        join(checkout, 'packages/core/generate-types.cjs'),
+        `require('node:fs').copyFileSync('dist/core.d.ts', 'dist/generated.d.ts');`,
+      );
+      const generatedTypes = join(checkout, 'packages/core/dist/generated.d.ts');
+
+      const fixtures = [
+        {
+          name: 'CLI prepack uses the temporary directory',
+          cli: { scripts: { ...cli.scripts, prepack: 'node write-temp-archive.cjs' } },
+          core: {},
+        },
+        {
+          name: 'core prepare generates its types',
+          cli: {},
+          core: {
+            types: './dist/generated.d.ts',
+            scripts: { ...core.scripts, prepare: 'node generate-types.cjs' },
+          },
+        },
+        ...['./dist/index', './dist'].map((main) => ({
+          name: `CLI and core use main ${main}`,
+          cli: { main, exports: undefined },
+          core: { main, exports: undefined },
+        })),
+      ];
+      for (const fixture of fixtures) {
+        setCli(fixture.cli);
+        writeFileSync(corePath, JSON.stringify({ ...core, ...fixture.core }));
+        for (const args of [['changeset', 'publish'], ['release']]) {
+          const deleteTags = await runCommand('git', 'tag', '-d', cliTag, coreTag);
+          expect(deleteTags.status, deleteTags.stderr).toBe(0);
+          publishedCli = undefined;
+          publishedCore = false;
+          rmSync(generatedTypes, { force: true });
+          const unrelated = join(publishTmp, 'unrelated.tgz');
+          rmSync(unrelated, { force: true });
+
+          const result = await release(...args);
+          expect(result.status, `${fixture.name}\n${result.stdout}${result.stderr}`).toBe(0);
+          expect(handoffs.slice().sort()).toEqual([cliPackageName, corePackageName]);
+          if (args[0] === 'release') {
+            expect(events).toEqual([cliPackageName, 'download CLI', corePackageName]);
+          }
+          if ('scripts' in fixture.cli) expect(existsSync(unrelated)).toBe(true);
+          if ('types' in fixture.core) expect(existsSync(generatedTypes)).toBe(true);
+          await assertTags([cliTag, coreTag]);
+        }
+      }
     } finally {
+      rmSync(publishTmp, { recursive: true, force: true });
       await new Promise<void>((resolve) => {
         registry.close(() => {
           resolve();

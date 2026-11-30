@@ -24,15 +24,17 @@ The release command runs Changesets twice, first for CLI and then for core. Chan
 the unpublished versions and dist-tags, and pnpm runs the publish lifecycle and invokes npm.
 A rerun skips versions already on npm and can finish a core release after CLI has published.
 
-Before npm publishes core, the release check downloads the exact CLI version named in the
-packed core metadata from the registry. It checks that CLI tarball with the same verifier
-used for a CLI-only release. The verifier checks package names and versions, requires the
-declared runtime, types, and binary files, and resolves every root export target with Node,
-including targets in nested conditions. Package versions must survive npm publishing unchanged.
-Versions with build identifiers are rejected.
+After the packaging hooks finish, the release check uses the tarball passed from pnpm to npm.
+Before npm publishes core, the check downloads the CLI version named in the packed core metadata
+from the registry and verifies it. CLI-only releases use the same verifier. It checks package
+names and versions, resolves legacy `main` entries, checks the declared types and binary files,
+and resolves every root export target with Node, including targets in nested conditions.
+Package versions must survive npm publishing unchanged. Versions with build identifiers are rejected.
 
-pnpm stages the core tarball on disk. npm reads it after verification, so the check cannot
-guarantee that npm uploads the exact bytes it checked.
+The release check trusts this repository's lifecycle hooks and registry configuration. A hook
+that removes or bypasses the check, or a configuration that sends core and CLI to different
+registries, is outside this guarantee. npm reads the staged core tarball after verification,
+so the uploaded core bytes may differ from the checked bytes.
 
 A raw TypeScript build cannot prepare a release. To pack and verify a local pair:
 

@@ -28,7 +28,6 @@
     "fix:lint-ts": "eslint src --fix",
     "test": "vitest run",
     "prepack": "node scripts/check-cli-release.mjs",
-    "postpack": "node ../../.github/scripts/check-npm-publish.mjs",
     "docs": "api-documenter markdown -i temp -o docs",
     "clean": "rimraf dist *.tsbuildinfo temp"
   },

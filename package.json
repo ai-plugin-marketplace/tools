@@ -21,7 +21,7 @@
     "docs": "pnpm -r --if-present run docs",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "release": "changeset publish",
+    "release": "node .github/scripts/release.mjs",
     "prepare": "husky"
   },
   "devDependencies": {

@@ -2638,6 +2638,75 @@ it('loads the current plugins root on each awaited lookup', async () => {
   });
 });
 
+it.each(['mjs', 'ts'] as const)(
+  'reads the rewritten layout.%s before selecting a plugin',
+  async (extension) => {
+    const filename = 'layout.' + extension;
+    function layout(pluginsRoot: string): string {
+      const value = JSON.stringify(pluginsRoot);
+      return extension === 'mjs'
+        ? 'export const pluginsRoot = await Promise.resolve(' + value + ');'
+        : 'export const pluginsRoot: string = ' + value + ';';
+    }
+    async function capture(revision: string, names: [string, string]) {
+      const root = emptyFixture('rewritten-layout-' + extension);
+      git(root, 'init', '--quiet');
+      fs.mkdirSync(path.join(root, 'docs'));
+      write(
+        root,
+        'aipm.repo.ts',
+        'import { pluginsRoot } from "./' + filename + '"; export default { pluginsRoot };',
+      );
+      write(root, filename, layout('first'));
+      plugin(root, 'first/demo');
+      plugin(root, 'second/demo');
+      write(
+        root,
+        'second/demo/aipm.config.ts',
+        "export default { version: '0.0.1', targets: ['claude'] };",
+      );
+      const core = pathToFileURL(path.join(revision, 'packages/core/dist/index.js')).href;
+      const layoutPath = path.join(root, filename);
+      const code = `
+        import { writeFileSync } from 'node:fs';
+        import { checkSupport } from ${JSON.stringify(core)};
+        const [first, second] = ${JSON.stringify(names)};
+        const { declared: before } = await checkSupport(first);
+        writeFileSync(${JSON.stringify(layoutPath)}, ${JSON.stringify(layout('second'))});
+        const { declared: after } = await checkSupport(second);
+        ${
+          extension === 'mjs'
+            ? `
+          writeFileSync(${JSON.stringify(layoutPath)}, ${JSON.stringify(layout('third'))});
+          const { pluginsRoot } = await import(${JSON.stringify(pathToFileURL(layoutPath).href)});
+          console.log(pluginsRoot);
+        `
+            : ''
+        }
+        console.log(JSON.stringify({ before, after }));
+      `;
+      const { report: _report, ...child } = await runFixtureScript(
+        code,
+        root + '-invoke.mjs',
+        [],
+        path.join(root, 'docs'),
+        { TMPDIR: captureTemp(root) },
+      );
+      return child;
+    }
+    const explicit = await capture(baseline, ['../first/demo', '../second/demo']);
+    expect(explicit).toStrictEqual({
+      code: 0,
+      ...streams(
+        extension === 'mjs'
+          ? 'third\n{"before":["gemini"],"after":["claude"]}\n'
+          : '{"before":["gemini"],"after":["claude"]}\n',
+      ),
+    });
+    expect(await capture(candidate, ['demo', 'demo'])).toStrictEqual(explicit);
+  },
+);
+
 it.each([
   ['proxy', './missing', [], "new Proxy({}, { get() { throw new Error('Receiver was read'); } })"],
   [

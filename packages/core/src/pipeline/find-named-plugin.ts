@@ -1,6 +1,5 @@
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
 
 import { isPluginDirectory } from './discover.js';
@@ -98,26 +97,13 @@ function pluginAt(dir: string, pluginsRoot: string, name: string): string | unde
     : undefined;
 }
 
-async function readPluginsRoot(repoRoot: string): Promise<string> {
-  const { cache } = createRequire(import.meta.url);
-  const loaded = new Set(Object.keys(cache));
-  try {
-    return await loadPluginsRoot(repoRoot);
-  } finally {
-    // jiti disables its module cache, but config imports can use Node's CommonJS cache.
-    for (const filename of Object.keys(cache)) {
-      if (!loaded.has(filename)) Reflect.deleteProperty(cache, filename);
-    }
-  }
-}
-
 /** Look for a missing bare plugin name under the nearest marketplace in this checkout. */
 export async function findNamedPlugin(name: string): Promise<string | undefined> {
   try {
     const dir = nearestLayout();
     if (dir === undefined) return undefined;
     const pluginsRoot = hasLoadableRepoConfig(dir)
-      ? await readPluginsRoot(dir)
+      ? await loadPluginsRoot(dir)
       : DEFAULT_REPO_CONFIG.pluginsRoot;
     return pluginAt(dir, pluginsRoot, name);
   } catch {

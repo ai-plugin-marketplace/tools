@@ -128,8 +128,6 @@ export interface Finding {
     severity: 'hard' | 'soft';
 }
 
-// Warning: (ae-unresolved-link) The @link reference could not be resolved: The package "@ai-plugin-marketplace/core" does not have an export "NormalizerFindingCode"
-//
 // @public
 export type FindingCode = FindingCode_2 | 'envelope-invalid' | 'repo-config-invalid' | 'envelope-adherence' | 'version-consistency' | 'mcp-key-sync' | 'marketplace-registration' | 'freshness' | 'single-artifact-host' | 'root-artifact-collision' | 'default-marketplace-name' | 'frontmatter-invalid' | 'unpublished-skill-installable';
 

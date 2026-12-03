@@ -466,6 +466,18 @@ describe('runAddTarget', () => {
     },
   );
 
+  it('refuses, changing nothing, for a legacy Kiro power whose mcp.json is a link', async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'POWER.md': '---\nname: fixture-plugin\ndescription: A power\n---\n',
+    });
+    fs.writeFileSync(path.join(tmpDir, 'shared.json'), KIRO_INVALID_MCP, 'utf-8');
+    fs.symlinkSync('../shared.json', path.join(pluginDir, 'mcp.json'));
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/mcp\.json is a symlink/);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
   it('is not blocked by a link elsewhere in the plugin into top-level dist/', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['kiro'] });
     const pluginDir = path.join(tmpDir, 'my-plugin');

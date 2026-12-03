@@ -232,8 +232,8 @@ export interface ValidationResult {
  * @see docs/specs/lint-engine.md L-D13
  *
  * Every code `@ai-plugin-marketplace/normalizer` defines is included through
- * {@link NormalizerFindingCode}, so every finding the normalizer returns is a `Finding` here; those
- * codes' meaning and severity are the normalizer's (see its `FindingCode`).
+ * the normalizer's own `FindingCode` union, so every finding the normalizer returns is a `Finding`
+ * here; those codes' meaning and severity are the normalizer's.
  *
  * @public
  */

@@ -687,6 +687,20 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
     throw new Error(`Plugin directory does not exist: ${pluginDir}`);
   }
 
+  // The shared files are what the pre-write check judges, so it must see exactly what the
+  // target's validator sees: on every path (a legacy Kiro power included), refuse, changing
+  // nothing, when one is a link or not a regular file.
+  for (const shared of SHARED_SCAFFOLD_FILES) {
+    const stat = fs.lstatSync(path.join(pluginDir, shared), { throwIfNoEntry: false });
+    if (stat !== undefined && !stat.isFile()) {
+      throw new Error(
+        `Cannot add target '${target}': ${shared} is a symlink or not a regular file, so it ` +
+          `cannot be checked for '${target}'. Replace it with a regular file, then add the ` +
+          'target again.',
+      );
+    }
+  }
+
   const pluginName = path.basename(pluginDir);
   const files = TARGET_SCAFFOLDERS[target](pluginName, { placeholder: true });
 
@@ -767,21 +781,6 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
     }
     if (filled === 'unchanged') preserved.push(file.path);
     else toWrite.push({ path: file.path, content: filled.content });
-  }
-
-  // The shared files are what the pre-write check judges, so it must see exactly what the
-  // target's validator sees: refuse, changing nothing, when one is a link or not a regular file.
-  if (!legacyKiroPower) {
-    for (const shared of SHARED_SCAFFOLD_FILES) {
-      const stat = fs.lstatSync(path.join(pluginDir, shared), { throwIfNoEntry: false });
-      if (stat !== undefined && !stat.isFile()) {
-        throw new Error(
-          `Cannot add target '${target}': ${shared} is a symlink or not a regular file, so it ` +
-            `cannot be checked for '${target}'. Replace it with a regular file, then add the ` +
-            'target again.',
-        );
-      }
-    }
   }
 
   // Every write must create or replace a regular file inside the plugin, never go through a

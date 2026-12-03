@@ -25,7 +25,8 @@ import { fileURLToPath } from 'node:url';
 
 import { createJiti } from 'jiti';
 
-import { defineConfig, defineRepoConfig, defineWorkspace, parsePluginsRoot } from '../config.js';
+import { defineConfig, defineRepoConfig, defineWorkspace } from '../config.js';
+import { parsePluginsRoot } from '../repo-config-schema.js';
 import type {
   AipmConfig,
   AipmConfigInput,

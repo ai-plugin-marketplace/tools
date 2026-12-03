@@ -1,25 +1,40 @@
+import { runBuild } from './build.js';
 import { findNamedPlugin } from './find-named-plugin.js';
+import { validatePath } from './operations.js';
+import { runAddTarget, runCheckSupport } from './scaffold.js';
+import type { BuildOptions, TargetId } from './types.js';
 
-const cliPluginLookup = Symbol.for('@ai-plugin-marketplace/core/cli-plugin-lookup');
+type SelectPlugin = (path: string) => void;
 
-export interface CliPluginLookup {
-  readonly argument?: string;
-  readonly select?: (path: string) => void;
-}
-
-export function findPluginForOperation(receiver: unknown, targetPath: unknown) {
-  // The dispatcher supplies the original argument and consumes the selected path.
-  // Read this context only when the operation reaches its missing-path check.
-  const cli = (receiver as { [cliPluginLookup]?: CliPluginLookup } | undefined)?.[cliPluginLookup];
-  if (cli === undefined) return findNamedPlugin(targetPath);
-
-  const lookup = findNamedPlugin(cli.argument);
+function findPlugin(argument: string, select: SelectPlugin) {
+  const lookup = findNamedPlugin(argument);
   if (typeof lookup === 'string') {
-    cli.select?.(lookup);
+    select(lookup);
     return lookup;
   }
   return lookup?.then((selected) => {
-    if (selected !== undefined) cli.select?.(selected);
+    if (selected !== undefined) select(selected);
     return selected;
   });
+}
+
+export function buildForCli(argument: string, opts: BuildOptions, select: SelectPlugin) {
+  return runBuild(argument, opts, () => findPlugin(argument, select));
+}
+
+export function validateAfterBuild(pluginPath: string) {
+  return validatePath(pluginPath, { skipPublishedSurfaceBoundary: true });
+}
+
+export function checkSupportForCli(pluginDir: string, argument: string) {
+  return runCheckSupport(pluginDir, () => findNamedPlugin(argument));
+}
+
+export function addTargetForCli(
+  pluginDir: string,
+  target: TargetId,
+  argument: string,
+  select: SelectPlugin,
+) {
+  return runAddTarget(pluginDir, target, () => findPlugin(argument, select));
 }

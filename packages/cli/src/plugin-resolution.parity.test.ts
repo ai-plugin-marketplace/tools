@@ -6,7 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deserialize } from 'node:v8';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -463,20 +463,13 @@ function isPluginNotFound(
   command: Command,
   message: string,
 ): boolean {
-  if (observation.code !== 1) return false;
-  if (entry === 'cli') {
-    const diagnostic = Buffer.from('aipm: ' + command + ' failed: ' + message + '\n');
-    return (
-      observation.stderr.subarray(0, diagnostic.length).equals(diagnostic) ||
-      observation.stderr.includes(Buffer.concat([Buffer.from('\n'), diagnostic]))
-    );
-  }
-  const rejection = observation.publicResult as
-    | {
-        error?: { name?: string; message?: string };
-      }
-    | undefined;
-  return rejection?.error?.name === 'Error' && rejection.error.message === message;
+  const expected = failure(entry, command, message);
+  if (observation.code !== expected.code) return false;
+  if (entry === 'cli') return observation.stderr.equals(expected.stderr);
+  return isDeepStrictEqual(
+    comparableResult(observation, entry, command).publicResult,
+    expected.publicResult,
+  );
 }
 
 function comparableResult(observation: Observation, entry: EntryPoint, command: Command) {
@@ -557,6 +550,8 @@ async function compare(
   const [argument, ...extra] = args;
   if (
     command !== 'scaffold' &&
+    !nodeArgs?.length &&
+    !{ ...process.env, ...env }['NODE_OPTIONS'] &&
     argument !== undefined &&
     argument !== '' &&
     argument !== '.' &&
@@ -1091,6 +1086,27 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
       files: before,
       configs: Buffer.alloc(0),
     });
+  });
+
+  it('builds an explicit path with the core exports visible to repo config', async () => {
+    function prepare() {
+      const root = emptyFixture('config-core-exports-' + entry);
+      plugin(root, 'plugins/demo');
+      write(
+        root,
+        'aipm.repo.ts',
+        "import * as core from '@ai-plugin-marketplace/core';\n" +
+          "export default core.defineRepoConfig({ distDir: 'dist-' + Object.keys(core).length });\n",
+      );
+      return root;
+    }
+    const actual = await compare(entry, 'build', ['./plugins/demo'], prepare);
+    expect(actual.code).toBe(0);
+    expect(actual.files['dist-3/gemini/demo/GEMINI.md']).toStrictEqual({
+      type: 'file',
+      bytes: Buffer.from('# Demo\n'),
+    });
+    expect(actual.files['dist-4']).toBeUndefined();
   });
 
   it('leaves distDir validation to the selected operation', async () => {
@@ -1862,7 +1878,53 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
   });
 });
 
-it('recognizes a complete missing-plugin line after startup output', async () => {
+it('keeps a config import error containing a missing-path diagnostic', async () => {
+  function prepare() {
+    const root = emptyFixture('config-import-diagnostic');
+    git(root, 'init', '--quiet');
+    plugin(root, 'demo');
+    plugin(root, 'plugins/demo');
+    write(
+      root,
+      'demo/aipm.config.ts',
+      'throw new Error(' +
+        JSON.stringify(
+          "Cannot import plugin settings\naipm: build failed: Path 'demo' does not exist.\nDetails follow.",
+        ) +
+        ');',
+    );
+    return root;
+  }
+  const actual = await compare('cli', 'build', ['demo'], prepare, { selected: 'plugins/demo' });
+  expect(actual).toMatchObject(
+    failure(
+      'cli',
+      'build',
+      'Failed to import aipm.config.ts: Cannot import plugin settings\n' +
+        "aipm: build failed: Path 'demo' does not exist.\nDetails follow.",
+    ),
+  );
+});
+
+it('requires the original core rejection fields to recognize a missing plugin', async () => {
+  const root = emptyFixture('missing-plugin-rejection');
+  const missing = await observe(baseline, 'core', root, 'check-support', ['demo']);
+  const message = 'Plugin directory does not exist: demo';
+  expect(comparableResult(missing, 'core', 'check-support')).toStrictEqual({
+    ...missing,
+    ...failure('core', 'check-support', message),
+  });
+  expect(isPluginNotFound(missing, 'core', 'check-support', message)).toBe(true);
+  for (const fields of [{ code: 'ERR_IMPORT' }, { cause: 'config import failed' }]) {
+    const wrapped = {
+      ...missing,
+      publicResult: { error: { name: 'Error', message, ...fields } },
+    };
+    expect(isPluginNotFound(wrapped, 'core', 'check-support', message)).toBe(false);
+  }
+});
+
+it('requires the missing-path diagnostic to occupy the entire CLI error report', async () => {
   const root = emptyFixture('lookup-stderr');
   write(root, 'startup.cjs', "process.stderr.write('host startup\\n');\n");
   const message = "Path 'demo' does not exist.";
@@ -1876,7 +1938,7 @@ it('recognizes a complete missing-plugin line after startup output', async () =>
     Buffer.from("host startup\naipm: build failed: Path 'demo' does not exist.\n"),
   );
   expect(isPluginNotFound(clean, 'cli', 'build', message)).toBe(true);
-  expect(isPluginNotFound(prefixed, 'cli', 'build', message)).toBe(true);
+  expect(isPluginNotFound(prefixed, 'cli', 'build', message)).toBe(false);
   const joined = {
     ...prefixed,
     stderr: Buffer.from("host startup: aipm: build failed: Path 'demo' does not exist.\n"),
@@ -1917,6 +1979,7 @@ it('recognizes the missing diagnostic for a plugin name containing a newline', a
 
 it.each([
   ['--experimental-vm-modules', ['--experimental-vm-modules'], {}],
+  ['--conditions=probe', ['--conditions=probe'], {}],
   ['NODE_OPTIONS', [], { NODE_OPTIONS: '--no-warnings' }],
 ] as const)(
   'keeps bare add-target at the missing plugin error under %s',
@@ -1954,6 +2017,7 @@ it.each([
       expect(
         await compare('cli', 'add-target', ['demo', 'claude'], prepare, {
           cwd: 'docs',
+          selected: 'vm-plugins/demo',
           nodeArgs: [...nodeArgs],
           env,
           capture,
@@ -2322,8 +2386,8 @@ it.each(entryPoints)('reads the updated envelope after awaiting add-target (%s)'
         };
         if (typeof result === 'number') process.exitCode = result;
         if (process.exitCode !== 1) {
-          const { declared } = await checkSupport(${JSON.stringify(path.join(root, selected))});
-          console.log(JSON.stringify({ result: result.status ?? result, declared }));
+          const support = await checkSupport(${JSON.stringify(path.join(root, selected))});
+          writeFileSync(3, serialize({ result: { addTarget: result, checkSupport: support } }));
         }
       } catch (error) {
         writeFileSync(3, serialize({ error: errorFields(error) }));
@@ -2354,13 +2418,34 @@ it.each(entryPoints)('reads the updated envelope after awaiting add-target (%s)'
     code: 0,
     ...streams(
       entry === 'cli'
-        ? "Added 'claude' to " +
-            path.join(root, selected) +
-            ': .claude-plugin/plugin.json.\n' +
-            '{"result":0,"declared":["claude","gemini"]}\n'
-        : '{"result":"added","declared":["claude","gemini"]}\n',
+        ? "Added 'claude' to " + path.join(root, selected) + ': .claude-plugin/plugin.json.\n'
+        : '',
     ),
-    publicResult: undefined,
+  });
+  expect(actual.publicResult).toStrictEqual({
+    result: {
+      addTarget:
+        entry === 'cli'
+          ? 0
+          : {
+              target: 'claude',
+              status: 'added',
+              written: ['.claude-plugin/plugin.json'],
+              preserved: [],
+            },
+      checkSupport: {
+        plugin: 'demo',
+        declared: ['claude', 'gemini'],
+        missingArtifacts: [],
+        suggestions: [
+          { target: 'codex', wouldNeed: ['.codex-plugin/plugin.json'] },
+          { target: 'cursor', wouldNeed: ['.cursor-plugin/plugin.json'] },
+          { target: 'kiro', wouldNeed: ['plugin.json'] },
+          { target: 'open-plugins', wouldNeed: ['plugin.json'] },
+          { target: 'vercel', wouldNeed: ['skills/<skill-name>/SKILL.md'] },
+        ],
+      },
+    },
   });
 });
 
@@ -2439,6 +2524,68 @@ it('loads the current plugins root on each awaited lookup', async () => {
     ),
   });
 });
+
+it.each([
+  ['proxy', './missing', [], "new Proxy({}, { get() { throw new Error('Receiver was read'); } })"],
+  [
+    'symbol',
+    'missing',
+    [],
+    "{ [Symbol.for('@ai-plugin-marketplace/core/cli-plugin-lookup')]: { argument: 'demo' } }",
+  ],
+  ['Node conditions', 'demo', ['--conditions=probe'], '{}'],
+] as const)(
+  'keeps the core checkSupport diagnostic with %s',
+  async (_label, arg, options, receiver) => {
+    function prepare() {
+      const root = emptyFixture('check-support-' + _label);
+      git(root, 'init', '--quiet');
+      plugin(root, 'plugins/demo');
+      return root;
+    }
+    const capture: typeof observe = async (revision, _entry, root, _command, args) => {
+      const core = pathToFileURL(path.join(revision, 'packages/core/dist/index.js')).href;
+      const script = `
+      import { writeFileSync } from 'node:fs';
+      import { serialize } from 'node:v8';
+      import { checkSupport } from ${JSON.stringify(core)};
+      const report = (value) => writeFileSync(3, serialize(value));
+      const errorFields = ${errorFields.toString()};
+      try {
+        report({ result: await checkSupport.call(${receiver}, process.argv[2]) });
+      } catch (error) {
+        report({ error: errorFields(error) });
+        process.exitCode = 1;
+      }
+    `;
+      const { report, ...child } = await runFixtureScript(
+        script,
+        root + '-invoke.mjs',
+        args,
+        root,
+        {},
+        undefined,
+        [...options],
+      );
+      return {
+        ...child,
+        publicResult: deserialize(report) as unknown,
+        files: files(root),
+        temporaryFiles: temporaryFiles(root),
+        configs: Buffer.alloc(0),
+      };
+    };
+    const actual = await compare('core', 'check-support', [arg], prepare, {
+      capture,
+      nodeArgs: [...options],
+      ...(options.length > 0 ? { selected: 'plugins/demo' } : {}),
+    });
+    expect(comparableResult(actual, 'core', 'check-support')).toStrictEqual({
+      ...actual,
+      ...failure('core', 'check-support', 'Plugin directory does not exist: ' + arg),
+    });
+  },
+);
 
 it('keeps the own keys of compiled core functions', async () => {
   const capture: typeof observe = async (revision, _entry, root) => {
@@ -3161,3 +3308,43 @@ it.concurrent.each(seeds.flatMap((seed) => entryPoints.map((entry) => [seed, ent
   },
   360_000,
 );
+
+it('runs parity when a root tsconfig is deleted', () => {
+  const workflow = fs.readFileSync(path.join(candidate, '.github/workflows/ci.yml'), 'utf8');
+  const step = /^ {8}id: paths\n[\s\S]*?^ {8}run: \|\n((?:^ {10}.*\n)+)/m.exec(workflow)?.[1];
+  assert.ok(step);
+  const root = emptyFixture('deleted-root-tsconfig');
+  git(root, 'init', '--quiet');
+  write(root, 'tsconfig.json', '{}\n');
+  write(root, 'tsconfig.eslint.json', '{}\n');
+  git(root, 'add', '.');
+  git(
+    root,
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.com',
+    'commit',
+    '-qm',
+    'Add tsconfigs',
+  );
+  const base = git(root, 'rev-parse', 'HEAD');
+  git(root, 'rm', 'tsconfig.eslint.json');
+  git(
+    root,
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.com',
+    'commit',
+    '-qm',
+    'Remove tsconfig',
+  );
+  expect(git(root, 'diff', '--name-status', base, 'HEAD')).toBe('D\ttsconfig.eslint.json');
+  const output = path.join(root, 'output');
+  execFileSync('bash', ['-c', step], {
+    cwd: root,
+    env: { ...process.env, AIPM_PARITY_BASE: base, GITHUB_OUTPUT: output },
+  });
+  expect(fs.readFileSync(output, 'utf8')).toBe('resolver=true\n');
+});

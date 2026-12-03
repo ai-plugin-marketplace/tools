@@ -119,7 +119,7 @@ jobs:
             pnpm-workspace.yaml
             .npmrc
             nx.json
-            tsconfig*.json
+            ':(top,glob)tsconfig*.json'
             api-extractor-base.json
             vitest.config.ts
             .github/workflows/ci.yml

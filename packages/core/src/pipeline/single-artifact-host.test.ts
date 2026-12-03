@@ -778,7 +778,7 @@ describe('runBuild — output ownership across phases', () => {
     fs.symlinkSync(gemSkills, kiroDist, 'junction');
 
     await expect(runBuild(path.join(repo.repoRoot, 'plugins', 'kir'))).rejects.toThrow(
-      `Cannot use build output '${path.join(kiroDist, 'kir')}': parent '${kiroDist}' is a symlink.`,
+      /Build output collision.*gemini bundle from plugin 'gem'.*kiro bundle from plugin 'kir'/,
     );
     expect(fs.readFileSync(path.join(gemSkills, 'kir', 'SKILL.md'), 'utf-8')).toBe(
       '# Gemini skill\n',
@@ -960,7 +960,7 @@ describe('runBuild — output ownership across phases', () => {
     fs.symlinkSync(gemini, path.join(repo.repoRoot, 'dist', 'kiro'), 'junction');
 
     await expect(runBuild(repo.repoRoot)).rejects.toThrow(
-      /Cannot use build output .*kiro[/\\]combo.*parent .*kiro.*is a symlink/,
+      /Build output collision.*gemini bundle from plugin 'combo'.*kiro bundle from plugin 'combo'/,
     );
     expect(fs.readdirSync(gemini)).toEqual([]);
   });
@@ -992,11 +992,7 @@ describe('runBuild — output ownership across phases', () => {
           return;
         }
 
-        const diagnostic =
-          alias === 'symlink'
-            ? `parent '${path.join(repo.repoRoot, 'skills', second)}' is a symlink.`
-            : /root-artifact-collision.*gem.*kir/;
-        await expect(runBuild(repo.repoRoot)).rejects.toThrow(diagnostic);
+        await expect(runBuild(repo.repoRoot)).rejects.toThrow(/root-artifact-collision.*gem.*kir/);
         expect(exists(skill, 'data.txt')).toBe(false);
         expect(
           ofCode(
@@ -1847,7 +1843,7 @@ describe('runBuild — staged bundle destinations and inputs', () => {
       const mutations = repositoryMutations(root);
 
       await expect(build(root, { failFast: true })).rejects.toThrow(
-        `parent '${path.join(root, parent)}' is a symlink.`,
+        `'${path.join(root, parent)}' is not a directory.`,
       );
       expect(mutations().filter((file) => !file.startsWith('dist/'))).toEqual([]);
       expect(fs.readFileSync(source, 'utf-8')).toBe('# gem\n');

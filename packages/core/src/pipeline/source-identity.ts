@@ -7,6 +7,7 @@ import {
   protectTempInputs,
   SymlinkLoopError,
 } from './output-path.js';
+import type { PathEntry } from './output-path.js';
 
 /** Keep lookups under PATH_MAX when a readable relative link expands to a long spelling. */
 function lookup<T>(file: string, operation: (spelling: string) => T): T {
@@ -95,6 +96,14 @@ export class SourceIdentityGuard {
       };
       follow(path.resolve(pluginDir));
     }
+  }
+
+  overlaps(entry: PathEntry): boolean {
+    const { stat, ancestors } = entry;
+    return (
+      (stat !== undefined && this.entries.has(`${String(stat.dev)}:${String(stat.ino)}`)) ||
+      ancestors.some((ancestor) => this.sourceEntries.has(ancestor))
+    );
   }
 
   checkCreateParent(file: string): void {

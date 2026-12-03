@@ -599,7 +599,7 @@ describe.each(['CLI', 'public API'] as const)('build output through the %s', (en
         expectBuildError(
           entry,
           result,
-          `Cannot use build output '${bundle}': parent '${path.dirname(bundle)}' is a symlink.`,
+          `Cannot use build output '${bundle}': parent '${path.dirname(bundle)}' leads to plugin source.`,
         );
         expect(read('vendor/addons/sibling/gem/marker.txt')).toBe('Sibling resource\n');
         expect(read('vendor/addons/gem/GEMINI.md')).toBe(CONTEXT);
@@ -856,9 +856,9 @@ syncBuiltinESMExports();
     ACCEPTANCE_TIMEOUT,
   );
 
-  it(
-    'installs hooks when repository and temporary directories cannot share a rename',
-    async () => {
+  it.each([false, true])(
+    'publishes only generated hook files in the hooks directory (cross-device: %s)',
+    async (crossDevice) => {
       const plugin = 'plugins/gem';
       const marker = plugin + '/hooks/hooks.json.generated';
       claude(plugin);
@@ -869,8 +869,20 @@ syncBuiltinESMExports();
         preload,
         `
 const rename = fs.renameSync;
+const open = fs.openSync;
+const listHooks = (file) => {
+  if (typeof file === 'string' && file.endsWith('hooks.json.generated')) {
+    append(process.env.AIPM_TEST_WRITES + '.hooks',
+      JSON.stringify(fs.readdirSync(path.dirname(file)).sort()) + '\\n');
+  }
+};
+fs.openSync = (file, flags, ...args) => {
+  if (flags === 'wx') listHooks(file);
+  return open(file, flags, ...args);
+};
 fs.renameSync = (from, to) => {
-  if (!from.startsWith(root + path.sep) && to.endsWith('hooks.json.generated')) {
+  listHooks(to);
+  if (${String(crossDevice)} && !from.startsWith(root + path.sep) && to.endsWith('hooks.json.generated')) {
     append(process.env.AIPM_TEST_WRITES + '.cross-device', 'EXDEV');
     throw Object.assign(new Error('cross-device rename'), { code: 'EXDEV' });
   }
@@ -880,6 +892,8 @@ syncBuiltinESMExports();
 `,
       );
 
+      const hooks = path.join(root, plugin, 'hooks');
+      expect(fs.readdirSync(hooks)).toEqual(['claude.yaml']);
       const result = await invoke(entry, 'build', root, { tmpdir: temp });
 
       expectPass(result);
@@ -892,6 +906,14 @@ syncBuiltinESMExports();
         ['openSync', path.normalize(marker)],
       ]);
       expect(fs.existsSync(trace + '.cross-device')).toBe(false);
+      expect(fs.readFileSync(trace + '.hooks', 'utf-8')).toBe('["claude.yaml"]\n');
+      expect(result.staging).toEqual([]);
+      expect(fs.readdirSync(hooks).sort()).toEqual([
+        'claude.yaml',
+        'hooks.json',
+        'hooks.json.generated',
+      ]);
+      fs.unlinkSync(trace + '.hooks');
 
       write(marker, HOOK_MARKER.replace(`# version: ${coreVersion}`, '# version: 0.0.0'));
       const updated = await invoke(entry, 'build', root, { tmpdir: temp });
@@ -899,9 +921,18 @@ syncBuiltinESMExports();
       expect(updated.output).toBe(buildOutput(entry, 2));
       expect(read(marker)).toBe(HOOK_MARKER);
       expect(updated.mutations.filter(([, file]) => file === path.normalize(marker))).toEqual([
-        ['renameSync', path.normalize(marker)],
+        [crossDevice ? 'openSync' : 'renameSync', path.normalize(marker)],
       ]);
-      expect(fs.existsSync(trace + '.cross-device')).toBe(false);
+      expect(fs.existsSync(trace + '.cross-device')).toBe(crossDevice);
+      expect(fs.readFileSync(trace + '.hooks', 'utf-8')).toBe(
+        '["claude.yaml","hooks.json","hooks.json.generated"]\n',
+      );
+      expect(updated.staging).toEqual([]);
+      expect(fs.readdirSync(hooks).sort()).toEqual([
+        'claude.yaml',
+        'hooks.json',
+        'hooks.json.generated',
+      ]);
       await expectClean(entry);
     },
     ACCEPTANCE_TIMEOUT,
@@ -1008,7 +1039,11 @@ syncBuiltinESMExports();
       expectBuildError(
         entry,
         result,
-        `Cannot use build output '${path.join(root, 'skills/demo/SKILL.md')}': parent '${path.join(root, 'skills')}' is a symlink.`,
+        [
+          `Build output collision at '${path.join(root, member)}': gemini bundle from plugin 'gem' and plugin 'gem' (gemini).`,
+          `Build output collision at '${path.join(root, bridge, 'other/SKILL.md')}': kiro bundle from plugin '${kiro}' and plugin 'gem' (gemini).`,
+          `Build output collision at '${path.join(root, bridge, 'demo')}': kiro bundle from plugin '${kiro}' and plugin 'gem' (gemini).`,
+        ].join('\n'),
       );
       expect(read(member)).toBe('Previous bundle member\n');
       expect(result.mutations).toEqual([]);
@@ -1082,7 +1117,7 @@ syncBuiltinESMExports();
         expectBuildError(
           entry,
           result,
-          `Cannot use build output '${path.join(root, 'dist/gemini/gem')}': parent '${path.join(root, 'dist')}' is a symlink.`,
+          `Cannot use build output '${path.join(root, 'dist/gemini/gem')}': parent '${path.join(root, 'dist')}' leads to plugin source.`,
         );
         expect(result.mutations).toEqual([]);
       } else if (layout === 'workspace') {
@@ -1096,7 +1131,7 @@ syncBuiltinESMExports();
         expectBuildError(
           entry,
           result,
-          `Cannot use build output '${path.join(root, 'shared/GEMINI.md')}': parent '${path.join(root, 'shared')}' is a symlink.`,
+          `Cannot use build output '${path.join(root, 'shared/GEMINI.md')}': parent '${path.join(root, 'shared')}' leads to plugin source.`,
         );
         expect(result.mutations.some(([, file]) => file === path.join('shared', 'GEMINI.md'))).toBe(
           false,
@@ -1137,7 +1172,7 @@ syncBuiltinESMExports();
       expectBuildError(
         entry,
         result,
-        `Cannot use build output '${path.join(root, 'dist/gemini/gem')}': parent '${path.join(root, 'dist/gemini')}' is a symlink.`,
+        `Cannot use build output '${path.join(root, 'dist/gemini/gem')}': parent '${path.join(root, 'dist/gemini')}' leads to plugin source.`,
       );
       expect(read('plugins/b/gem/author.txt')).toBe('Authored sibling resource\n');
       expect(read('plugins/b/skills/demo/SKILL.md')).toBe(SKILL);
@@ -1536,8 +1571,59 @@ export default { version: '0.0.1', targets: ['vercel'] };
     ACCEPTANCE_TIMEOUT,
   );
 
+  it.skipIf(process.platform === 'win32')(
+    'builds and validates through a redirected dist directory',
+    async () => {
+      const plugin = gemini();
+      write(plugin + '/skills/demo/SKILL.md', SKILL);
+      write('aipm.workspace.ts', WORKSPACE);
+      fs.mkdirSync(path.join(root, 'generated'));
+      fs.symlinkSync('generated', path.join(root, 'dist'), 'dir');
+      const artifacts = {
+        ...geminiBundle(),
+        ...GEMINI_ROOT,
+        'skills/demo/SKILL.md': SKILL,
+        'dist/gemini/gem/skills/demo/SKILL.md': SKILL,
+        '.aipm/generated-root.json':
+          '{\n  "version": 1,\n  "paths": [\n    "GEMINI.md",\n    "gemini-extension.json",\n    "skills/demo/SKILL.md"\n  ]\n}\n',
+      };
+
+      await expectGenerated(entry, artifacts, 7);
+      const result = await invoke(entry, 'build');
+      expectPass(result);
+      expect(result.output).toBe(buildOutput(entry, 7));
+      for (const [file, bytes] of Object.entries(artifacts)) expect(read(file)).toBe(bytes);
+      expect(read('generated/gemini/gem/skills/demo/SKILL.md')).toBe(SKILL);
+      expect(fs.readlinkSync(path.join(root, 'dist'))).toBe('generated');
+      await expectClean(entry);
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'refuses a root skills directory redirected into a plugin source',
+    async () => {
+      const plugin = gemini('demo');
+      const skill = 'skills/demo/SKILL.md';
+      write(plugin + '/' + skill, SKILL);
+      write('aipm.workspace.ts', WORKSPACE);
+      write('.aipm/generated-root.json', '{"version":1,"paths":["skills/demo/SKILL.md"]}\n');
+      fs.symlinkSync('plugins/demo/skills', path.join(root, 'skills'), 'dir');
+      const before = snapshot('plugins', 'skills');
+
+      expectBuildError(
+        entry,
+        await invoke(entry, 'build'),
+        `Cannot use build output '${path.join(root, skill)}': parent '${path.join(root, 'skills')}' leads to plugin source.`,
+      );
+      expect(read(plugin + '/' + skill)).toBe(SKILL);
+      expect(snapshot('plugins', 'skills')).toEqual(before);
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
   it.skipIf(process.platform === 'win32').each([false, true])(
-    'refuses a redirected parent of a tracked root skill (retired: %s)',
+    'follows a redirected parent of a tracked root skill (retired: %s)',
     async (retired) => {
       const plugin = gemini();
       write('aipm.workspace.ts', WORKSPACE);
@@ -1551,36 +1637,39 @@ export default { version: '0.0.1', targets: ['vercel'] };
       fs.rmSync(parent, { recursive: true });
       fs.symlinkSync('foreign', parent, 'dir');
       write('foreign/demo/SKILL.md', 'Foreign skill\n');
-      const before = snapshot('foreign', plugin, '.aipm/generated-root.json');
+      const before = snapshot(plugin);
 
       const result = await invoke(entry, 'build', root, { defaultBuild: true });
-      expectBuildError(
-        entry,
-        result,
-        `Cannot use build output '${path.join(root, skill)}': parent '${parent}' is a symlink.`,
-      );
-      expect(result.staging).toEqual([]);
-      expect(read('foreign/demo/SKILL.md')).toBe('Foreign skill\n');
-      expect(snapshot('foreign', plugin, '.aipm/generated-root.json')).toEqual(before);
+      expectPass(result);
+      expect(result.output).toBe(buildOutput(entry, retired ? 5 : 7));
+      expect(fs.readlinkSync(parent)).toBe('foreign');
+      if (retired) {
+        expect(fs.readdirSync(path.join(root, 'foreign/demo'))).toEqual([]);
+      } else {
+        expect(read('foreign/demo/SKILL.md')).toBe(SKILL);
+      }
+      expect(snapshot(plugin)).toEqual(before);
+      if (retired) {
+        await expectClean(entry);
+      } else {
+        const validation = await invoke(entry, 'validate');
+        expect(validation.status).toBe(1);
+        expect(validation.output).toContain('unpublished-skill-installable');
+        expect(validation.output).toContain('foreign/demo/SKILL.md');
+      }
     },
     ACCEPTANCE_TIMEOUT,
   );
 
   it.skipIf(process.platform === 'win32')(
-    'refuses a redirected generated-root manifest directory',
+    'follows a redirected generated-root manifest directory',
     async () => {
       gemini();
       write('aipm.workspace.ts', WORKSPACE);
       fs.mkdirSync(path.join(root, 'foreign'));
       fs.symlinkSync('foreign', path.join(root, '.aipm'), 'dir');
-      const before = snapshot('foreign');
-
-      expectBuildError(
-        entry,
-        await invoke(entry, 'build'),
-        `Cannot use build output '${path.join(root, '.aipm/generated-root.json')}': parent '${path.join(root, '.aipm')}' is a symlink.`,
-      );
-      expect(snapshot('foreign')).toEqual(before);
+      await expectGenerated(entry, { ...geminiBundle(), ...GEMINI_ROOT });
+      expect(read('foreign/generated-root.json')).toBe(ROOT_MANIFEST);
     },
     ACCEPTANCE_TIMEOUT,
   );
@@ -2358,7 +2447,7 @@ syncBuiltinESMExports();
   );
 
   it.skipIf(process.platform === 'win32')(
-    'refuses a redirected host directory on rebuild',
+    'follows a redirected host directory on rebuild',
     async () => {
       const plugin = path.join(root, gemini());
       const host = path.join(root, 'dist', 'gemini');
@@ -2366,17 +2455,16 @@ syncBuiltinESMExports();
       fs.rmSync(host, { recursive: true });
       write('foreign/gem/GEMINI.md', 'Foreign context\n');
       fs.symlinkSync('../foreign', host, 'dir');
-      const before = snapshot('foreign', 'plugins');
+      const before = snapshot('plugins');
 
       const result = await invoke(entry, 'build', plugin);
-      expectBuildError(
-        entry,
-        result,
-        `Cannot use build output '${path.join(host, 'gem')}': parent '${host}' is a symlink.`,
-      );
-      expect(result.staging).toEqual([]);
-      expect(read('foreign/gem/GEMINI.md')).toBe('Foreign context\n');
-      expect(snapshot('foreign', 'plugins')).toEqual(before);
+      expectPass(result);
+      expect(result.output).toBe(buildOutput(entry, 2));
+      expect(read('foreign/gem/GEMINI.md')).toBe(CONTEXT);
+      expect(read('foreign/gem/gemini-extension.json')).toBe(MANIFEST);
+      expect(fs.readlinkSync(host)).toBe('../foreign');
+      expect(snapshot('plugins')).toEqual(before);
+      await expectClean(entry, plugin);
     },
     ACCEPTANCE_TIMEOUT,
   );

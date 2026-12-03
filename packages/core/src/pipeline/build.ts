@@ -825,6 +825,32 @@ function rootCollisionFinding(owner: TargetId, relPath: string): Finding {
   };
 }
 
+/**
+ * Check the spelling used for publication. Resolving it first would hide a symlink in a
+ * generated directory, and the generated-root manifest records file names only.
+ */
+function assertOutputParents(repoRoot: string, file: string): void {
+  const relative = path.relative(repoRoot, file);
+  if (
+    relative === '' ||
+    relative === '..' ||
+    relative.startsWith('..' + path.sep) ||
+    path.isAbsolute(relative)
+  ) {
+    throw new Error(`Cannot use build output '${file}': it is outside the repository.`);
+  }
+  let parent = repoRoot;
+  for (const name of relative.split(path.sep).slice(0, -1)) {
+    parent = path.join(parent, name);
+    const stat = inventoryAccess(parent, () => fs.lstatSync(parent, { throwIfNoEntry: false }));
+    if (stat?.isSymbolicLink()) {
+      throw new Error(`Cannot use build output '${file}': parent '${parent}' is a symlink.`);
+    }
+    // The output planner reports non-directory collisions with their contributors.
+    if (!stat?.isDirectory()) return;
+  }
+}
+
 interface PlannedRootFile extends RootArtifactFile {
   locations: OutputPath[];
   trackedPaths: string[];
@@ -883,7 +909,7 @@ export function planRootArtifacts(
   }
 
   for (const group of groups.values()) {
-    // Alternate spellings and paths through links share ownership when they address a tracked entry.
+    // Equivalent spellings can address the same tracked entry.
     const tracked = group.some(
       ({ location }) =>
         priorEntries.has(location.destination.identity) ||
@@ -1238,6 +1264,7 @@ function assertOutsidePluginSources(
 
 /** Check all repository writes together, then select the directory entries to unlink. */
 function planOutputCleanup(
+  repoRoot: string,
   writers: readonly PlannedWriter[],
   orphans: readonly string[],
   sources: readonly PluginSourcePath[],
@@ -1462,7 +1489,8 @@ function planOutputCleanup(
       if (entry.stat.isDirectory()) {
         throw new Error(`Cannot unlink workspace output '${orphan}': it is a directory.`);
       }
-      cleanup.set(entry.identity, entry.path);
+      assertOutputParents(repoRoot, orphan);
+      cleanup.set(entry.identity, orphan);
     });
   }
   if (errors.size > 0) throw new Error([...errors].join('\n'));
@@ -1585,7 +1613,9 @@ function copyBundle(
 function emitBundle(
   { output, location, writer: { contributor } }: StagedBundle,
   guard: SourceIdentityGuard,
+  repoRoot: string,
 ): void {
+  assertOutputParents(repoRoot, location.path);
   if (fs.lstatSync(location.path, { throwIfNoEntry: false }) !== undefined) {
     if (location.entry.stat === undefined) {
       throw new Error(`Build output collision at '${location.path}': ${contributor}.`);
@@ -1692,6 +1722,12 @@ function planWorkspaceOutput(
     relPath: path.relative(repoRoot, registry.absPath).split(path.sep).join('/'),
     content: Buffer.from(registry.expectedContent),
   }));
+  for (const { relPath } of [...rootArtifacts.files, ...registryFiles]) {
+    assertOutputParents(repoRoot, path.join(repoRoot, relPath));
+  }
+  for (const rel of priorTracked) {
+    assertOutputParents(repoRoot, path.join(repoRoot, rel));
+  }
   const root = planRootArtifacts(
     repoRoot,
     rootArtifacts,
@@ -1723,16 +1759,15 @@ function planWorkspaceOutput(
     artifacts.push({ path: path.join(repoRoot, relPath), target: owner });
   }
   const manifestPath = rootManifestPath(repoRoot);
-  const manifest =
-    root.files.length > 0 || fs.existsSync(manifestPath)
-      ? workspaceWriter(
-          'the generated-root manifest',
-          [paths.locate(manifestPath)],
-          Buffer.from(
-            serializeRootManifest(root.files.flatMap(({ trackedPaths }) => trackedPaths)),
-          ),
-        )
-      : undefined;
+  const writeManifest = root.files.length > 0 || fs.existsSync(manifestPath);
+  if (writeManifest) assertOutputParents(repoRoot, manifestPath);
+  const manifest = writeManifest
+    ? workspaceWriter(
+        'the generated-root manifest',
+        [paths.locate(manifestPath)],
+        Buffer.from(serializeRootManifest(root.files.flatMap(({ trackedPaths }) => trackedPaths))),
+      )
+    : undefined;
   if (root.files.length > 0) artifacts.push({ path: manifestPath, target: 'shared' });
   return {
     files,
@@ -1925,20 +1960,22 @@ class OutputStaging {
   private readonly roots = new Map<string, string>();
 
   constructor(
+    private readonly repoRoot: string,
     private readonly paths: OutputPathResolver,
-    private readonly guard?: SourceIdentityGuard,
+    private readonly guard: SourceIdentityGuard,
   ) {}
 
-  file(destination: PathEntry, claimDirectory?: (file: string) => void): string {
-    const parts = [path.basename(destination.path)];
-    let parent = this.paths.locate(path.dirname(destination.path)).destination;
+  file(file: string, claimDirectory?: (file: string) => void): string {
+    assertOutputParents(this.repoRoot, file);
+    const parts = [path.basename(file)];
+    let parent = this.paths.locate(path.dirname(file)).destination;
     while (parent.stat === undefined) {
       parts.unshift(path.basename(parent.path));
       parent = this.paths.locate(path.dirname(parent.path)).destination;
     }
     let root = this.roots.get(parent.identity);
     if (root === undefined) {
-      this.guard?.checkCreateParent(parent.path);
+      this.guard.checkCreateParent(parent.path);
       root = createOutputStage(parent.path);
       this.roots.set(parent.identity, root);
     }
@@ -1994,9 +2031,10 @@ async function buildWithPreflight(
   const paths = new OutputPathResolver();
   protectTempInputs(
     pluginBuilds.flatMap(({ bundles }) =>
-      bundles.map(({ destDir }) =>
-        inventoryAccess(destDir, () => paths.locate(destDir).destination),
-      ),
+      bundles.map(({ destDir }) => {
+        assertOutputParents(repoRoot, destDir);
+        return inventoryAccess(destDir, () => paths.locate(destDir).destination);
+      }),
     ),
   );
   const workspaceCandidate = hasWorkspaceConfig(repoRoot, false);
@@ -2004,8 +2042,10 @@ async function buildWithPreflight(
   const priorTracked = workspaceCandidate
     ? inventoryAccess(manifestPath, () => readRootManifestPaths(repoRoot, true))
     : [];
+  if (priorTracked.length > 0) assertOutputParents(repoRoot, manifestPath);
   for (const rel of priorTracked) {
     const file = path.join(repoRoot, rel);
+    assertOutputParents(repoRoot, file);
     inventoryAccess(file, () => paths.locate(file, false));
   }
   const selective = path.resolve(targetPath) !== repoRoot;
@@ -2175,14 +2215,14 @@ async function buildWithPreflight(
       let owner = publication;
       try {
         if (fs.existsSync(transform.output)) {
-          const parent = path.dirname(location.entry.path);
+          assertOutputParents(repoRoot, bundle.destDir);
+          const parent = path.dirname(bundle.destDir);
           if (!fs.existsSync(parent)) {
             guard.checkCreateParent(parent);
             fs.mkdirSync(parent, { recursive: true });
           }
-          // Use the destination identity after its parent exists.
           const entry = paths.locate(bundle.destDir, false).entry;
-          const local = bundlesOnDisk.file(entry);
+          const local = bundlesOnDisk.file(bundle.destDir);
           try {
             fs.mkdirSync(local);
           } catch (error) {
@@ -2279,7 +2319,7 @@ async function buildWithPreflight(
   }
   if (single !== undefined) single.durationMs += performance.now() - siblingDiscoveryStart;
 
-  planOutputCleanup(writers, [], sources, bundleInputs, paths, staged);
+  planOutputCleanup(repoRoot, writers, [], sources, bundleInputs, paths, staged);
   for (const { location } of stagedBundles.values()) guard.checkTree(location.path);
 
   // Look up each spelling again once earlier writers have created their entries.
@@ -2287,6 +2327,7 @@ async function buildWithPreflight(
   const emit = (writer: FileWriter | undefined, resolver = paths): void => {
     if (writer === undefined) return;
     for (const location of writer.locations) {
+      if (writer.kind === 'workspace') assertOutputParents(repoRoot, location.path);
       const { destination, entry } = resolver.locate(location.path);
       if (destination.stat !== undefined) {
         const previous = emitted.get(destination.identity);
@@ -2383,7 +2424,7 @@ async function buildWithPreflight(
     for (const bundle of plan.bundles) {
       const stagedBundle = stagedBundles.get(bundle);
       if (stagedBundle === undefined || deferred.has(stagedBundle)) continue;
-      emitBundle(stagedBundle, guard);
+      emitBundle(stagedBundle, guard, repoRoot);
       for (const { entry } of stagedBundle.writer.locations) staged.bundles.delete(entry.identity);
     }
     plan.durationMs += performance.now() - start;
@@ -2413,7 +2454,7 @@ async function buildWithPreflight(
           ? undefined
           : computeRootArtifacts(repoRoot, installedPlugins, source)),
     );
-    const workspaceOnDisk = new OutputStaging(installedPaths, guard);
+    const workspaceOnDisk = new OutputStaging(repoRoot, installedPaths, guard);
     const existingClaims = new Map<string, string>();
     const claimExistingOutput = (location: OutputPath, error: unknown): boolean => {
       if (!hasErrorCode(error, 'EACCES', 'EPERM', 'EROFS')) return false;
@@ -2436,7 +2477,7 @@ async function buildWithPreflight(
         for (const location of output.conflictingLocations) {
           if (!location.entry.stat?.isFile()) continue;
           try {
-            workspaceOnDisk.file(location.destination);
+            workspaceOnDisk.file(location.path);
           } catch (error) {
             if (hasErrorCode(error, 'EACCES', 'EPERM', 'EROFS')) {
               claimExistingOutput(location, error);
@@ -2476,6 +2517,7 @@ async function buildWithPreflight(
     ];
     const shared = sharedBundleMembers(workspaceWriters, installedWriters, installedPaths, staged);
     const cleanup = planOutputCleanup(
+      repoRoot,
       [...installedWriters, ...workspaceWriters],
       output.orphans,
       sources,
@@ -2499,7 +2541,7 @@ async function buildWithPreflight(
           };
           let stagedFile: string;
           try {
-            stagedFile = workspaceOnDisk.file(location.destination, (directory) => {
+            stagedFile = workspaceOnDisk.file(location.path, (directory) => {
               try {
                 fs.mkdirSync(directory);
                 claimed.set(identity(directory), { writer, location });
@@ -2537,7 +2579,7 @@ async function buildWithPreflight(
     } finally {
       workspaceOnDisk.remove();
     }
-    for (const bundle of deferred) emitBundle(bundle, guard);
+    for (const bundle of deferred) emitBundle(bundle, guard, repoRoot);
 
     const emitWorkspace = (writer: FileWriter | undefined): void => {
       if (writer === undefined) return;
@@ -2549,13 +2591,14 @@ async function buildWithPreflight(
     };
     for (const writer of output.files) emitWorkspace(writer);
     for (const orphan of cleanup) {
+      assertOutputParents(repoRoot, orphan);
       guard.checkTree(orphan);
       fs.rmSync(orphan);
     }
     emitWorkspace(output.manifest);
     workspaceArtifacts = output.artifacts;
   } else {
-    for (const bundle of deferred) emitBundle(bundle, guard);
+    for (const bundle of deferred) emitBundle(bundle, guard, repoRoot);
   }
   const results = pluginBuilds.map((plugin) => buildOnePlugin(plugin, bundleMembers));
   for (const result of results) result.artifacts.push(...workspaceArtifacts);
@@ -2602,7 +2645,7 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
 
     const configCache = createConfigCache();
     let stagingDirectory: string | undefined;
-    const bundlesOnDisk = new OutputStaging(new OutputPathResolver(), guard);
+    const bundlesOnDisk = new OutputStaging(repoRoot, new OutputPathResolver(), guard);
     try {
       return await buildWithPreflight(
         targetPath,

@@ -305,15 +305,18 @@ try {
     },
   });
   const output = result.stdout + result.stderr;
-  const mutations = fs.existsSync(trace)
+  const operations = fs.existsSync(trace)
     ? fs
         .readFileSync(trace, 'utf-8')
         .trim()
         .split('\n')
         .map((line) => JSON.parse(line) as [string, string])
-        .filter(([, file]) => !file.split(path.sep).some((name) => name.startsWith('.aipm-stage-')))
     : [];
-  return { status: result.status, output, mutations };
+  const isStage = ([, file]: [string, string]): boolean =>
+    file.split(path.sep).some((name) => name.startsWith('.aipm-stage-'));
+  const staging = operations.filter(isStage);
+  const mutations = operations.filter((operation) => !isStage(operation));
+  return { status: result.status, output, mutations, staging };
 }
 
 function buildOutput(entry: Interface, count: number): string {
@@ -389,11 +392,6 @@ function expectSchemaFinding(entry: Interface, output: string): void {
     'gemini-extension.json failed schema validation: name: Invalid input: expected string, received undefined',
   );
   expect(output).toContain('Ensure gemini-extension.json has a required string "name" field.');
-}
-
-function linkGeneratedRoot(): void {
-  fs.mkdirSync(path.join(root, 'node_modules/generated'), { recursive: true });
-  fs.symlinkSync('node_modules/generated', path.join(root, '.aipm'), 'dir');
 }
 
 function modelBundleLookup(fold: 'case' | 'ignorable'): void {
@@ -601,7 +599,7 @@ describe.each(['CLI', 'public API'] as const)('build output through the %s', (en
         expectBuildError(
           entry,
           result,
-          `Bundle destination '${bundle}' overlaps plugin source directory '${sibling}' (gemini bundle from plugin 'gem').`,
+          `Cannot use build output '${bundle}': parent '${path.dirname(bundle)}' is a symlink.`,
         );
         expect(read('vendor/addons/sibling/gem/marker.txt')).toBe('Sibling resource\n');
         expect(read('vendor/addons/gem/GEMINI.md')).toBe(CONTEXT);
@@ -981,7 +979,7 @@ syncBuiltinESMExports();
   );
 
   it.skipIf(process.platform === 'win32').each(['a', 'z'])(
-    'reserves bundles reached through nested workspace links (Kiro plugin: %s)',
+    'preserves bundles reached through a redirected root skills directory (Kiro plugin: %s)',
     async (kiro) => {
       const plugin = gemini();
       write(plugin + '/skills/demo/SKILL.md', SKILL);
@@ -1010,11 +1008,7 @@ syncBuiltinESMExports();
       expectBuildError(
         entry,
         result,
-        [
-          `Build output collision at '${path.join(root, member)}': gemini bundle from plugin 'gem' and plugin 'gem' (gemini).`,
-          `Build output collision at '${path.join(root, bridge, 'other/SKILL.md')}': kiro bundle from plugin '${kiro}' and plugin 'gem' (gemini).`,
-          `Build output collision at '${path.join(root, bridge, 'demo')}': kiro bundle from plugin '${kiro}' and plugin 'gem' (gemini).`,
-        ].join('\n'),
+        `Cannot use build output '${path.join(root, 'skills/demo/SKILL.md')}': parent '${path.join(root, 'skills')}' is a symlink.`,
       );
       expect(read(member)).toBe('Previous bundle member\n');
       expect(result.mutations).toEqual([]);
@@ -1088,7 +1082,7 @@ syncBuiltinESMExports();
         expectBuildError(
           entry,
           result,
-          `Bundle destination '${path.join(root, 'dist/gemini/gem')}' overlaps plugin source directory '${sibling}' (gemini bundle from plugin 'gem').`,
+          `Cannot use build output '${path.join(root, 'dist/gemini/gem')}': parent '${path.join(root, 'dist')}' is a symlink.`,
         );
         expect(result.mutations).toEqual([]);
       } else if (layout === 'workspace') {
@@ -1102,7 +1096,7 @@ syncBuiltinESMExports();
         expectBuildError(
           entry,
           result,
-          `Workspace cleanup at '${path.join(root, 'shared/GEMINI.md')}' overlaps plugin source '${sibling}'.`,
+          `Cannot use build output '${path.join(root, 'shared/GEMINI.md')}': parent '${path.join(root, 'shared')}' is a symlink.`,
         );
         expect(result.mutations.some(([, file]) => file === path.join('shared', 'GEMINI.md'))).toBe(
           false,
@@ -1143,7 +1137,7 @@ syncBuiltinESMExports();
       expectBuildError(
         entry,
         result,
-        `Bundle destination '${path.join(root, 'dist/gemini/gem')}' overlaps plugin source directory '${path.join(root, 'plugins/b')}' (gemini bundle from plugin 'gem').`,
+        `Cannot use build output '${path.join(root, 'dist/gemini/gem')}': parent '${path.join(root, 'dist/gemini')}' is a symlink.`,
       );
       expect(read('plugins/b/gem/author.txt')).toBe('Authored sibling resource\n');
       expect(read('plugins/b/skills/demo/SKILL.md')).toBe(SKILL);
@@ -1522,22 +1516,71 @@ export default { version: '0.0.1', targets: ['vercel'] };
     ACCEPTANCE_TIMEOUT,
   );
 
+  it(
+    'publishes root skills and bundle members in real directories',
+    async () => {
+      const plugin = gemini();
+      write('aipm.workspace.ts', WORKSPACE);
+      const skill = 'skills/demo/SKILL.md';
+      write(plugin + '/' + skill, SKILL);
+
+      await expectGenerated(entry, {
+        ...geminiBundle(),
+        ...GEMINI_ROOT,
+        [skill]: SKILL,
+        ['dist/gemini/gem/' + skill]: SKILL,
+        '.aipm/generated-root.json':
+          '{\n  "version": 1,\n  "paths": [\n    "GEMINI.md",\n    "gemini-extension.json",\n    "skills/demo/SKILL.md"\n  ]\n}\n',
+      });
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
+  it.skipIf(process.platform === 'win32').each([false, true])(
+    'refuses a redirected parent of a tracked root skill (retired: %s)',
+    async (retired) => {
+      const plugin = gemini();
+      write('aipm.workspace.ts', WORKSPACE);
+      const skill = 'skills/demo/SKILL.md';
+      write(plugin + '/' + skill, SKILL);
+      expectPass(await invoke(entry, 'build'));
+      expect(read(skill)).toBe(SKILL);
+      if (retired) fs.rmSync(path.join(root, plugin, 'skills'), { recursive: true });
+
+      const parent = path.join(root, 'skills');
+      fs.rmSync(parent, { recursive: true });
+      fs.symlinkSync('foreign', parent, 'dir');
+      write('foreign/demo/SKILL.md', 'Foreign skill\n');
+      const before = snapshot('foreign', plugin, '.aipm/generated-root.json');
+
+      const result = await invoke(entry, 'build', root, { defaultBuild: true });
+      expectBuildError(
+        entry,
+        result,
+        `Cannot use build output '${path.join(root, skill)}': parent '${parent}' is a symlink.`,
+      );
+      expect(result.staging).toEqual([]);
+      expect(read('foreign/demo/SKILL.md')).toBe('Foreign skill\n');
+      expect(snapshot('foreign', plugin, '.aipm/generated-root.json')).toEqual(before);
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
   it.skipIf(process.platform === 'win32')(
-    'emits the generated-root manifest through its directory alias',
+    'refuses a redirected generated-root manifest directory',
     async () => {
       gemini();
       write('aipm.workspace.ts', WORKSPACE);
-      linkGeneratedRoot();
-      const authored = ['plugins', 'aipm.workspace.ts', '.aipm'];
-      const before = snapshot(...authored);
+      fs.mkdirSync(path.join(root, 'foreign'));
+      fs.symlinkSync('foreign', path.join(root, '.aipm'), 'dir');
+      const before = snapshot('foreign');
 
-      await expectGenerated(entry, { ...geminiBundle(), ...GEMINI_ROOT });
-
-      expect(snapshot(...authored)).toEqual(before);
-      expect(read('node_modules/generated/generated-root.json')).toBe(ROOT_MANIFEST);
-      expect(fs.readdirSync(path.join(root, 'node_modules/generated'))).toEqual([
-        'generated-root.json',
-      ]);
+      expectBuildError(
+        entry,
+        await invoke(entry, 'build'),
+        `Cannot use build output '${path.join(root, '.aipm/generated-root.json')}': parent '${path.join(root, '.aipm')}' is a symlink.`,
+      );
+      expect(snapshot('foreign')).toEqual(before);
     },
     ACCEPTANCE_TIMEOUT,
   );
@@ -2030,45 +2073,48 @@ export default { marketplace: { name: manifest.name } };
     async (different) => {
       const plugin = gemini();
       write('aipm.workspace.ts', WORKSPACE);
-      const first = 'GEMINI.md';
-      const second = 'steering/gemini.md';
+      const first = 'skills/demo/NOTE.txt';
+      const second = 'skills/demo/note.txt';
+      const dir = path.join(root, 'skills/demo');
       write(
-        plugin + '/aipm.config.ts',
-        "export default { version: '0.0.1', targets: ['gemini', 'kiro'] };\n",
+        'plugins/kir/aipm.config.ts',
+        "export default { version: '0.0.1', targets: ['kiro'] };\n",
       );
-      write(plugin + '/plugin.json', kiroManifest('gem', 'Demo plugin'));
-      write(plugin + '/' + second, CONTEXT);
-      fs.symlinkSync('.', path.join(root, 'steering'), 'dir');
+      write('plugins/kir/plugin.json', kiroManifest('kir', 'Kiro plugin'));
+      write(plugin + '/' + first, NOTE);
+      write('plugins/kir/' + second, NOTE);
       expectPass(await invoke(entry, 'build'));
       fs.unlinkSync(path.join(root, second));
       fs.appendFileSync(
         preload,
         `
-const alternates = [path.join(root, 'gemini.md'), path.join(root, 'steering/gemini.md')];
-const canonical = path.join(root, 'GEMINI.md');
+const alternate = path.join(root, ${JSON.stringify(second)});
+const canonical = path.join(root, ${JSON.stringify(first)});
 for (const method of ['lstatSync', 'statSync', 'existsSync', 'readFileSync', 'writeFileSync']) {
   const original = fs[method];
-  fs[method] = (file, ...args) => original(alternates.includes(file) ? canonical : file, ...args);
+  fs[method] = (file, ...args) => original(file === alternate ? canonical : file, ...args);
 }
 syncBuiltinESMExports();
 `,
       );
       write(plugin + '/' + first, 'Updated context\n');
-      const steering = different ? 'Updated steering\n' : 'Updated context\n';
-      write(plugin + '/' + second, steering);
+      const secondBytes = different ? 'Updated Kiro note\n' : 'Updated context\n';
+      write('plugins/kir/' + second, secondBytes);
       fs.chmodSync(root, 0o555);
+      fs.chmodSync(dir, 0o555);
       try {
         expectBuildError(
           entry,
           await invoke(entry, 'build'),
           `Build output collision at '${path.join(root, first)}': both '${path.join(root, first)}' and '${path.join(root, second)}' name the same entry.`,
         );
-        expect(read(first)).toBe(CONTEXT);
+        expect(read(first)).toBe(NOTE);
         expect(read('gemini-extension.json')).toBe(MANIFEST);
         expect(read(plugin + '/' + first)).toBe('Updated context\n');
-        expect(read(plugin + '/' + second)).toBe(steering);
+        expect(read('plugins/kir/' + second)).toBe(secondBytes);
       } finally {
         fs.chmodSync(root, 0o755);
+        fs.chmodSync(dir, 0o755);
       }
     },
     ACCEPTANCE_TIMEOUT,
@@ -2176,17 +2222,35 @@ syncBuiltinESMExports();
     ACCEPTANCE_TIMEOUT,
   );
 
-  it.skipIf(process.platform === 'win32')(
-    'tracks both root paths through directory aliases',
+  it.skipIf(process.platform !== 'linux')(
+    'tracks both root paths with equivalent directory spellings',
     async () => {
       gemini();
       write('aipm.workspace.ts', "export default { marketplace: { name: 'example' } };\n");
       write('plugins/gem/skills/a/note.txt', NOTE);
-      write('plugins/gem/skills/b/note.txt', NOTE);
+      write('plugins/gem/skills/A/note.txt', NOTE);
       fs.mkdirSync(path.join(root, 'skills'));
-      fs.mkdirSync(path.join(root, 'storage'));
-      const alias = (name: string) => path.join(root, 'skills', name);
-      for (const name of ['a', 'b']) fs.symlinkSync('../storage', alias(name), 'dir');
+      fs.appendFileSync(
+        preload,
+        `
+const skills = path.join(root, 'skills') + path.sep;
+for (const method of ['lstatSync', 'statSync', 'existsSync', 'readFileSync', 'writeFileSync', 'mkdirSync']) {
+  const original = fs[method];
+  fs[method] = (file, ...args) => {
+    const parts = typeof file === 'string' && file.startsWith(skills)
+      ? file.slice(skills.length).split(path.sep)
+      : [];
+    const name = parts[0]?.startsWith('.aipm-stage-') ? 1 : 0;
+    if (parts[name] === 'A') {
+      parts[name] = 'a';
+      file = skills + parts.join(path.sep);
+    }
+    return original(file, ...args);
+  };
+}
+syncBuiltinESMExports();
+`,
+      );
       const before = tree(path.join(root, 'plugins'));
       const ownership = '.aipm/generated-root.json';
 
@@ -2194,28 +2258,24 @@ syncBuiltinESMExports();
 
       expectPass(result);
       expect(read(ownership)).toBe(
-        '{\n  "version": 1,\n  "paths": [\n    "GEMINI.md",\n    "gemini-extension.json",\n    "skills/a/note.txt",\n    "skills/b/note.txt"\n  ]\n}\n',
+        '{\n  "version": 1,\n  "paths": [\n    "GEMINI.md",\n    "gemini-extension.json",\n    "skills/A/note.txt",\n    "skills/a/note.txt"\n  ]\n}\n',
       );
       expect(read('skills/a/note.txt')).toBe(NOTE);
-      expect(read('skills/b/note.txt')).toBe(NOTE);
-      expect(writes(result, 'skills/a/note.txt') + writes(result, 'skills/b/note.txt')).toBe(1);
+      expect(writes(result, 'skills/a/note.txt') + writes(result, 'skills/A/note.txt')).toBe(1);
       expect(tree(path.join(root, 'plugins'))).toEqual(before);
       expectPass(await invoke(entry, 'validate'));
 
-      fs.rmSync(alias('a'));
       fs.rmSync(path.join(root, 'plugins/gem/skills/a'), { recursive: true });
       const retired = tree(path.join(root, 'plugins'));
-      const survivingAlias = tree(alias('b'));
       result = await invoke(entry, 'build');
 
       expectPass(result);
       expect(read(ownership)).toBe(
-        '{\n  "version": 1,\n  "paths": [\n    "GEMINI.md",\n    "gemini-extension.json",\n    "skills/b/note.txt"\n  ]\n}\n',
+        '{\n  "version": 1,\n  "paths": [\n    "GEMINI.md",\n    "gemini-extension.json",\n    "skills/A/note.txt"\n  ]\n}\n',
       );
-      expect(read('storage/note.txt')).toBe(NOTE);
-      expect(writes(result, 'skills/b/note.txt')).toBe(1);
+      expect(read('skills/a/note.txt')).toBe(NOTE);
+      expect(writes(result, 'skills/a/note.txt')).toBe(1);
       expect(tree(path.join(root, 'plugins'))).toEqual(retired);
-      expect(tree(alias('b'))).toEqual(survivingAlias);
       expectPass(await invoke(entry, 'validate'));
     },
     ACCEPTANCE_TIMEOUT,
@@ -2298,25 +2358,25 @@ syncBuiltinESMExports();
   );
 
   it.skipIf(process.platform === 'win32')(
-    'builds through a disjoint selected host symlink',
+    'refuses a redirected host directory on rebuild',
     async () => {
       const plugin = path.join(root, gemini());
       const host = path.join(root, 'dist', 'gemini');
-      fs.mkdirSync(path.join(root, 'bundles'));
-      fs.mkdirSync(path.dirname(host));
-      fs.symlinkSync('../bundles', host, 'dir');
-      const before = [tree(plugin), tree(host)];
+      expectPass(await invoke(entry, 'build', plugin));
+      fs.rmSync(host, { recursive: true });
+      write('foreign/gem/GEMINI.md', 'Foreign context\n');
+      fs.symlinkSync('../foreign', host, 'dir');
+      const before = snapshot('foreign', 'plugins');
 
       const result = await invoke(entry, 'build', plugin);
-
-      expectPass(result);
-      expect(result.output).toContain('2 artifact(s)');
-      expect(read('bundles/gem/gemini-extension.json')).toBe(MANIFEST);
-      expect(read('bundles/gem/GEMINI.md')).toBe(CONTEXT);
-      expect(writes(result, 'dist/gemini/gem/gemini-extension.json')).toBe(1);
-      expect(writes(result, 'dist/gemini/gem/GEMINI.md')).toBe(1);
-      expect([tree(plugin), tree(host)]).toEqual(before);
-      expectPass(await invoke(entry, 'validate', plugin));
+      expectBuildError(
+        entry,
+        result,
+        `Cannot use build output '${path.join(host, 'gem')}': parent '${host}' is a symlink.`,
+      );
+      expect(result.staging).toEqual([]);
+      expect(read('foreign/gem/GEMINI.md')).toBe('Foreign context\n');
+      expect(snapshot('foreign', 'plugins')).toEqual(before);
     },
     ACCEPTANCE_TIMEOUT,
   );

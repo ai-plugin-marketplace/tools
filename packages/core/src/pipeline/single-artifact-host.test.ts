@@ -778,7 +778,7 @@ describe('runBuild — output ownership across phases', () => {
     fs.symlinkSync(gemSkills, kiroDist, 'junction');
 
     await expect(runBuild(path.join(repo.repoRoot, 'plugins', 'kir'))).rejects.toThrow(
-      /Build output collision.*gemini bundle.*kiro bundle/s,
+      `Cannot use build output '${path.join(kiroDist, 'kir')}': parent '${kiroDist}' is a symlink.`,
     );
     expect(fs.readFileSync(path.join(gemSkills, 'kir', 'SKILL.md'), 'utf-8')).toBe(
       '# Gemini skill\n',
@@ -959,7 +959,9 @@ describe('runBuild — output ownership across phases', () => {
     fs.mkdirSync(gemini, { recursive: true });
     fs.symlinkSync(gemini, path.join(repo.repoRoot, 'dist', 'kiro'), 'junction');
 
-    await expect(runBuild(repo.repoRoot)).rejects.toThrow(/gemini.*kiro/s);
+    await expect(runBuild(repo.repoRoot)).rejects.toThrow(
+      /Cannot use build output .*kiro[/\\]combo.*parent .*kiro.*is a symlink/,
+    );
     expect(fs.readdirSync(gemini)).toEqual([]);
   });
 
@@ -990,7 +992,11 @@ describe('runBuild — output ownership across phases', () => {
           return;
         }
 
-        await expect(runBuild(repo.repoRoot)).rejects.toThrow(/root-artifact-collision.*gem.*kir/);
+        const diagnostic =
+          alias === 'symlink'
+            ? `parent '${path.join(repo.repoRoot, 'skills', second)}' is a symlink.`
+            : /root-artifact-collision.*gem.*kir/;
+        await expect(runBuild(repo.repoRoot)).rejects.toThrow(diagnostic);
         expect(exists(skill, 'data.txt')).toBe(false);
         expect(
           ofCode(
@@ -1003,7 +1009,7 @@ describe('runBuild — output ownership across phases', () => {
   }
 
   it.skipIf(process.platform !== 'linux')(
-    'keeps distinct configured names with distinct symlink targets',
+    'keeps distinct configured directory names on a case-sensitive filesystem',
     async () => {
       const gem = geminiPlugin('gem');
       const kir = kiroPlugin('kir');
@@ -1018,13 +1024,8 @@ describe('runBuild — output ownership across phases', () => {
       );
       const root = repo.repoRoot;
       if (exists(path.join(root, 'plugins', 'gem'), second)) return;
-      for (const [name, dir] of [
-        [first, 'first'],
-        [second, 'second'],
-      ] as const) {
-        fs.mkdirSync(path.join(root, 'skills', dir), { recursive: true });
-        fs.symlinkSync(dir, path.join(root, name), 'dir');
-      }
+      fs.mkdirSync(path.join(root, first), { recursive: true });
+      fs.mkdirSync(path.join(root, second), { recursive: true });
       await build(root, { failFast: true });
       expect(fs.readFileSync(path.join(root, first, 'data.txt'), 'utf-8')).toBe('Gemini\n');
       expect(fs.readFileSync(path.join(root, second, 'data.txt'), 'utf-8')).toBe('Kiro\n');
@@ -1158,11 +1159,11 @@ describe('runBuild — output ownership across phases', () => {
     },
   );
 
-  it('keeps a root file when its current writer uses a different parent alias', async () => {
+  it('keeps a root file when its current writer uses an equivalent parent spelling', async () => {
     const gemini = geminiPlugin('gem');
     const kiro = kiroPlugin('kir');
-    const first = 'skills/a/data.txt';
-    const second = 'skills/b/data.txt';
+    const first = 'skills/café/data.txt';
+    const second = 'skills/cafe\u0301/data.txt';
     repo = synthRegistryRepo(
       [
         { ...gemini, files: { ...gemini.files, [first]: 'shared' } },
@@ -1170,20 +1171,25 @@ describe('runBuild — output ownership across phases', () => {
       ],
       WORKSPACE,
     );
-    const abs = path.join(repo.repoRoot, first);
+    const root = repo.repoRoot;
+    const abs = path.join(root, first);
     fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.symlinkSync(path.dirname(abs), path.dirname(path.join(repo.repoRoot, second)), 'junction');
-    await runBuild(repo.repoRoot);
-    expect(readSidecarPaths(repo.repoRoot)).toContain(first);
-    expect(readSidecarPaths(repo.repoRoot)).toContain(second);
-    expect((await runValidate(repo.repoRoot, { ci: true })).passed).toBe(true);
+    filesystem.normalizedRoot = root;
+    try {
+      await runBuild(root);
+      expect(readSidecarPaths(root)).toContain(first);
+      expect(readSidecarPaths(root)).toContain(second);
+      expect((await runValidate(root, { ci: true })).passed).toBe(true);
 
-    fs.rmSync(path.join(repo.repoRoot, 'plugins', 'gem', first));
-    await runBuild(repo.repoRoot);
-    expect(fs.readFileSync(abs, 'utf-8')).toBe('shared');
-    expect(readSidecarPaths(repo.repoRoot)).not.toContain(first);
-    expect(readSidecarPaths(repo.repoRoot)).toContain(second);
-    expect((await runValidate(repo.repoRoot, { ci: true })).passed).toBe(true);
+      fs.rmSync(path.join(root, 'plugins', 'gem', first));
+      await runBuild(root);
+      expect(fs.readFileSync(abs, 'utf-8')).toBe('shared');
+      expect(readSidecarPaths(root)).not.toContain(first);
+      expect(readSidecarPaths(root)).toContain(second);
+      expect((await runValidate(root, { ci: true })).passed).toBe(true);
+    } finally {
+      filesystem.normalizedRoot = '';
+    }
   });
 
   it.each([false, true])(
@@ -1841,7 +1847,7 @@ describe('runBuild — staged bundle destinations and inputs', () => {
       const mutations = repositoryMutations(root);
 
       await expect(build(root, { failFast: true })).rejects.toThrow(
-        `'${path.join(root, parent)}' is not a directory`,
+        `parent '${path.join(root, parent)}' is a symlink.`,
       );
       expect(mutations().filter((file) => !file.startsWith('dist/'))).toEqual([]);
       expect(fs.readFileSync(source, 'utf-8')).toBe('# gem\n');

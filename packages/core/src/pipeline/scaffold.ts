@@ -535,7 +535,7 @@ function fillMissingJsonFields(
  * Top-level directories no target validator reads. The pre-write check's copy links to them
  * instead of copying them.
  */
-const UNCOPIED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist']);
+const UNCOPIED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git']);
 
 /**
  * The first part of `rel` under `pluginDir` that is a symlink, or the file itself when it exists
@@ -564,10 +564,16 @@ function retargetLinks(dir: string, from: string, to: string): void {
     const abs = path.join(dir, entry.name);
     if (dir === to && UNCOPIED_DIRS.has(entry.name)) continue;
     if (entry.isSymbolicLink()) {
+      // Resolve through the real filesystem (so `link/..` means what the OS makes it mean).
       const original = path.join(from, path.relative(to, abs));
-      const resolved = path.resolve(path.dirname(original), fs.readlinkSync(abs));
-      // The plugin may be named through a link of its own (macOS /tmp is /private/tmp).
-      const rel = [from, fs.realpathSync(from)]
+      let resolved: string;
+      try {
+        resolved = fs.realpathSync(original);
+      } catch {
+        resolved = path.resolve(path.dirname(original), fs.readlinkSync(abs)); // dangling
+      }
+      const realFrom = fs.realpathSync(from);
+      const rel = [realFrom, from]
         .map((base) => path.relative(base, resolved))
         .find((r) => r === '' || (!r.startsWith('..') && !path.isAbsolute(r)));
       fs.unlinkSync(abs);
@@ -761,6 +767,21 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
     }
     if (filled === 'unchanged') preserved.push(file.path);
     else toWrite.push({ path: file.path, content: filled.content });
+  }
+
+  // The shared files are what the pre-write check judges, so it must see exactly what the
+  // target's validator sees: refuse, changing nothing, when one is a link or not a regular file.
+  if (!legacyKiroPower) {
+    for (const shared of SHARED_SCAFFOLD_FILES) {
+      const stat = fs.lstatSync(path.join(pluginDir, shared), { throwIfNoEntry: false });
+      if (stat !== undefined && !stat.isFile()) {
+        throw new Error(
+          `Cannot add target '${target}': ${shared} is a symlink or not a regular file, so it ` +
+            `cannot be checked for '${target}'. Replace it with a regular file, then add the ` +
+            'target again.',
+        );
+      }
+    }
   }
 
   // Every write must create or replace a regular file inside the plugin, never go through a

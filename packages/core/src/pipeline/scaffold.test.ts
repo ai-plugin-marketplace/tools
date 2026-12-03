@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
 import { runBuild } from './build.js';
+import type { TargetId } from './types.js';
 import {
   parseDeclaredTargets,
   renderAipmConfig,
@@ -380,101 +381,102 @@ describe('runAddTarget', () => {
     mcpServers: { odd: { type: 'carrier-pigeon', url: 'https://example.com' } },
   });
 
-  it('leaves symlinked shared files and their targets byte-identical when it refuses', async () => {
-    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
-    const pluginDir = path.join(tmpDir, 'my-plugin');
-    // plugin.json is an absolute link to a richer manifest inside the plugin.
-    const realManifest = path.join(pluginDir, 'meta', 'manifest.json');
-    fs.mkdirSync(path.dirname(realManifest));
-    fs.writeFileSync(
-      realManifest,
-      JSON.stringify({ name: 'my-plugin', version: '0.0.1', description: 'Mine', x: 1 }),
-      'utf-8',
-    );
-    fs.rmSync(path.join(pluginDir, 'plugin.json'));
-    fs.symlinkSync(realManifest, path.join(pluginDir, 'plugin.json'));
-    fs.writeFileSync(path.join(pluginDir, 'mcp.json'), KIRO_INVALID_MCP, 'utf-8');
-    const manifestBefore = read(pluginDir, 'meta/manifest.json');
-    const configBefore = read(pluginDir, 'aipm.config.ts');
-
-    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/plugin\.json is a symlink/);
-    expect(fs.lstatSync(path.join(pluginDir, 'plugin.json')).isSymbolicLink()).toBe(true);
-    expect(read(pluginDir, 'meta/manifest.json')).toBe(manifestBefore);
-    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
-  });
-
-  it('checks a shared mcp.json that links outside the plugin by what it points to', async () => {
-    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
-    const pluginDir = path.join(tmpDir, 'my-plugin');
-    fs.writeFileSync(path.join(tmpDir, 'shared.json'), KIRO_INVALID_MCP, 'utf-8');
-    fs.symlinkSync('../shared.json', path.join(pluginDir, 'mcp.json'));
-    const configBefore = read(pluginDir, 'aipm.config.ts');
-
-    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/would not be valid for 'kiro'/);
-    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
-  });
-
-  it('refuses when a shared manifest links outside the plugin, even if it needs no fields', async () => {
-    await runScaffold('my-plugin', tmpDir, { targets: ['kiro'] });
-    const pluginDir = path.join(tmpDir, 'my-plugin');
-    fs.renameSync(path.join(pluginDir, 'plugin.json'), path.join(tmpDir, 'shared-manifest.json'));
-    fs.symlinkSync('../shared-manifest.json', path.join(pluginDir, 'plugin.json'));
-    const configBefore = read(pluginDir, 'aipm.config.ts');
-
-    await expect(runAddTarget(pluginDir, 'open-plugins')).rejects.toThrow(
-      /would not be valid for 'open-plugins'/,
-    );
-    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
-  });
-
-  it('refuses when a shared mcp.json links to a directory', async () => {
-    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
-    const pluginDir = path.join(tmpDir, 'my-plugin');
-    fs.mkdirSync(path.join(pluginDir, 'assets', 'config'), { recursive: true });
-    fs.symlinkSync('assets/config', path.join(pluginDir, 'mcp.json'));
-    const configBefore = read(pluginDir, 'aipm.config.ts');
-
-    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/would not be valid for 'kiro'/);
-    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
-  });
-
-  it('adds the target when a valid shared mcp.json is an absolute link inside the plugin', async () => {
-    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
-    const pluginDir = path.join(tmpDir, 'my-plugin');
-    const real = path.join(pluginDir, 'assets', 'mcp.json');
-    fs.mkdirSync(path.dirname(real), { recursive: true });
-    fs.writeFileSync(
-      real,
-      JSON.stringify({
-        $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
-        mcpServers: { ok: { type: 'stdio', command: 'node', args: ['server.js'] } },
-      }),
-      'utf-8',
-    );
-    fs.symlinkSync(real, path.join(pluginDir, 'mcp.json'));
-    const realBefore = read(pluginDir, 'assets/mcp.json');
-
-    await runAddTarget(pluginDir, 'kiro');
-
-    expect(read(pluginDir, 'aipm.config.ts')).toContain("'kiro'");
-    expect(read(pluginDir, 'assets/mcp.json')).toBe(realBefore);
-  });
-
-  it.each(['dist', 'node_modules', '.git'])(
-    'adds the target when the shared manifest links into %s/',
-    async (dir) => {
-      await runScaffold('my-plugin', tmpDir, { targets: ['kiro'] });
+  it.each<[string, string, TargetId, (pluginDir: string) => void]>([
+    [
+      'plugin.json as an absolute link inside the plugin',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.mkdirSync(path.join(dir, 'meta'));
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, 'meta', 'manifest.json'));
+        fs.symlinkSync(path.join(dir, 'meta', 'manifest.json'), path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'plugin.json linking into top-level dist/',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.mkdirSync(path.join(dir, 'dist'));
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, 'dist', 'manifest.json'));
+        fs.symlinkSync('dist/manifest.json', path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'plugin.json linking outside the plugin',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, '..', 'shared-manifest.json'));
+        fs.symlinkSync('../shared-manifest.json', path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'plugin.json through bridge/.. where bridge links outside',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, 'manifest.json'));
+        fs.mkdirSync(path.join(dir, '..', 'elsewhere', 'deep'), { recursive: true });
+        fs.symlinkSync(path.join(dir, '..', 'elsewhere', 'deep'), path.join(dir, 'bridge'));
+        fs.symlinkSync('bridge/../manifest.json', path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'mcp.json linking outside the plugin',
+      'open-plugins',
+      'kiro',
+      (dir) => {
+        fs.writeFileSync(path.join(dir, '..', 'shared.json'), KIRO_INVALID_MCP, 'utf-8');
+        fs.symlinkSync('../shared.json', path.join(dir, 'mcp.json'));
+      },
+    ],
+    [
+      'mcp.json linking to a directory',
+      'open-plugins',
+      'kiro',
+      (dir) => {
+        fs.mkdirSync(path.join(dir, 'assets', 'config'), { recursive: true });
+        fs.symlinkSync('assets/config', path.join(dir, 'mcp.json'));
+      },
+    ],
+  ])(
+    'refuses, changing nothing, when a shared file is a link: %s',
+    async (_case, from, to, link) => {
+      await runScaffold('my-plugin', tmpDir, { targets: [from as TargetId] });
       const pluginDir = path.join(tmpDir, 'my-plugin');
-      const linked = path.join(pluginDir, 'assets', dir, 'manifest.json');
-      fs.mkdirSync(path.dirname(linked), { recursive: true });
-      fs.renameSync(path.join(pluginDir, 'plugin.json'), linked);
-      fs.symlinkSync(`assets/${dir}/manifest.json`, path.join(pluginDir, 'plugin.json'));
+      link(pluginDir);
+      // Every entry under the temp root: its kind, and a file's bytes or a link's text.
+      const snapshot = (): string[] =>
+        fs
+          .readdirSync(tmpDir, { recursive: true, encoding: 'utf-8' })
+          .sort()
+          .map((rel) => {
+            const abs = path.join(tmpDir, rel);
+            const stat = fs.lstatSync(abs);
+            if (stat.isSymbolicLink()) return `${rel} -> ${fs.readlinkSync(abs)}`;
+            return stat.isFile() ? `${rel}: ${fs.readFileSync(abs, 'utf-8')}` : `${rel}/`;
+          });
+      const before = snapshot();
 
-      await runAddTarget(pluginDir, 'open-plugins');
-
-      expect(read(pluginDir, 'aipm.config.ts')).toContain("'open-plugins'");
+      await expect(runAddTarget(pluginDir, to)).rejects.toThrow(
+        /is a symlink or not a regular file/,
+      );
+      expect(snapshot()).toStrictEqual(before);
     },
   );
+
+  it('is not blocked by a link elsewhere in the plugin into top-level dist/', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['kiro'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    fs.mkdirSync(path.join(pluginDir, 'dist', 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'dist', 'notes', 'README.md'), '# Notes\n', 'utf-8');
+    fs.symlinkSync('dist/notes', path.join(pluginDir, 'notes'));
+
+    await runAddTarget(pluginDir, 'open-plugins');
+
+    expect(read(pluginDir, 'aipm.config.ts')).toContain("'open-plugins'");
+  });
 
   it('adds the target when a shared mcp.json is valid for it', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });

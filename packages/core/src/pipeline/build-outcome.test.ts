@@ -1,6 +1,8 @@
 import {
+  isNormalizerError,
   isObservingRepositoryReader,
   isRepositoryReadError,
+  observeRepositoryIo,
   repositoryInvocation,
 } from './repository-fs.js';
 import fs from 'node:fs';
@@ -371,6 +373,36 @@ it.each([
     afterBuild.recordConfigError(repo.repoRoot, error);
     expect(isRepositoryReadError(standalone, error)).toBe(true);
   }
+});
+
+it('keeps a wrapped callback error attributed to its repository read', () => {
+  const { fs: reader, findings } = observeRepositoryIo();
+  const sidecar = path.resolve('hooks/hooks.json.generated');
+  const cause = Object.assign(new Error('Cannot read hooks sidecar'), { code: 'EACCES' });
+  const wrapped = new Error('Cannot check hooks ownership', { cause });
+  vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+    throw cause;
+  });
+  syncBuiltinESMExports();
+
+  expect(() => {
+    reader.runNormalizer(path.dirname(sidecar), () => {
+      try {
+        reader.readFileSync(sidecar, 'utf-8');
+      } catch {
+        throw wrapped;
+      }
+    });
+  }).toThrow(wrapped);
+  expect(isRepositoryReadError(reader, wrapped)).toBe(true);
+  expect(isNormalizerError(reader, wrapped)).toBe(false);
+  expect(findings()).toStrictEqual([
+    {
+      severity: 'hard',
+      code: 'freshness-io',
+      message: `Cannot read hooks sidecar ('${sidecar}')`,
+    },
+  ]);
 });
 
 function geminiRepo(workspace?: { name: string }): SynthRegistryRepo {

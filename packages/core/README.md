@@ -60,12 +60,15 @@ passing outcome matches the artifact bytes, file modes, entry kinds, symlink tar
 findings from compiled `origin/main`’s `build()` followed by `validate()` when both builds use
 the same generator version. A fail-fast build preserves the error from `build()` when it
 rejects. Without fail-fast, a build that stops after a recorded read failure returns completed
-plugin results and hard findings for the failed reads and any separate build error. This recovery
-applies when fail-fast can be determined without invoking an accessor or proxy. Core writes
-during the build phase produce hard findings without fail-fast and reject with the original
-error in fail-fast mode. Standalone validation failures such as creating or removing a
-temporary bundle directory return the completed results with a hard, plugin-free finding naming
-the path in either mode. Artifact drift is hard in CI and soft locally.
+plugin results and hard findings for the failed reads and any separate build error. The fail-fast
+option is read once after the build stops on this recovery path. A core write that stops the build
+produces a hard finding without fail-fast and rejects with the original error in fail-fast mode.
+Observed failures tolerated by post-build validation are included in the outcome, even if standalone
+validation succeeds. For example, a failed repo-root bundle temp directory creation produces a hard,
+plugin-free `freshness-io` finding at the attempted path prefix. Standalone validation failures,
+including escaped normalizer exceptions and temporary bundle directory creation and cleanup, return
+the completed results with a hard, plugin-free finding naming the path and set `validation.passed`
+to false in either mode. Artifact drift is hard in CI and soft locally.
 
 The invocation’s repository reader covers core’s own reads. It preserves native presence
 decisions and missing optional inputs. When a presence check returns false, the reader checks
@@ -80,8 +83,7 @@ The reader’s scope excludes the normalizer’s internal reads and error handli
 and config-loader reads. As on main, the normalizer may treat failed reads as absence or return
 schema findings. A denied Kiro steering or Cursor rules lookup can be treated as absence.
 An unreadable or oversized Open Plugins `mcp.json` produces a soft schema finding.
-An exception that escapes the normalizer rejects with the original error in fail-fast mode or
-produces a hard finding with the completed results otherwise. Core records read warnings from
+Core records read warnings from
 the first 64 KiB of stderr from its Git listing command. Stderr does not count toward the listing
 size limit.
 

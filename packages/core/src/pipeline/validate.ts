@@ -1746,9 +1746,8 @@ export async function checkRootArtifactFreshness(
     rethrowRepositoryInternalError(err);
     // A plugin config that won't load is reported per-plugin as envelope-invalid elsewhere; only
     // surface the inability to compute the root oracle as freshness drift when freshness is checked.
-    if (isNormalizerError(fs, err)) throw err;
     if (skipFreshness) return [];
-    if (isRepositoryWriteError(fs, err)) throw err;
+    if (isNormalizerError(fs, err) || isRepositoryWriteError(fs, err)) throw err;
     const message = err instanceof Error ? err.message : String(err);
     return [
       freshnessFinding(

@@ -1264,7 +1264,7 @@ export function runBuildWithReader(
   return generateAndValidateBuild(targetPath, opts, fs, results);
 }
 
-export function enforceBuildValidation(validation: ValidationResult, opts?: BuildOptions): boolean {
+export function enforceBuildValidation(validation: ValidationResult, opts?: BuildOptions): void {
   const failFast = Boolean(opts?.failFast);
   if (failFast && !validation.passed) {
     const hardFindings = validation.findings.filter((f) => f.severity === 'hard');
@@ -1275,8 +1275,6 @@ export function enforceBuildValidation(validation: ValidationResult, opts?: Buil
       `Build produced ${String(hardFindings.length)} hard validation finding(s):\n${summary}`,
     );
   }
-
-  return failFast;
 }
 
 /**

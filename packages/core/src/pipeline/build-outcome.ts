@@ -1,7 +1,5 @@
-import { types } from 'node:util';
 import { enforceBuildValidation, runBuildWithReader } from './build.js';
 import {
-  isNormalizerError,
   isRepositoryReadError,
   isRepositoryWriteError,
   observeRepositoryIo,
@@ -12,15 +10,12 @@ import { runValidateWithReader } from './validate.js';
 import type { BuildOptions, BuildOutcome, BuildResult, ValidationResult } from './types.js';
 
 function canReturnBuildFindings(opts: BuildOptions | undefined): boolean {
-  // Build can reject before it reaches the failFast property access.
-  let options: object | null = opts ?? null;
-  while (options !== null) {
-    if (types.isProxy(options)) return false;
-    const descriptor = Object.getOwnPropertyDescriptor(options, 'failFast');
-    if (descriptor !== undefined) return 'value' in descriptor && !descriptor.value;
-    options = Reflect.getPrototypeOf(options);
+  try {
+    return !opts?.failFast;
+  } catch {
+    // A failed option lookup must preserve the build rejection.
+    return false;
   }
-  return true;
 }
 
 /**
@@ -56,12 +51,12 @@ function canReturnBuildFindings(opts: BuildOptions | undefined): boolean {
  *
  * With {@link BuildOptions.failFast}, the build phase preserves the original rejection from
  * `build()`. If fail-fast is disabled and the build stops after a recorded read failure or a core
- * write failure, the outcome includes completed plugin results and hard findings. Recovery
- * applies when the fail-fast setting is available without invoking an accessor or proxy.
- * Standalone validation failures, including temporary directory creation and cleanup, return the
- * completed results with a hard finding in either mode. An exception that escapes the
- * normalizer during standalone validation still rejects with the original error in fail-fast
- * mode and produces a hard finding otherwise.
+ * write failure, the outcome includes completed plugin results and hard findings. On this recovery
+ * path, the fail-fast option is read once after the build stops.
+ * Observed failures that the build's post-build validation tolerates are included in the outcome,
+ * even when standalone validation succeeds. Standalone validation failures return completed
+ * results with a hard, plugin-free finding naming the path in either mode. This includes escaped
+ * normalizer exceptions and temporary bundle directory creation and cleanup failures.
  *
  * @public
  */
@@ -75,15 +70,14 @@ export async function buildWithOutcome(
   try {
     buildValidation = await runBuildWithReader(targetPath, fs, opts, results);
   } catch (error) {
-    const writeError = isRepositoryWriteError(fs, error);
-    if ((!writeError && !hasFailures()) || !canReturnBuildFindings(opts)) throw error;
+    if (!hasFailures() || !canReturnBuildFindings(opts)) throw error;
     const findings = ioFindings();
-    if (writeError || !isRepositoryReadError(fs, error)) {
-      findings.push(validationFailure(fs, error, targetPath));
+    if (!isRepositoryReadError(fs, error) && !isRepositoryWriteError(fs, error)) {
+      findings.push(validationFailure(error, targetPath));
     }
     return { results, validation: { findings, passed: false } };
   }
-  const failFast = enforceBuildValidation(buildValidation, opts);
+  enforceBuildValidation(buildValidation, opts);
   const validationReader = nextRepositoryReadPhase(fs);
 
   let findings: BuildOutcome['validation']['findings'];
@@ -92,12 +86,11 @@ export async function buildWithOutcome(
       ci: Boolean(process.env['CI']),
     }));
   } catch (error) {
-    const writeError = isRepositoryWriteError(validationReader, error);
-    if (failFast && isNormalizerError(validationReader, error)) throw error;
     findings =
-      writeError || !isRepositoryReadError(validationReader, error)
-        ? [validationFailure(validationReader, error, targetPath)]
-        : [];
+      isRepositoryReadError(validationReader, error) ||
+      isRepositoryWriteError(validationReader, error)
+        ? []
+        : [validationFailure(error, targetPath)];
   }
   findings = [...findings, ...ioFindings()];
 

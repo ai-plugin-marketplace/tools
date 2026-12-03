@@ -50,7 +50,7 @@ boolean
 
 </td><td>
 
-_(Optional)_ Throw an error summarizing hard structural findings after artifact generation and validation. [buildWithOutcome()](./core.buildwithoutcome.md) uses the same post-build checks as [build()](./core.build.md)<!-- -->. Findings from standalone validation and observed filesystem failures are included in the outcome. An exception that escapes the normalizer rejects even during standalone validation. Default: false.
+_(Optional)_ Throw an error summarizing hard structural findings after artifact generation and validation. [buildWithOutcome()](./core.buildwithoutcome.md) uses the same post-build checks as [build()](./core.build.md)<!-- -->. Findings from standalone validation, including exceptions that escape the normalizer in that phase, are included in the outcome. Default: false.
 
 
 </td></tr>

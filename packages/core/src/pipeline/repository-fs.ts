@@ -130,13 +130,22 @@ function repositoryErrorCode(error: unknown): string | undefined {
   }
 }
 
+function repositoryErrorField(error: unknown, field: string): string | undefined {
+  try {
+    const value: unknown = error instanceof Error ? Reflect.get(error, field) : undefined;
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 interface RepositoryIo {
   failFast?: (() => boolean) | undefined;
   failures: Map<string, string>;
   errors: Set<unknown>;
   discoveryDeniedParents: Set<string>;
   normalizerErrors: Set<unknown>;
-  outputErrors: Map<unknown, string>;
+  outputErrors: Set<unknown>;
 }
 
 export function observeRepositoryIo() {
@@ -145,7 +154,7 @@ export function observeRepositoryIo() {
     errors: new Set(),
     discoveryDeniedParents: new Set(),
     normalizerErrors: new Set(),
-    outputErrors: new Map(),
+    outputErrors: new Set(),
   };
   const fs = createObservingReader(io);
   return Object.freeze({
@@ -281,11 +290,11 @@ export function nextRepositoryReadPhase(
   return createObservingReader({ ...io, failFast });
 }
 
-function isObservedIoError(io: RepositoryIo | undefined, error: unknown): boolean {
-  if (io === undefined) return false;
+function hasErrorCause(errors: Set<unknown> | undefined, error: unknown): boolean {
+  if (errors === undefined) return false;
   const seen = new Set<unknown>();
   while (!seen.has(error)) {
-    if (io.errors.has(error)) return true;
+    if (errors.has(error)) return true;
     seen.add(error);
     try {
       if (!(error instanceof Error)) return false;
@@ -300,7 +309,7 @@ function isObservedIoError(io: RepositoryIo | undefined, error: unknown): boolea
 }
 
 export function isRepositoryReadError(reader: InvocationRepositoryFs, error: unknown): boolean {
-  return isObservedIoError(RepositoryReader.scope(readerProducer, reader).io, error);
+  return hasErrorCause(RepositoryReader.scope(readerProducer, reader).io?.errors, error);
 }
 
 export function isNormalizerError(reader: InvocationRepositoryFs, error: unknown): boolean {
@@ -308,16 +317,11 @@ export function isNormalizerError(reader: InvocationRepositoryFs, error: unknown
 }
 
 export function isRepositoryWriteError(reader: InvocationRepositoryFs, error: unknown): boolean {
-  return RepositoryReader.scope(readerProducer, reader).io?.outputErrors.has(error) === true;
+  return hasErrorCause(RepositoryReader.scope(readerProducer, reader).io?.outputErrors, error);
 }
 
-export function validationFailure(
-  reader: ObservingRepositoryFs,
-  error: unknown,
-  targetPath: string,
-): BuildFreshnessIoFinding {
-  const { io } = RepositoryReader.scope(readerProducer, reader);
-  const file = io?.outputErrors.get(error) ?? path.resolve(targetPath);
+export function validationFailure(error: unknown, targetPath: string): BuildFreshnessIoFinding {
+  const file = path.resolve(targetPath);
   const reason = describeRepositoryError(error, 'Validation failed');
   return { severity: 'hard', code: 'freshness-io', message: `${reason} ('${file}')` };
 }
@@ -331,7 +335,7 @@ export function continueAfterRepositoryReadError(
 }
 
 function continueAfterReadError(io: RepositoryIo | undefined, error: unknown): boolean {
-  return isObservedIoError(io, error) && io?.failFast?.() !== true;
+  return hasErrorCause(io?.errors, error) && io?.failFast?.() !== true;
 }
 
 // Identify the directory blocking a discovery lookup, following any accessible symlink.
@@ -425,7 +429,17 @@ function createRepositoryFs(io?: RepositoryIo) {
   function record(error: unknown, failedPath: string, destination?: string): void {
     if (io === undefined) return;
     io.errors.add(error);
-    const reason = describeRepositoryError(error, 'Could not read repository input');
+    recordFinding(io, error, failedPath, 'Could not read repository input', destination);
+  }
+
+  function recordFinding(
+    io: RepositoryIo,
+    error: unknown,
+    failedPath: string,
+    fallback: string,
+    destination?: string,
+  ): void {
+    const reason = describeRepositoryError(error, fallback);
     const key =
       failedPath +
       '\0' +
@@ -453,7 +467,8 @@ function createRepositoryFs(io?: RepositoryIo) {
     try {
       return operation();
     } catch (error) {
-      io.outputErrors.set(error, file);
+      io.outputErrors.add(error);
+      recordFinding(io, error, file, 'Could not write repository output');
       throw error;
     }
   }
@@ -494,32 +509,26 @@ function createRepositoryFs(io?: RepositoryIo) {
     try {
       return operation();
     } catch (error) {
-      io.normalizerErrors.add(error);
-      if (!io.errors.has(error)) recordNormalizerError(error, source);
+      if (!hasErrorCause(io.errors, error) && !hasErrorCause(io.outputErrors, error)) {
+        io.normalizerErrors.add(error);
+        recordNormalizerError(error, source);
+      }
       throw error;
     }
   }
 
   function recordNormalizerError(error: unknown, source: string): void {
-    if (!(error instanceof Error)) {
-      record(error, source);
-      return;
+    if (repositoryErrorCode(error) === 'ERR_ACCESS_DENIED') {
+      const resource = repositoryErrorField(error, 'resource');
+      if (resource !== undefined) {
+        record(error, resource);
+        return;
+      }
     }
-    if (
-      repositoryErrorCode(error) === 'ERR_ACCESS_DENIED' &&
-      'resource' in error &&
-      typeof error.resource === 'string'
-    ) {
-      record(error, error.resource);
-      return;
-    }
-    const file = 'path' in error && typeof error.path === 'string' ? error.path : source;
+    const file = repositoryErrorField(error, 'path') ?? source;
     const destination =
-      'syscall' in error &&
-      error.syscall === 'copyfile' &&
-      'dest' in error &&
-      typeof error.dest === 'string'
-        ? error.dest
+      repositoryErrorField(error, 'syscall') === 'copyfile'
+        ? repositoryErrorField(error, 'dest')
         : undefined;
     record(error, file, destination);
   }

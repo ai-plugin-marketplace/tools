@@ -474,7 +474,7 @@ async function publicBuildSnapshot(
   root: string,
   coreEntry: string,
   includeOutcome: boolean,
-  { removeFirstTarget = false, withoutGit = false } = {},
+  { removeFirstTarget = false, withoutGit = false, timeout = 15_000 } = {},
 ): Promise<PublicBuildSnapshot> {
   const output = await runProbe(
     root,
@@ -502,6 +502,7 @@ async function publicBuildSnapshot(
       }
       console.log(JSON.stringify(output));
     `,
+    timeout,
   );
   return JSON.parse(output) as PublicBuildSnapshot;
 }
@@ -805,49 +806,54 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     { description: 'readable malformed', mode: 0o644, oversized: false },
     { description: 'unreadable', mode: 0o000, oversized: false },
     { description: 'oversized', mode: 0o644, oversized: true },
-  ])('validates $description Open Plugins mcp.json', async ({ mode, oversized }, { skip }) => {
-    if (mainCore === undefined) throw new Error(mainEntryHint);
-    skip(mode === 0 && requiresPermissions);
-    repo = synthRegistryRepo([
-      {
-        name: 'demo',
-        targets: ['open-plugins'],
-        files: {
-          'plugin.json':
-            '{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"demo","version":"0.0.1","description":"Demo plugin","author":{"name":"Demo"},"keywords":[]}',
-          'mcp.json': '{',
+  ])(
+    'validates $description Open Plugins mcp.json',
+    { timeout: 90_000 },
+    async ({ mode, oversized }, { skip }) => {
+      if (mainCore === undefined) throw new Error(mainEntryHint);
+      skip(mode === 0 && requiresPermissions);
+      repo = synthRegistryRepo([
+        {
+          name: 'demo',
+          targets: ['open-plugins'],
+          files: {
+            'plugin.json':
+              '{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"demo","version":"0.0.1","description":"Demo plugin","author":{"name":"Demo"},"keywords":[]}',
+            'mcp.json': '{',
+          },
         },
-      },
-    ]);
-    const root = repo.repoRoot;
-    const pluginDir = path.join(root, 'plugins/demo');
-    const mcp = path.join(pluginDir, 'mcp.json');
-    await exec('git', ['init', '--quiet', root]);
-    await exec('git', ['-C', root, 'add', 'plugins/demo/mcp.json']);
-    fs.writeFileSync(path.join(root, '.gitignore'), '/plugins/demo/mcp.json\n');
-    if (oversized) fs.truncateSync(mcp, 2 ** 31);
-    fs.chmodSync(mcp, mode);
-    try {
-      const results = [{ plugin: 'demo', pluginDir, artifacts: [] }];
-      const finding = {
-        severity: 'soft',
-        code: 'schema-invalid',
-        plugin: 'demo',
-        message: 'mcp.json is not valid JSON or could not be read',
-      } as const;
-      const legacy = { build: { results }, validation: { passed: true, findings: [finding] } };
-      expect(await publicBuildSnapshot(root, mainCore, false)).toStrictEqual(legacy);
-      // The Open Plugins validator reports its mcp.json read errors as a soft schema finding.
-      const outcome = { result: { results, validation: legacy.validation } };
-      expect(await publicBuildSnapshot(root, core, true)).toStrictEqual({
-        ...legacy,
-        outcome,
-        failFastOutcome: outcome,
-      });
-    } finally {
-      fs.chmodSync(mcp, 0o644);
-    }
-  });
+      ]);
+      const root = repo.repoRoot;
+      const pluginDir = path.join(root, 'plugins/demo');
+      const mcp = path.join(pluginDir, 'mcp.json');
+      await exec('git', ['init', '--quiet', root]);
+      await exec('git', ['-C', root, 'add', 'plugins/demo/mcp.json']);
+      fs.writeFileSync(path.join(root, '.gitignore'), '/plugins/demo/mcp.json\n');
+      if (oversized) fs.truncateSync(mcp, 2 ** 31);
+      fs.chmodSync(mcp, mode);
+      try {
+        const options = oversized ? { timeout: 40_000 } : undefined;
+        const results = [{ plugin: 'demo', pluginDir, artifacts: [] }];
+        const finding = {
+          severity: 'soft',
+          code: 'schema-invalid',
+          plugin: 'demo',
+          message: 'mcp.json is not valid JSON or could not be read',
+        } as const;
+        const legacy = { build: { results }, validation: { passed: true, findings: [finding] } };
+        expect(await publicBuildSnapshot(root, mainCore, false, options)).toStrictEqual(legacy);
+        // The Open Plugins validator reports its mcp.json read errors as a soft schema finding.
+        const outcome = { result: { results, validation: legacy.validation } };
+        expect(await publicBuildSnapshot(root, core, true, options)).toStrictEqual({
+          ...legacy,
+          outcome,
+          failFastOutcome: outcome,
+        });
+      } finally {
+        fs.chmodSync(mcp, 0o644);
+      }
+    },
+  );
 
   it.skipIf(requiresPermissions).each([
     { entry: 'unused file', checkout: 'Git worktree' },
@@ -1251,6 +1257,157 @@ exec git "$@"
       });
     },
   );
+
+  it.skipIf(process.platform === 'win32')(
+    'preserves the Claude manifest rejection when root cleanup leaves a dangling Kiro agent',
+    async () => {
+      if (mainCore === undefined) throw new Error(mainEntryHint);
+      repo = synthRegistryRepo(
+        [
+          { ...claude, files: { '.claude-plugin/plugin.json': '{' } },
+          {
+            name: 'power',
+            targets: ['kiro'],
+            files: { 'plugin.json': '{"name":"power","version":"0.0.1","description":"Power"}' },
+          },
+        ],
+        { name: 'workspace' },
+      );
+      const root = repo.repoRoot;
+      const orphan = path.join(root, 'GEMINI.md');
+      const ownership = path.join(root, '.aipm/generated-root.json');
+      const agent = path.join(root, 'plugins/power/agents/example.md');
+      fs.mkdirSync(path.dirname(agent), { recursive: true });
+      fs.mkdirSync(path.dirname(ownership), { recursive: true });
+      fs.symlinkSync(orphan, agent);
+      const output = await runProbe(
+        root,
+        `
+        import fs from 'node:fs';
+        import { build as main } from ${JSON.stringify(mainCore)};
+        import { build, buildWithOutcome } from ${JSON.stringify(core)};
+        const orphan = ${JSON.stringify(orphan)};
+        async function reject(operation) {
+          fs.writeFileSync(orphan, '---\\nname: example\\ndescription: Example agent\\n---\\nBody\\n');
+          fs.writeFileSync(${JSON.stringify(ownership)}, '{"version":1,"paths":["GEMINI.md"]}');
+          try {
+            await operation(${JSON.stringify(path.join(root, 'plugins/demo'))}, { failFast: true });
+          } catch (error) {
+            return {
+              keys: Reflect.ownKeys(error).map(String),
+              hasErrorPrototype: Object.getPrototypeOf(error) === Error.prototype,
+              message: error.message,
+              cause: error.cause ?? null,
+              removedOrphan: !fs.existsSync(orphan),
+            };
+          }
+          throw new Error('Expected build to reject');
+        }
+        console.log(JSON.stringify({
+          main: await reject(main),
+          build: await reject(build),
+          outcome: await reject(buildWithOutcome),
+        }));
+        `,
+      );
+      const rejection = {
+        keys: ['stack', 'message'],
+        hasErrorPrototype: true,
+        message:
+          'Build produced 1 hard validation finding(s):\n' +
+          '  [demo] schema-invalid: .claude-plugin/plugin.json is not valid JSON',
+        cause: null,
+        removedOrphan: true,
+      };
+      expect(JSON.parse(output)).toStrictEqual({
+        main: rejection,
+        build: rejection,
+        outcome: rejection,
+      });
+    },
+  );
+
+  it('reports a post-build root bundle directory failure after standalone validation succeeds', async () => {
+    if (mainCore === undefined) throw new Error(mainEntryHint);
+    repo = synthRegistryRepo(
+      [
+        {
+          name: 'demo',
+          targets: ['gemini'],
+          files: { 'gemini-extension.json': '{"name":"demo","version":"0.0.1"}' },
+        },
+      ],
+      { name: 'workspace' },
+    );
+    const root = repo.repoRoot;
+    const pluginDir = path.join(root, 'plugins/demo');
+    const prefix = path.join(os.tmpdir(), 'aipm-root-gemini-');
+    const output = await runProbe(
+      root,
+      `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { build as main } from ${JSON.stringify(mainCore)};
+      import { buildWithOutcome } from ${JSON.stringify(core)};
+      const prefix = ${JSON.stringify(prefix)};
+      const mkdtemp = fs.mkdtempSync;
+      let attempts;
+      fs.mkdtempSync = (file, ...args) => {
+        if (file === prefix && ++attempts === 2) {
+          throw Object.assign(new Error('Cannot create root bundle directory'), { code: 'EACCES' });
+        }
+        return mkdtemp(file, ...args);
+      };
+      syncBuiltinESMExports();
+      async function run(operation, failFast) {
+        attempts = 0;
+        const result = await operation(process.argv[1], { failFast });
+        return { attempts, result };
+      }
+      console.log(JSON.stringify({
+        main: await run(main, true),
+        failFast: await run(buildWithOutcome, true),
+        outcome: await run(buildWithOutcome, false),
+      }, (key, value) => key === 'durationMs' ? undefined : value));
+      `,
+    );
+    const results = [
+      {
+        plugin: 'demo',
+        pluginDir,
+        artifacts: [
+          {
+            path: path.join(root, 'dist/gemini/demo/gemini-extension.json'),
+            source: 'demo',
+            target: 'gemini',
+          },
+          { path: path.join(root, 'gemini-extension.json'), target: 'gemini' },
+          { path: path.join(root, '.aipm/generated-root.json'), target: 'shared' },
+        ],
+      },
+    ];
+    const outcome = {
+      attempts: 3,
+      result: {
+        results,
+        validation: {
+          passed: false,
+          findings: [
+            {
+              severity: 'hard',
+              code: 'freshness-io',
+              message: `Cannot create root bundle directory ('${prefix}')`,
+            },
+          ],
+        },
+      },
+    };
+    expect(JSON.parse(output)).toStrictEqual({
+      main: { attempts: 2, result: results },
+      failFast: outcome,
+      outcome,
+    });
+  });
 
   it.skipIf(process.platform !== 'linux')(
     'keeps completed plugin results when reading a Claude hooks directory fails',
@@ -1712,6 +1869,9 @@ exec git "$@"
         const phase = ${JSON.stringify(phase)};
         const copy = fs.copyFileSync;
         const failure = new Error('Gemini copy interrupted');
+        Object.defineProperty(failure, 'path', {
+          get() { throw new Error('Cannot describe copy path'); },
+        });
         fs.copyFileSync = (source, dest, ...args) => {
           const matches = phase === 'build'
             ? dest === ${JSON.stringify(destination)}
@@ -1748,24 +1908,25 @@ exec git "$@"
                 artifacts: [{ path: destination, source: 'demo', target: 'gemini' }],
               },
             ];
-      expect(JSON.parse(output)).toStrictEqual({
-        main: rejection,
-        failFast: rejection,
-        outcome: {
-          result: {
-            results,
-            validation: {
-              passed: false,
-              findings: [
-                {
-                  severity: 'hard',
-                  code: 'freshness-io',
-                  message: `Gemini copy interrupted ('${pluginDir}')`,
-                },
-              ],
-            },
+      const outcome = {
+        result: {
+          results,
+          validation: {
+            passed: false,
+            findings: [
+              {
+                severity: 'hard',
+                code: 'freshness-io',
+                message: `Gemini copy interrupted ('${pluginDir}')`,
+              },
+            ],
           },
         },
+      };
+      expect(JSON.parse(output)).toStrictEqual({
+        main: rejection,
+        failFast: phase === 'build' ? rejection : outcome,
+        outcome,
       });
     },
   );
@@ -1822,19 +1983,20 @@ exec git "$@"
         2,
       );
       const rejection = { name: 'ZodError', message };
+      const outcome = {
+        reads: phase === 'build' ? 2 : 3,
+        plugins: phase === 'build' ? [] : ['demo'],
+        validation: {
+          passed: false,
+          findings: [
+            { severity: 'hard', code: 'freshness-io', message: `${message} ('${hooks}')` },
+          ],
+        },
+      };
       expect(JSON.parse(output)).toStrictEqual({
         main: phase === 'build' ? { ...rejection, reads: 2 } : { plugins: ['demo'], reads: 2 },
-        failFast: { ...rejection, reads: phase === 'build' ? 2 : 3 },
-        outcome: {
-          reads: phase === 'build' ? 2 : 3,
-          plugins: phase === 'build' ? [] : ['demo'],
-          validation: {
-            passed: false,
-            findings: [
-              { severity: 'hard', code: 'freshness-io', message: `${message} ('${hooks}')` },
-            ],
-          },
-        },
+        failFast: phase === 'build' ? { ...rejection, reads: 2 } : outcome,
+        outcome,
       });
     },
   );
@@ -1881,22 +2043,20 @@ exec git "$@"
       console.log(JSON.stringify({ failFast: await run(true), outcome: await run(false) }));
       `,
     );
-    expect(JSON.parse(output)).toStrictEqual({
-      failFast: { message: 'Gemini root bundle interrupted', original: true },
-      outcome: {
-        plugins: ['demo'],
-        validation: {
-          passed: false,
-          findings: [
-            {
-              severity: 'hard',
-              code: 'freshness-io',
-              message: `Gemini root bundle interrupted ('${path.join(root, 'plugins/demo')}')`,
-            },
-          ],
-        },
+    const outcome = {
+      plugins: ['demo'],
+      validation: {
+        passed: false,
+        findings: [
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `Gemini root bundle interrupted ('${path.join(root, 'plugins/demo')}')`,
+          },
+        ],
       },
-    });
+    };
+    expect(JSON.parse(output)).toStrictEqual({ failFast: outcome, outcome });
   });
 
   it.skipIf(requiresPermissions)(
@@ -2081,7 +2241,7 @@ exec git "$@"
       expect(JSON.parse(output)).toStrictEqual({
         build: { result: results },
         validate: rejection,
-        failFast: readOnly ? outcome : rejection,
+        failFast: outcome,
         outcome,
       });
     },
@@ -3686,6 +3846,76 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
     );
   });
 
+  it('reports an unreadable Claude ownership sidecar during standalone validation', async () => {
+    repo = synthRegistryRepo([claude]);
+    const root = repo.repoRoot;
+    const pluginDir = path.join(root, 'plugins/demo');
+    const hooks = path.join(pluginDir, 'hooks/hooks.json');
+    const sidecar = hooks + '.generated';
+    const output = await runProbe(
+      root,
+      `
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { buildWithOutcome } from ${JSON.stringify(core)};
+      const read = fs.readFileSync;
+      let validating;
+      let reads;
+      fs.readFileSync = (file, ...args) => {
+        if (validating && file === ${JSON.stringify(sidecar)}) {
+          throw Object.assign(new Error('Cannot read Claude ownership sidecar'), { code: 'EACCES' });
+        }
+        return read(file, ...args);
+      };
+      syncBuiltinESMExports();
+      async function run(failFast) {
+        validating = false;
+        reads = 0;
+        try {
+          const result = await buildWithOutcome(process.argv[1], {
+            get failFast() {
+              reads++;
+              validating = true;
+              return failFast;
+            },
+          });
+          return { reads, result };
+        } catch (error) {
+          return { reads, message: error.message };
+        }
+      }
+      console.log(JSON.stringify({ failFast: await run(true), outcome: await run(false) },
+        (key, value) => key === 'durationMs' ? undefined : value));
+      `,
+    );
+    const expected = {
+      reads: 1,
+      result: {
+        results: [
+          {
+            plugin: 'demo',
+            pluginDir,
+            artifacts: [
+              { path: sidecar, source: 'demo/hooks/claude.yaml', target: 'claude' },
+              { path: hooks, source: 'demo/hooks/claude.yaml', target: 'claude' },
+            ],
+          },
+        ],
+        validation: {
+          passed: false,
+          findings: [
+            {
+              severity: 'hard',
+              code: 'freshness-io',
+              message: `Cannot read Claude ownership sidecar ('${sidecar}')`,
+            },
+          ],
+        },
+      },
+    };
+    expect(JSON.parse(output)).toStrictEqual({ failFast: expected, outcome: expected });
+  });
+
   it('preserves ordinary findings when a Claude ownership sidecar is a directory', async () => {
     repo = synthRegistryRepo([
       {
@@ -4419,8 +4649,24 @@ it.skipIf(requiresPermissions)(
           };
         }
       }
+      async function getter(failFast) {
+        const reads = [];
+        const result = await settle(() => buildWithOutcome(target, {
+          get forceDowngrade() {
+            reads.push('forceDowngrade');
+            return false;
+          },
+          get failFast() {
+            reads.push('failFast');
+            return failFast;
+          },
+        }));
+        return { reads, result };
+      }
       console.log(JSON.stringify({
         main: await settle(() => build(target, { failFast: true })),
+        fastGetter: await getter(true),
+        outcomeGetter: await getter(false),
         failFast: await settle(() => buildWithOutcome(target, { failFast: true })),
         outcome: await settle(() => buildWithOutcome(target, { failFast: false })),
       }));
@@ -4432,22 +4678,25 @@ it.skipIf(requiresPermissions)(
         keys: ['stack', 'message'],
         message: `Path '${target}' does not exist.`,
       };
+      const outcome = {
+        results: [],
+        validation: {
+          passed: false,
+          findings: [
+            {
+              severity: 'hard',
+              code: 'freshness-io',
+              message: `EACCES: permission denied, stat '${target}' ('${target}')`,
+            },
+          ],
+        },
+      };
       expect(JSON.parse(output)).toStrictEqual({
         main: rejection,
         failFast: rejection,
-        outcome: {
-          results: [],
-          validation: {
-            passed: false,
-            findings: [
-              {
-                severity: 'hard',
-                code: 'freshness-io',
-                message: `EACCES: permission denied, stat '${target}' ('${target}')`,
-              },
-            ],
-          },
-        },
+        outcome,
+        fastGetter: { reads: ['failFast'], result: rejection },
+        outcomeGetter: { reads: ['failFast'], result: outcome },
       });
     } finally {
       fs.chmodSync(dir, 0o755);

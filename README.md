@@ -39,9 +39,12 @@ reads as hard, plugin-free `freshness-io` findings.
 The normalizer’s internal reads and error handling, subprocess reads, and config-loader reads are
 outside the reader’s scope. As on main, the normalizer may treat a failed read as absence or
 return a schema finding, such as the soft finding for an unreadable Open Plugins `mcp.json`.
-A config load failure or an exception that escapes the normalizer prevents a passing outcome.
-With `failFast` enabled, an escaped normalizer exception rejects with the original error. Otherwise
-it produces a hard finding.
+With `failFast` enabled, `buildWithOutcome()` preserves the original rejection from `build()`.
+Observed failures tolerated by post-build validation still produce hard, plugin-free
+`freshness-io` findings, including a failed repo-root bundle temp directory creation followed by
+successful standalone validation. Standalone validation failures, including escaped normalizer
+exceptions, return completed build results with a hard, plugin-free finding naming the path and
+`validation.passed: false` in either mode.
 
 Compiled parity covers main’s Open Plugins root `plugin.json` requirement and Kiro’s migration
 advisory for a legacy `POWER.md`. Legacy `validate()` now removes its temporary bundle

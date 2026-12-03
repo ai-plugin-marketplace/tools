@@ -17,14 +17,12 @@
  */
 
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  addTarget,
   applyRuleSeverityOverrides,
-  build,
-  checkSupport,
   init,
   lint,
   listTargets,
@@ -47,6 +45,15 @@ import type {
 } from '@ai-plugin-marketplace/core';
 import { buildLintJson, buildLintSarif, formatLintText, lintExitCode } from './lint-format.js';
 import type { LintFormat } from './lint-format.js';
+
+// Load the CLI integration beside the installed core entry point.
+const require = createRequire(import.meta.url);
+const coreRoot = path.dirname(require.resolve('@ai-plugin-marketplace/core/package.json'));
+const bridge = require(
+  path.join(coreRoot, 'dist', 'pipeline', 'cli-bridge.cjs'),
+) as typeof import('../../core/dist/pipeline/cli-bridge.cjs');
+const { addTargetForCli, buildForCli, checkSupportForCli, validateBuiltPath } =
+  bridge.getCliOperations();
 
 interface RunOptions {
   stdout?: NodeJS.WritableStream;
@@ -301,7 +308,10 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         // Resolve the target from the first non-flag positional so `aipm build --force-downgrade`
         // does not mistake the flag for a path.
         const target = rest.find((a) => !a.startsWith('-')) ?? process.cwd();
-        const results = await build(target, { forceDowngrade });
+        let builtPath = target;
+        const results = await buildForCli(target, { forceDowngrade }, (selected) => {
+          builtPath = selected;
+        });
         const artifactCount = results.reduce((n, r) => n + r.artifacts.length, 0);
         // §5.4: build runs validate before reporting success. The success summary is written
         // only when validate passes — printing it unconditionally would put a "Built N
@@ -309,7 +319,7 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         // thinking the run succeeded (issue #97).
         // The published-surface boundary check is left to `aipm validate`: an unmarked contributor
         // skill elsewhere in the repo is not a reason for a build to fail.
-        const result = await validate(target, { skipPublishedSurfaceBoundary: true });
+        const result = await validateBuiltPath(builtPath);
         if (result.passed) {
           out.write(
             `Built ${String(results.length)} plugin(s), ${String(artifactCount)} artifact(s).\n`,
@@ -447,7 +457,7 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           err.write("aipm: 'check-support' requires a <plugin> argument.\n");
           return 2;
         }
-        const report = await checkSupport(resolvePluginDir(plugin));
+        const report = await checkSupportForCli(resolvePluginDir(plugin), plugin);
         reportSupport(report, out);
         return 0;
       }
@@ -464,8 +474,16 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           err.write(`aipm: unknown target '${target}'. Known: ${known.join(', ')}.\n`);
           return 2;
         }
-        const outcome = await addTarget(resolvePluginDir(plugin), target as TargetId);
-        reportAddTarget(outcome, plugin, out);
+        let display = plugin;
+        const outcome = await addTargetForCli(
+          resolvePluginDir(plugin),
+          target as TargetId,
+          plugin,
+          (selected) => {
+            display = selected;
+          },
+        );
+        reportAddTarget(outcome, display, out);
         return 0;
       }
 

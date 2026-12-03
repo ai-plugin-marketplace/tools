@@ -28,6 +28,7 @@
     "check:lint-ts": "eslint src",
     "fix:lint-ts": "eslint src --fix",
     "test": "vitest run",
+    "test:plugin-resolution-parity": "vitest run --config vitest.parity.config.ts",
     "clean": "rimraf dist *.tsbuildinfo"
   },
   "dependencies": {

@@ -45,6 +45,7 @@ import {
 } from './build.js';
 import type { RegistryArtifact } from './build.js';
 import { discoverPlugins } from './discover.js';
+import type { findNamedPlugin } from './find-named-plugin.js';
 import {
   ConfigLoadError,
   createConfigCache,
@@ -1798,6 +1799,7 @@ function compareTrees(actualDir: string, expectedDir: string): string[] {
 export async function runValidate(
   targetPath: string,
   opts?: ValidateOptions & { ci?: boolean },
+  findMissing?: typeof findNamedPlugin,
 ): Promise<ValidationResult> {
   const ci = opts?.ci ?? false;
   const skipFreshness = opts?.skipFreshness ?? false;
@@ -1808,7 +1810,7 @@ export async function runValidate(
   // the thrown error escape the validator.
   let discovery;
   try {
-    discovery = await discoverPlugins(targetPath);
+    discovery = await discoverPlugins(targetPath, findMissing);
   } catch (err) {
     if (err instanceof ConfigLoadError) {
       return {
@@ -1818,7 +1820,8 @@ export async function runValidate(
     }
     throw err;
   }
-  const { repoRoot, distDir, pluginDirs } = discovery;
+  const { repoRoot, distDir, pluginDirs, fallbackPath } = discovery;
+  targetPath = fallbackPath ?? targetPath;
   const findings: Finding[] = [];
 
   // One per-invocation config memo so each plugin's aipm.config.ts is transpiled once — reused by

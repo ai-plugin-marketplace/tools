@@ -41,6 +41,7 @@ import {
 } from '@ai-plugin-marketplace/normalizer';
 import type { ScaffoldedFile, TargetScaffoldOptions } from '@ai-plugin-marketplace/normalizer';
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
+import type { findNamedPlugin } from './find-named-plugin.js';
 import type {
   AddTargetOutcome,
   Finding,
@@ -682,9 +683,18 @@ function sharedFileHardFindings(
  * for the update, a shared manifest needs a version and `aipm.config.ts` cannot be loaded, or
  * the shared files would not be valid for `target`.
  */
-export async function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
+export async function runAddTarget(
+  pluginDir: string,
+  target: TargetId,
+  findMissing?: () => ReturnType<typeof findNamedPlugin>,
+): Promise<AddTargetOutcome> {
   if (!fs.existsSync(pluginDir)) {
-    throw new Error(`Plugin directory does not exist: ${pluginDir}`);
+    const missing = new Error(`Plugin directory does not exist: ${pluginDir}`);
+    const lookup = findMissing?.();
+    if (lookup === undefined) throw missing;
+    const fallbackPath = typeof lookup === 'string' ? lookup : await lookup;
+    if (fallbackPath === undefined) throw missing;
+    return runAddTarget(fallbackPath, target);
   }
 
   // The shared files are what the pre-write check judges, so it must see exactly what the
@@ -881,9 +891,18 @@ function updateConfigTargets(pluginDir: string, target: TargetId): void {
  *
  * @throws Error when `pluginDir` or its `aipm.config.ts` is missing, or the envelope is unreadable.
  */
-export async function runCheckSupport(pluginDir: string): Promise<SupportReport> {
+export async function runCheckSupport(
+  pluginDir: string,
+  findMissing?: () => ReturnType<typeof findNamedPlugin>,
+): Promise<SupportReport> {
   if (!fs.existsSync(pluginDir)) {
-    throw new Error(`Plugin directory does not exist: ${pluginDir}`);
+    const missing = new Error(`Plugin directory does not exist: ${pluginDir}`);
+    const lookup = findMissing?.();
+    if (lookup === undefined) throw missing;
+    if (typeof lookup === 'string') return runCheckSupport(lookup);
+    const fallbackPath = await lookup;
+    if (fallbackPath === undefined) throw missing;
+    return runCheckSupport(fallbackPath);
   }
   const configPath = path.join(pluginDir, 'aipm.config.ts');
   if (!fs.existsSync(configPath)) {

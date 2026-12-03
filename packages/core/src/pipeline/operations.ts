@@ -13,6 +13,8 @@
 import * as path from 'node:path';
 
 import { runBuild } from './build.js';
+import './cli.js';
+import { findNamedPlugin } from './find-named-plugin.js';
 import { runInit } from './init.js';
 import { loadRepoConfig } from './load-config.js';
 import { runRefreshScaffold } from './scaffold-refresh.js';
@@ -49,7 +51,7 @@ function isCi(): boolean {
  * @public
  */
 export function build(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
-  return runBuild(targetPath, opts);
+  return runBuild(targetPath, opts, findNamedPlugin);
 }
 
 /**
@@ -59,7 +61,7 @@ export function build(targetPath: string, opts?: BuildOptions): Promise<BuildRes
  * @public
  */
 export function validate(targetPath: string, opts?: ValidateOptions): Promise<ValidationResult> {
-  return runValidate(targetPath, { ...opts, ci: isCi() });
+  return runValidate(targetPath, { ...opts, ci: isCi() }, findNamedPlugin);
 }
 
 /**
@@ -130,7 +132,7 @@ export function migrate(_path: string, _opts?: MigrateOptions): Promise<MigrateR
  * @public
  */
 export function checkSupport(pluginDir: string): Promise<SupportReport> {
-  return runCheckSupport(pluginDir);
+  return runCheckSupport(pluginDir, () => findNamedPlugin(pluginDir));
 }
 
 /**
@@ -142,7 +144,7 @@ export function checkSupport(pluginDir: string): Promise<SupportReport> {
  * @public
  */
 export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
-  return runAddTarget(pluginDir, target);
+  return runAddTarget(pluginDir, target, () => findNamedPlugin(pluginDir));
 }
 
 /**

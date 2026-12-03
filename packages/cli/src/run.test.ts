@@ -8,6 +8,7 @@
  * @see docs/specs/architecture.md §8.2
  */
 
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -378,6 +379,51 @@ describe('aipm migrate', () => {
     expect(code).toBe(0);
     expect(out.trim()).toBe('no-migrations-needed');
   });
+});
+
+it('reports the updated support envelope after add-target', async () => {
+  const cwd = process.cwd();
+  const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cli-support-')));
+  const plugin = path.join(repo, 'extensions/demo');
+  try {
+    execFileSync('git', ['init', '--quiet', repo]);
+    fs.mkdirSync(plugin, { recursive: true });
+    fs.writeFileSync(
+      path.join(repo, 'aipm.repo.ts'),
+      "export default { pluginsRoot: 'extensions' };",
+    );
+    fs.writeFileSync(
+      path.join(plugin, 'aipm.config.ts'),
+      "export default { version: '0.0.1', targets: ['gemini'] };\n",
+    );
+    fs.mkdirSync(path.join(repo, 'docs'));
+    process.chdir(path.join(repo, 'docs'));
+    const added = await invoke(['add-target', 'demo', 'claude']);
+    const support = await invoke(['check-support', 'demo']);
+    expect(added).toEqual({
+      code: 0,
+      out: "Added 'claude' to " + plugin + ': .claude-plugin/plugin.json.\n',
+      err: '',
+    });
+    expect(support).toEqual({
+      code: 0,
+      err: '',
+      out:
+        'demo: declared [claude, gemini]\n' +
+        '  missing for gemini: gemini-extension.json\n' +
+        '  could add codex (would need: .codex-plugin/plugin.json)\n' +
+        '  could add cursor (would need: .cursor-plugin/plugin.json)\n' +
+        '  could add kiro (would need: plugin.json)\n' +
+        '  could add open-plugins (would need: plugin.json)\n' +
+        '  could add vercel (would need: skills/<skill-name>/SKILL.md)\n',
+    });
+    expect(fs.readFileSync(path.join(plugin, '.claude-plugin/plugin.json'), 'utf8')).toBe(
+      '{\n  "schemaVersion": "0.1.0",\n  "name": "demo",\n  "version": "0.0.1"\n}\n',
+    );
+  } finally {
+    process.chdir(cwd);
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 describe('aipm argument errors (exit code 2)', () => {

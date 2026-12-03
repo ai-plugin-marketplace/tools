@@ -15,6 +15,7 @@
     "check:deps": "syncpack lint",
     "check:format": "prettier --check .",
     "test": "nx run-many --target=test --exclude=ai-plugin-marketplace-tools",
+    "test:plugin-resolution-parity": "pnpm --filter @ai-plugin-marketplace/cli test:plugin-resolution-parity",
     "fix:format": "prettier --write .",
     "fix:deps": "syncpack fix-mismatches && syncpack format",
     "fix:lint-ts": "nx run-many --target=fix:lint-ts --exclude=ai-plugin-marketplace-tools",

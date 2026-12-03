@@ -25,7 +25,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createJiti } from 'jiti';
 
-import { defineConfig, defineRepoConfig, defineWorkspace } from '../config.js';
+import { defineConfig, defineRepoConfig, defineWorkspace, parsePluginsRoot } from '../config.js';
 import type {
   AipmConfig,
   AipmConfigInput,
@@ -40,9 +40,8 @@ export const AIPM_CONFIG_FILENAME = 'aipm.config.ts';
 /**
  * Optional repo-level config filename. When present at a repo root it relocates the plugins/dist
  * roots (embedded-marketplace support); when absent the toolkit uses the historical defaults.
- * Module-private — callers use {@link hasRepoConfig}/{@link loadRepoConfig} rather than the name.
  */
-const AIPM_REPO_CONFIG_FILENAME = 'aipm.repo.ts';
+export const AIPM_REPO_CONFIG_FILENAME = 'aipm.repo.ts';
 
 /**
  * Optional workspace-level config filename. Its presence at a repo root opts the repo into
@@ -105,7 +104,11 @@ function configPathFor(pluginDir: string): string {
  *
  * @throws {ConfigLoadError} If the module fails to import or has no usable default export.
  */
-async function importDefaultExport(configPath: string, filename: string): Promise<unknown> {
+async function importDefaultExport(
+  configPath: string,
+  filename: string,
+  fsCache = true,
+): Promise<unknown> {
   const jiti = createJiti(import.meta.url, {
     alias: { [CORE_PACKAGE_SPECIFIER]: coreConfigEntrypoint() },
     // Disable the default↔namespace interop so a config with no `default` export reads as a
@@ -119,7 +122,7 @@ async function importDefaultExport(configPath: string, filename: string): Promis
     // recompile) while letting the many identical config loads in one run skip re-transpiling.
     // This is the dominant per-load cost; caching it keeps the (jiti-heavy) test suite from
     // pegging a worker long enough to trip vitest's birpc heartbeat ("Timeout calling onTaskUpdate").
-    fsCache: true,
+    fsCache,
   });
 
   let mod: Record<string, unknown>;
@@ -251,6 +254,16 @@ export async function loadRepoConfig(repoRoot: string): Promise<ResolvedRepoConf
     const message = err instanceof Error ? err.message : String(err);
     throw new ConfigLoadError(`Invalid ${AIPM_REPO_CONFIG_FILENAME}: ${message}`, { cause: err });
   }
+}
+
+/** Load only the field needed to locate a plugin by name. */
+export async function loadPluginsRoot(repoRoot: string): Promise<string> {
+  const config = await importDefaultExport(
+    path.join(repoRoot, AIPM_REPO_CONFIG_FILENAME),
+    AIPM_REPO_CONFIG_FILENAME,
+    false,
+  );
+  return parsePluginsRoot(config);
 }
 
 /** True iff `repoRoot` contains an `aipm.workspace.ts` (i.e. registry generation is opted in). */

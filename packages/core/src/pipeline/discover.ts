@@ -39,6 +39,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import type { findNamedPlugin } from './find-named-plugin.js';
 import { AIPM_CONFIG_FILENAME, hasRepoConfig, loadRepoConfig } from './load-config.js';
 
 /** Result of resolving a `targetPath` to concrete plugin directories and a dist root. */
@@ -49,6 +50,8 @@ export interface Discovery {
   distDir: string;
   /** Absolute plugin directories to operate on (length 1 for single-plugin input). */
   pluginDirs: string[];
+  /** Explicit path supplied by the named plugin lookup, if used. */
+  fallbackPath?: string;
 }
 
 /** True iff `dir` contains an `aipm.config.ts`. */
@@ -108,6 +111,11 @@ function isPluginShaped(dir: string): boolean {
   return PLUGIN_SHAPE_MANIFESTS.some((rel) => fs.existsSync(path.join(dir, rel))) || hasSkills(dir);
 }
 
+/** Whether marketplace discovery recognizes a directory as a plugin. */
+export function isPluginDirectory(dir: string): boolean {
+  return hasConfig(dir) || isPluginShaped(dir);
+}
+
 /**
  * Resolve `targetPath` to the plugins to build/validate and the dist root.
  *
@@ -116,10 +124,20 @@ function isPluginShaped(dir: string): boolean {
  * @throws {Error} If `targetPath` does not exist.
  * @throws {ConfigLoadError} If a present `aipm.repo.ts` cannot be imported or fails validation.
  */
-export async function discoverPlugins(targetPath: string): Promise<Discovery> {
+export async function discoverPlugins(
+  targetPath: string,
+  findMissing?: typeof findNamedPlugin,
+): Promise<Discovery> {
   const resolved = path.resolve(targetPath);
 
   if (!fs.existsSync(resolved)) {
+    const lookup = findMissing?.(targetPath);
+    if (lookup !== undefined) {
+      const fallbackPath = typeof lookup === 'string' ? lookup : await lookup;
+      if (fallbackPath !== undefined) {
+        return { ...(await discoverPlugins(fallbackPath)), fallbackPath };
+      }
+    }
     throw new Error(`Path '${targetPath}' does not exist.`);
   }
 
@@ -142,7 +160,7 @@ export async function discoverPlugins(targetPath: string): Promise<Discovery> {
           // A config-less candidate is still discovered when it is plugin-shaped (#91) — deferred
           // to the config loader downstream, which reports it as `envelope-invalid`/throws rather
           // than letting it drop silently out of the plugin list.
-          if (hasConfig(candidate) || isPluginShaped(candidate)) {
+          if (isPluginDirectory(candidate)) {
             pluginDirs.push(candidate);
           }
         }

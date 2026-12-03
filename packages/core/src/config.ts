@@ -159,6 +159,18 @@ const aipmRepoConfigSchema = z
   .strict();
 
 /**
+ * Read the plugins root without inspecting the other repo config fields.
+ *
+ * @internal
+ */
+export function parsePluginsRoot(config: unknown): string {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new TypeError('Expected a repo config object');
+  }
+  return aipmRepoConfigSchema.shape.pluginsRoot.parse(Reflect.get(config, 'pluginsRoot'));
+}
+
+/**
  * Validate and brand a repo configuration, applying defaults for any omitted field. Throws a
  * `ZodError` on invalid input (unknown keys, absolute paths, `..` escapes).
  *

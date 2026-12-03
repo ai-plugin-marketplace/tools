@@ -21,7 +21,6 @@ export type {
 
 export {
   build,
-  buildAndValidate,
   validate,
   scaffold,
   init,
@@ -30,7 +29,6 @@ export {
   checkSupport,
   addTarget,
   listTargets,
-  resolveMissingPlugin,
 } from './pipeline/operations.js';
 
 export {

@@ -68,12 +68,6 @@ export function applyRuleSeverityOverrides(diagnostics: readonly Diagnostic[], o
 export function build(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]>;
 
 // @public
-export function buildAndValidate(targetPath: string, opts?: BuildOptions): Promise<{
-    results: BuildResult[];
-    validation: ValidationResult;
-}>;
-
-// @public
 export interface BuildOptions {
     failFast?: boolean;
     forceDowngrade?: boolean;
@@ -259,9 +253,6 @@ export function refreshScaffold(targetDir: string, opts?: RefreshOptions): Promi
 
 // @public
 export function registeredRuleIds(): readonly string[];
-
-// @public
-export function resolveMissingPlugin(name: string, error: unknown): Promise<string | undefined> | undefined;
 
 // @public
 export interface Rule {

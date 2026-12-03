@@ -13,16 +13,10 @@
 import * as path from 'node:path';
 
 import { runBuild } from './build.js';
-import { findMissingPlugin } from './discover.js';
 import { runInit } from './init.js';
 import { loadRepoConfig } from './load-config.js';
 import { runRefreshScaffold } from './scaffold-refresh.js';
-import {
-  runScaffold,
-  runAddTarget,
-  runCheckSupport,
-  missingPluginDirectories,
-} from './scaffold.js';
+import { runScaffold, runAddTarget, runCheckSupport } from './scaffold.js';
 import { TARGET_IDS } from './types.js';
 import { runValidate } from './validate.js';
 import type {
@@ -55,7 +49,7 @@ function isCi(): boolean {
  * @public
  */
 export function build(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
-  return runBuild(targetPath, opts, findMissingPlugin);
+  return runBuild(targetPath, opts);
 }
 
 /**
@@ -65,27 +59,7 @@ export function build(targetPath: string, opts?: BuildOptions): Promise<BuildRes
  * @public
  */
 export function validate(targetPath: string, opts?: ValidateOptions): Promise<ValidationResult> {
-  return runValidate(targetPath, { ...opts, ci: isCi() }, findMissingPlugin);
-}
-
-/**
- * Build a target and validate the same path for the CLI build command.
- *
- * @public
- */
-export async function buildAndValidate(
-  targetPath: string,
-  opts?: BuildOptions,
-): Promise<{ results: BuildResult[]; validation: ValidationResult }> {
-  let builtPath = targetPath;
-  const results = await runBuild(targetPath, opts, findMissingPlugin, (selected) => {
-    builtPath = selected;
-  });
-  const validation = await runValidate(builtPath, {
-    skipPublishedSurfaceBoundary: true,
-    ci: isCi(),
-  });
-  return { results, validation };
+  return runValidate(targetPath, { ...opts, ci: isCi() });
 }
 
 /**
@@ -151,25 +125,12 @@ export function migrate(_path: string, _opts?: MigrateOptions): Promise<MigrateR
 }
 
 /**
- * Resolve the original plugin name after a CLI operation's default plugin path is missing.
- *
- * @public
- */
-export function resolveMissingPlugin(
-  name: string,
-  error: unknown,
-): Promise<string | undefined> | undefined {
-  if (!(error instanceof Error) || !missingPluginDirectories.has(error)) return undefined;
-  return findMissingPlugin(name);
-}
-
-/**
  * Diagnose a plugin's support envelope: declared targets, missing artifacts, addable targets (§6.4).
  *
  * @public
  */
 export function checkSupport(pluginDir: string): Promise<SupportReport> {
-  return runCheckSupport(pluginDir, () => findMissingPlugin(pluginDir));
+  return runCheckSupport(pluginDir);
 }
 
 /**
@@ -181,7 +142,7 @@ export function checkSupport(pluginDir: string): Promise<SupportReport> {
  * @public
  */
 export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
-  return runAddTarget(pluginDir, target, () => findMissingPlugin(pluginDir));
+  return runAddTarget(pluginDir, target);
 }
 
 /**

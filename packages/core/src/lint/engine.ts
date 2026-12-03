@@ -18,7 +18,7 @@ import {
   loadPluginConfig,
   loadWorkspaceConfig,
 } from '../pipeline/load-config.js';
-import { discoverPlugins, findMissingPlugin } from '../pipeline/discover.js';
+import { discoverPlugins } from '../pipeline/discover.js';
 import { createRuleContext } from './context.js';
 import {
   PER_PLUGIN_RULES,
@@ -41,7 +41,7 @@ import type { Diagnostic, LintOptions, LintResult } from './types.js';
  */
 export async function lint(targetPath: string, options?: LintOptions): Promise<LintResult> {
   const ci = options?.ci ?? false;
-  const { repoRoot, distDir, pluginDirs } = await discoverPlugins(targetPath, findMissingPlugin);
+  const { repoRoot, distDir, pluginDirs } = await discoverPlugins(targetPath);
   const workspace = await loadWorkspaceConfig(repoRoot);
   const configCache = createConfigCache();
   // Registry generation opted in (aipm.workspace.ts present) — mirrors `runValidate`'s

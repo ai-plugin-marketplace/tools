@@ -41,7 +41,6 @@ import {
 } from '@ai-plugin-marketplace/normalizer';
 import type { ScaffoldedFile, TargetScaffoldOptions } from '@ai-plugin-marketplace/normalizer';
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
-import type { findMissingPlugin } from './discover.js';
 import type {
   AddTargetOutcome,
   Finding,
@@ -645,14 +644,6 @@ function sharedFileHardFindings(
 // runAddTarget
 // ---------------------------------------------------------------------------
 
-export const missingPluginDirectories = new WeakSet<Error>();
-
-function missingPluginDirectory(pluginDir: string): Error {
-  const error = new Error(`Plugin directory does not exist: ${pluginDir}`);
-  missingPluginDirectories.add(error);
-  return error;
-}
-
 /**
  * Scaffold one target's skeleton files into an existing plugin (§6.4 `aipm add-target`).
  *
@@ -691,18 +682,9 @@ function missingPluginDirectory(pluginDir: string): Error {
  * for the update, a shared manifest needs a version and `aipm.config.ts` cannot be loaded, or
  * the shared files would not be valid for `target`.
  */
-export async function runAddTarget(
-  pluginDir: string,
-  target: TargetId,
-  findMissing?: () => ReturnType<typeof findMissingPlugin>,
-): Promise<AddTargetOutcome> {
+export async function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
   if (!fs.existsSync(pluginDir)) {
-    const missing = missingPluginDirectory(pluginDir);
-    const lookup = findMissing?.();
-    if (lookup === undefined) throw missing;
-    const fallbackPath = await lookup;
-    if (fallbackPath === undefined) throw missing;
-    return runAddTarget(fallbackPath, target);
+    throw new Error(`Plugin directory does not exist: ${pluginDir}`);
   }
 
   // The shared files are what the pre-write check judges, so it must see exactly what the
@@ -899,17 +881,9 @@ function updateConfigTargets(pluginDir: string, target: TargetId): void {
  *
  * @throws Error when `pluginDir` or its `aipm.config.ts` is missing, or the envelope is unreadable.
  */
-export async function runCheckSupport(
-  pluginDir: string,
-  findMissing?: () => ReturnType<typeof findMissingPlugin>,
-): Promise<SupportReport> {
+export async function runCheckSupport(pluginDir: string): Promise<SupportReport> {
   if (!fs.existsSync(pluginDir)) {
-    const missing = missingPluginDirectory(pluginDir);
-    const lookup = findMissing?.();
-    if (lookup === undefined) throw missing;
-    const fallbackPath = await lookup;
-    if (fallbackPath === undefined) throw missing;
-    return runCheckSupport(fallbackPath);
+    throw new Error(`Plugin directory does not exist: ${pluginDir}`);
   }
   const configPath = path.join(pluginDir, 'aipm.config.ts');
   if (!fs.existsSync(configPath)) {

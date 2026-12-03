@@ -49,8 +49,6 @@ export interface Discovery {
   distDir: string;
   /** Absolute plugin directories to operate on (length 1 for single-plugin input). */
   pluginDirs: string[];
-  /** Explicit path supplied by the named plugin lookup, if used. */
-  fallbackPath?: string;
 }
 
 /** True iff `dir` contains an `aipm.config.ts`. */
@@ -110,30 +108,6 @@ function isPluginShaped(dir: string): boolean {
   return PLUGIN_SHAPE_MANIFESTS.some((rel) => fs.existsSync(path.join(dir, rel))) || hasSkills(dir);
 }
 
-function isBarePluginName(name: unknown): name is string {
-  return (
-    typeof name === 'string' &&
-    name !== '' &&
-    name !== '.' &&
-    name !== '..' &&
-    path.basename(name) === name
-  );
-}
-
-/** Search the marketplace only for a missing bare plugin name. */
-export function findMissingPlugin(name: unknown): Promise<string | undefined> | undefined {
-  if (!isBarePluginName(name)) return undefined;
-  return import('./find-named-plugin.js').then(
-    ({ findNamedPlugin }) => findNamedPlugin(name),
-    () => undefined,
-  );
-}
-
-/** Whether marketplace discovery recognizes a directory as a plugin. */
-export function isPluginDirectory(dir: string): boolean {
-  return hasConfig(dir) || isPluginShaped(dir);
-}
-
 /**
  * Resolve `targetPath` to the plugins to build/validate and the dist root.
  *
@@ -142,19 +116,11 @@ export function isPluginDirectory(dir: string): boolean {
  * @throws {Error} If `targetPath` does not exist.
  * @throws {ConfigLoadError} If a present `aipm.repo.ts` cannot be imported or fails validation.
  */
-export async function discoverPlugins(
-  targetPath: string,
-  findMissing?: typeof findMissingPlugin,
-): Promise<Discovery> {
+export async function discoverPlugins(targetPath: string): Promise<Discovery> {
   const resolved = path.resolve(targetPath);
 
   if (!fs.existsSync(resolved)) {
-    const missing = new Error(`Path '${targetPath}' does not exist.`);
-    const lookup = findMissing?.(targetPath);
-    if (lookup === undefined) throw missing;
-    const fallbackPath = await lookup;
-    if (fallbackPath === undefined) throw missing;
-    return { ...(await discoverPlugins(fallbackPath)), fallbackPath };
+    throw new Error(`Path '${targetPath}' does not exist.`);
   }
 
   // ── Repo-root input (tried first) ─────────────────────────────────────────
@@ -176,7 +142,7 @@ export async function discoverPlugins(
           // A config-less candidate is still discovered when it is plugin-shaped (#91) — deferred
           // to the config loader downstream, which reports it as `envelope-invalid`/throws rather
           // than letting it drop silently out of the plugin list.
-          if (isPluginDirectory(candidate)) {
+          if (hasConfig(candidate) || isPluginShaped(candidate)) {
             pluginDirs.push(candidate);
           }
         }

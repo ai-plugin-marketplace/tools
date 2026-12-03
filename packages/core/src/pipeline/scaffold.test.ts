@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
 import { runBuild } from './build.js';
+import type { TargetId } from './types.js';
 import {
   parseDeclaredTargets,
   renderAipmConfig,
@@ -26,6 +27,8 @@ import {
   runScaffold,
   validatePluginName,
 } from './scaffold.js';
+import { validateKiroPlugin } from '@ai-plugin-marketplace/normalizer';
+
 import { runValidate } from './validate.js';
 
 interface MarketplaceRegistryShape {
@@ -159,10 +162,10 @@ describe('runScaffold', () => {
       '.claude-plugin/plugin.json',
       '.codex-plugin/plugin.json',
       '.cursor-plugin/plugin.json',
-      '.plugin/plugin.json',
+      // Open Plugins and Kiro: root `plugin.json` (Agent Plugins 1.0.0 §5.1).
+      'plugin.json',
       'gemini-extension.json',
       'GEMINI.md',
-      'POWER.md',
     ]) {
       expect(fs.existsSync(path.join(pluginDir, rel)), `expected ${rel}`).toBe(true);
     }
@@ -231,6 +234,280 @@ describe('runScaffold', () => {
 // ---------------------------------------------------------------------------
 
 describe('runAddTarget', () => {
+  it('leaves a legacy Kiro power alone when kiro is added again', async () => {
+    const legacyMcp = `${JSON.stringify({ mcpServers: { srv: { command: 'node' } } }, null, 2)}\n`;
+    const pluginDir = buildFixture(['kiro'], {
+      'POWER.md': '---\nname: fixture-plugin\ndescription: A power\n---\n\n# Power\n',
+      'mcp.json': legacyMcp,
+    });
+
+    const outcome = await runAddTarget(pluginDir, 'kiro');
+
+    expect(outcome.status).toBe('already-present');
+    expect(outcome.written).toStrictEqual([]);
+    expect(fs.existsSync(path.join(pluginDir, 'plugin.json'))).toBe(false);
+    expect(read(pluginDir, 'mcp.json')).toBe(legacyMcp);
+  });
+
+  it("fills a missing manifest version from aipm.config.ts, not the scaffold's starter", async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'plugin.json': `${JSON.stringify({ name: 'fixture-plugin' }, null, 2)}\n`,
+    });
+    const config = path.join(pluginDir, 'aipm.config.ts');
+    fs.writeFileSync(config, read(pluginDir, 'aipm.config.ts').replace("'0.1.0'", "'2.3.4'"));
+
+    await runAddTarget(pluginDir, 'kiro');
+
+    const manifest = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    expect(manifest['version']).toBe('2.3.4');
+  });
+
+  it('takes the filled version from the evaluated config, not a comment or the starter', async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'plugin.json': `${JSON.stringify({ name: 'fixture-plugin' }, null, 2)}\n`,
+    });
+    fs.writeFileSync(
+      path.join(pluginDir, 'aipm.config.ts'),
+      "import { defineConfig } from '@ai-plugin-marketplace/core';\n\n" +
+        "// Previous release: version: '1.2.3'\n" +
+        "const version = '4.5.6';\n\n" +
+        "export default defineConfig({ version, targets: ['open-plugins'] });\n",
+    );
+
+    await runAddTarget(pluginDir, 'kiro');
+
+    const manifest = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    expect(manifest['version']).toBe('4.5.6');
+  });
+
+  it('refuses, writing nothing, when a version is needed and the config cannot be loaded', async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'plugin.json': `${JSON.stringify({ name: 'fixture-plugin' }, null, 2)}\n`,
+    });
+    const config = path.join(pluginDir, 'aipm.config.ts');
+    fs.writeFileSync(config, `${read(pluginDir, 'aipm.config.ts')}\nthrow new Error('boom');\n`);
+    const before = read(pluginDir, 'plugin.json');
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/could not be loaded/);
+    expect(read(pluginDir, 'plugin.json')).toBe(before);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
+  it.each(['9007199254740993', '1e400', '1e-400'])(
+    'refuses, writing nothing, when filling fields would change the number %s',
+    async (literal) => {
+      const raw = `{\n  "name": "fixture-plugin",\n  "version": "0.1.0",\n  "x": ${literal}\n}\n`;
+      const pluginDir = buildFixture(['open-plugins'], { 'plugin.json': raw });
+      const configBefore = read(pluginDir, 'aipm.config.ts');
+
+      await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/change one of its numbers/);
+      expect(read(pluginDir, 'plugin.json')).toBe(raw);
+      expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+    },
+  );
+
+  it('keeps a manifest with such a number untouched when it lacks nothing', async () => {
+    const pluginDir = buildFixture(['open-plugins']);
+    await runAddTarget(pluginDir, 'kiro');
+    const full = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    const raw = `${JSON.stringify(full, null, 2).slice(0, -2)},\n  "x": 1e400\n}\n`;
+    fs.writeFileSync(path.join(pluginDir, 'plugin.json'), raw);
+
+    const outcome = await runAddTarget(pluginDir, 'kiro');
+
+    expect(outcome.status).toBe('already-present');
+    expect(read(pluginDir, 'plugin.json')).toBe(raw);
+  });
+
+  it('refuses to add open-plugins over a legacy Kiro power, writing nothing', async () => {
+    const pluginDir = buildFixture(['kiro'], {
+      'POWER.md': '---\nname: fixture-plugin\ndescription: A power\n---\n',
+    });
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'open-plugins')).rejects.toThrow(/legacy Kiro power/);
+    expect(fs.existsSync(path.join(pluginDir, 'plugin.json'))).toBe(false);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
+  it('fills the fields Kiro needs into a root plugin.json that Open Plugins wrote', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    const before = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+
+    const outcome = await runAddTarget(pluginDir, 'kiro');
+
+    const after = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    expect(outcome.written).toContain('plugin.json');
+    expect(outcome.status).not.toBe('already-present');
+    for (const [key, value] of Object.entries(before)) {
+      if (typeof value !== 'object') expect(after[key]).toStrictEqual(value);
+    }
+    expect((after['author'] as { name?: unknown } | undefined)?.name).toEqual(expect.any(String));
+    expect(Array.isArray(after['keywords'])).toBe(true);
+    const findings = validateKiroPlugin(pluginDir).filter((f) => f.severity === 'hard');
+    expect(findings).toStrictEqual([]);
+  });
+
+  it('refuses, changing nothing, when a shared mcp.json is not valid for the new target', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    // Open Plugins only warns about this document; Kiro rejects it.
+    fs.writeFileSync(
+      path.join(pluginDir, 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          ok: { command: 'node', args: ['server.js'] },
+          odd: { type: 'carrier-pigeon', url: 'https://example.com' },
+        },
+      }),
+      'utf-8',
+    );
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+    const manifestBefore = read(pluginDir, 'plugin.json');
+    const mcpBefore = read(pluginDir, 'mcp.json');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(
+      /would not be valid for 'kiro'[\s\S]*mcp\.json/,
+    );
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+    expect(read(pluginDir, 'plugin.json')).toBe(manifestBefore);
+    expect(read(pluginDir, 'mcp.json')).toBe(mcpBefore);
+  });
+
+  /** An Open Plugins mcp.json that Kiro rejects (Open Plugins only warns about it). */
+  const KIRO_INVALID_MCP = JSON.stringify({
+    mcpServers: { odd: { type: 'carrier-pigeon', url: 'https://example.com' } },
+  });
+
+  it.each<[string, string, TargetId, (pluginDir: string) => void]>([
+    [
+      'plugin.json as an absolute link inside the plugin',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.mkdirSync(path.join(dir, 'meta'));
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, 'meta', 'manifest.json'));
+        fs.symlinkSync(path.join(dir, 'meta', 'manifest.json'), path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'plugin.json linking into top-level dist/',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.mkdirSync(path.join(dir, 'dist'));
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, 'dist', 'manifest.json'));
+        fs.symlinkSync('dist/manifest.json', path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'plugin.json linking outside the plugin',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, '..', 'shared-manifest.json'));
+        fs.symlinkSync('../shared-manifest.json', path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'plugin.json through bridge/.. where bridge links outside',
+      'kiro',
+      'open-plugins',
+      (dir) => {
+        fs.renameSync(path.join(dir, 'plugin.json'), path.join(dir, 'manifest.json'));
+        fs.mkdirSync(path.join(dir, '..', 'elsewhere', 'deep'), { recursive: true });
+        fs.symlinkSync(path.join(dir, '..', 'elsewhere', 'deep'), path.join(dir, 'bridge'));
+        fs.symlinkSync('bridge/../manifest.json', path.join(dir, 'plugin.json'));
+      },
+    ],
+    [
+      'mcp.json linking outside the plugin',
+      'open-plugins',
+      'kiro',
+      (dir) => {
+        fs.writeFileSync(path.join(dir, '..', 'shared.json'), KIRO_INVALID_MCP, 'utf-8');
+        fs.symlinkSync('../shared.json', path.join(dir, 'mcp.json'));
+      },
+    ],
+    [
+      'mcp.json linking to a directory',
+      'open-plugins',
+      'kiro',
+      (dir) => {
+        fs.mkdirSync(path.join(dir, 'assets', 'config'), { recursive: true });
+        fs.symlinkSync('assets/config', path.join(dir, 'mcp.json'));
+      },
+    ],
+  ])(
+    'refuses, changing nothing, when a shared file is a link: %s',
+    async (_case, from, to, link) => {
+      await runScaffold('my-plugin', tmpDir, { targets: [from as TargetId] });
+      const pluginDir = path.join(tmpDir, 'my-plugin');
+      link(pluginDir);
+      // Every entry under the temp root: its kind, and a file's bytes or a link's text.
+      const snapshot = (): string[] =>
+        fs
+          .readdirSync(tmpDir, { recursive: true, encoding: 'utf-8' })
+          .sort()
+          .map((rel) => {
+            const abs = path.join(tmpDir, rel);
+            const stat = fs.lstatSync(abs);
+            if (stat.isSymbolicLink()) return `${rel} -> ${fs.readlinkSync(abs)}`;
+            return stat.isFile() ? `${rel}: ${fs.readFileSync(abs, 'utf-8')}` : `${rel}/`;
+          });
+      const before = snapshot();
+
+      await expect(runAddTarget(pluginDir, to)).rejects.toThrow(
+        /is a symlink or not a regular file/,
+      );
+      expect(snapshot()).toStrictEqual(before);
+    },
+  );
+
+  it('refuses, changing nothing, for a legacy Kiro power whose mcp.json is a link', async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'POWER.md': '---\nname: fixture-plugin\ndescription: A power\n---\n',
+    });
+    fs.writeFileSync(path.join(tmpDir, 'shared.json'), KIRO_INVALID_MCP, 'utf-8');
+    fs.symlinkSync('../shared.json', path.join(pluginDir, 'mcp.json'));
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/mcp\.json is a symlink/);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
+  it('is not blocked by a link elsewhere in the plugin into top-level dist/', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['kiro'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    fs.mkdirSync(path.join(pluginDir, 'dist', 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'dist', 'notes', 'README.md'), '# Notes\n', 'utf-8');
+    fs.symlinkSync('dist/notes', path.join(pluginDir, 'notes'));
+
+    await runAddTarget(pluginDir, 'open-plugins');
+
+    expect(read(pluginDir, 'aipm.config.ts')).toContain("'open-plugins'");
+  });
+
+  it('adds the target when a shared mcp.json is valid for it', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    fs.writeFileSync(
+      path.join(pluginDir, 'mcp.json'),
+      JSON.stringify({
+        $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+        mcpServers: { ok: { type: 'stdio', command: 'node', args: ['server.js'] } },
+      }),
+      'utf-8',
+    );
+
+    await runAddTarget(pluginDir, 'kiro');
+
+    expect(read(pluginDir, 'aipm.config.ts')).toContain("'kiro'");
+    expect(validateKiroPlugin(pluginDir).filter((f) => f.severity === 'hard')).toStrictEqual([]);
+  });
+
   it('adds the target skeleton files and updates the envelope', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['claude'] });
     const pluginDir = path.join(tmpDir, 'my-plugin');
@@ -358,7 +635,7 @@ describe('runCheckSupport', () => {
     const report = await runCheckSupport(pluginDir);
 
     expect(report.declared).toStrictEqual(['claude', 'kiro']);
-    expect(report.missingArtifacts).toStrictEqual([{ target: 'kiro', missing: ['POWER.md'] }]);
+    expect(report.missingArtifacts).toStrictEqual([{ target: 'kiro', missing: ['plugin.json'] }]);
   });
 
   it('suggests undeclared targets with the files the author would need', async () => {
@@ -371,7 +648,7 @@ describe('runCheckSupport', () => {
     expect(byTarget.get('codex')).toStrictEqual(['.codex-plugin/plugin.json']);
     expect(byTarget.get('cursor')).toStrictEqual(['.cursor-plugin/plugin.json']);
     expect(byTarget.get('gemini')).toStrictEqual(['gemini-extension.json']);
-    expect(byTarget.get('kiro')).toStrictEqual(['POWER.md']);
+    expect(byTarget.get('kiro')).toStrictEqual(['plugin.json']);
     // Vercel's requirement is a directory-scan rule rendered as a guidance path.
     expect(byTarget.get('vercel')).toStrictEqual(['skills/<skill-name>/SKILL.md']);
     // Claude is declared, so it must not be suggested.

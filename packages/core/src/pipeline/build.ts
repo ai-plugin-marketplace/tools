@@ -3,9 +3,8 @@
  *
  * `runBuild` loads each plugin's envelope, dispatches to the per-target build steps, writes the
  * generated artifacts, and (per §5.4) runs validation before returning. The pipeline holds no
- * target-specific transformation logic — it dispatches to the per-target internal modules under
- * `targets/<id>/` (§7.2). Cross-target imports between `targets/<X>` and `targets/<Y>` are
- * forbidden, but the pipeline is permitted to orchestrate all of them.
+ * target-specific transformation logic — it dispatches to the per-target functions exported by
+ * `@ai-plugin-marketplace/normalizer` (§7.2) and orchestrates all of them.
  *
  * **Sentinel scope (§4.3).** Only the in-plugin-dir generated hook files carry a sentinel:
  * `hooks/cursor.json` inline as a `_generated` JSON field, and `hooks/hooks.json` (Claude) in a
@@ -23,20 +22,20 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 
-import { PAYLOAD_ADAPTER_FILENAME, PAYLOAD_ADAPTER_SOURCE } from '../hooks/payload-adapter.js';
 import {
   CLAUDE_HOOKS_FILENAME,
   CLAUDE_HOOKS_SOURCES,
-  parseClaudeHooksYaml,
-  serializeClaudeHooksJson,
-} from '../targets/claude/transform.js';
-import {
+  CURSOR_SHIM_FILENAME,
+  CURSOR_SHIM_RUNNER_SOURCE,
+  PAYLOAD_ADAPTER_FILENAME,
+  PAYLOAD_ADAPTER_SOURCE,
+  bundleGeminiPlugin,
+  bundleKiroPlugin,
   convertClaudeHooksYamlToCursorJson,
   cursorDocHasGatingHook,
-} from '../targets/cursor/transform.js';
-import { CURSOR_SHIM_FILENAME, CURSOR_SHIM_RUNNER_SOURCE } from '../targets/cursor/shim-runner.js';
-import { bundleGeminiPlugin } from '../targets/gemini/bundle.js';
-import { bundleKiroPlugin } from '../targets/kiro/bundle.js';
+  parseClaudeHooksYaml,
+  serializeClaudeHooksJson,
+} from '@ai-plugin-marketplace/normalizer';
 
 import type { AipmWorkspace } from '../config.js';
 
@@ -807,8 +806,34 @@ export function detectRootCollisions(
     }
   }
 
+  // A repo-root file that hosts read in preference to one we emit shadows it: Kiro loads a root
+  // plugin.json before POWER.md, so a generated legacy power under a foreign plugin.json is dead.
+  const emitted = new Set(artifacts.files.map((f) => f.relPath));
+  for (const file of artifacts.files) {
+    if (collidedOwners.has(file.owner)) continue;
+    const shadow = ROOT_SHADOWED_BY[file.relPath];
+    if (shadow === undefined || emitted.has(shadow) || priorSet.has(shadow)) continue;
+    if (fs.existsSync(path.join(repoRoot, ...shadow.split('/')))) {
+      findings.push({
+        severity: 'hard',
+        code: 'root-artifact-collision',
+        message:
+          `Cannot emit the repo-root '${file.owner}' artifact '${file.relPath}': '${shadow}' already exists, is not toolkit-generated, ` +
+          `and takes precedence over it, so the host would load '${shadow}' instead.`,
+        hint: `Move or remove '${shadow}', or migrate the plugin to the layout that uses '${shadow}', and re-run \`aipm build\`.`,
+      });
+      collidedOwners.add(file.owner);
+    }
+  }
+
   return { findings, collidedOwners };
 }
+
+/**
+ * Repo-root paths a host reads in preference to the generated path they are keyed by. Kiro uses a
+ * root `plugin.json` (Agent Plugins layout) over `POWER.md` (legacy power).
+ */
+const ROOT_SHADOWED_BY: Readonly<Record<string, string>> = { 'POWER.md': 'plugin.json' };
 
 /**
  * Serialize the generated-root sidecar manifest. Shape: `{ version: 1, paths: string[] }` where

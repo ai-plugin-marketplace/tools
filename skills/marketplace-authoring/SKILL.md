@@ -85,8 +85,20 @@ version together — using the `@ai-plugin-marketplace` toolkit (the `aipm` CLI)
    > `single-artifact-host` validation finding.
 
 6. **Author the plugin's content** in the conventional locations inside the plugin folder:
-   `skills/<name>/SKILL.md`, `commands/`, `agents/`, `hooks/claude.yaml`, `.mcp.json`, and each
-   target's manifest. A skill's frontmatter needs `name` (matching its directory) and a
+   `skills/<name>/SKILL.md`, `commands/`, `agents/`, `hooks/claude.yaml`, MCP configuration, and
+   each target's manifest. Manifests and MCP configuration live in different places per target:
+
+   - Claude, Cursor and Codex: manifests in `.claude-plugin/`, `.cursor-plugin/`, `.codex-plugin/`;
+     MCP servers in `.mcp.json`.
+   - Open Plugins: the manifest is the plugin root's `plugin.json` with
+     `"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"`. MCP servers go in
+     the root `mcp.json`, with `"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"`
+     and a `type` (such as `"stdio"`) on each server. Open Plugins hosts ignore `.mcp.json`.
+   - Kiro: the same root `plugin.json` and `mcp.json` as Open Plugins. Kiro also requires
+     `version`, `description`, `author.name` and `keywords` in `plugin.json`. A legacy `POWER.md`
+     power still builds, with a warning, but only when there is no root `plugin.json`.
+
+   A skill's frontmatter needs `name` (matching its directory) and a
    `description` written to trigger precisely. A plugin is installed on its own, so everything it
    needs must live inside its folder: don't link to files elsewhere in the repo, and don't tell
    the model to use a contributor skill. If published content needs something a contributor skill
@@ -107,7 +119,7 @@ version together — using the `@ai-plugin-marketplace` toolkit (the `aipm` CLI)
 9. **Keep the host repo's formatter off the marketplace content.** If the repo runs Prettier (or
    similar) in CI, exclude the generated/marketplace paths (e.g. `agent-plugins/`, the generated
    `.claude-plugin/`, `.cursor-plugin/`, `.agents/`, and repo-root `gemini-extension.json` /
-   `POWER.md`) — they're governed by `aipm validate`'s freshness check, not the formatter. Wire
+   `plugin.json`) — they're governed by `aipm validate`'s freshness check, not the formatter. Wire
    `aipm validate` into CI alongside the software's own checks.
 
 ## Installing the result

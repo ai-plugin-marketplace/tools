@@ -26,20 +26,30 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { scaffoldClaudeFiles } from '../targets/claude/scaffold.js';
-import { scaffoldCodexFiles } from '../targets/codex/scaffold.js';
-import { scaffoldCursorFiles } from '../targets/cursor/scaffold.js';
-import { scaffoldGeminiFiles } from '../targets/gemini/scaffold.js';
-import { scaffoldKiroFiles } from '../targets/kiro/scaffold.js';
-import { scaffoldOpenPluginsFiles } from '../targets/open-plugins/scaffold.js';
-import { scaffoldVercelFiles } from '../targets/vercel/scaffold.js';
-import type { ScaffoldedFile, TargetScaffoldOptions } from '../targets/scaffold-kit.js';
-import { INITIAL_PLUGIN_VERSION } from '../targets/scaffold-kit.js';
+import {
+  INITIAL_PLUGIN_VERSION,
+  scaffoldClaudeFiles,
+  scaffoldCodexFiles,
+  scaffoldCursorFiles,
+  scaffoldGeminiFiles,
+  scaffoldKiroFiles,
+  scaffoldOpenPluginsFiles,
+  scaffoldVercelFiles,
+} from '@ai-plugin-marketplace/normalizer';
+import type { ScaffoldedFile, TargetScaffoldOptions } from '@ai-plugin-marketplace/normalizer';
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
-import type { AddTargetOutcome, ScaffoldOptions, SupportReport, TargetId } from './types.js';
-import { TARGET_MIN_REQUIRED } from './validate.js';
+import type {
+  AddTargetOutcome,
+  Finding,
+  ScaffoldOptions,
+  SupportReport,
+  TargetId,
+} from './types.js';
+import { loadPluginConfig } from './load-config.js';
+import { TARGET_MIN_REQUIRED, TARGET_VALIDATORS, hasMinRequiredArtifact } from './validate.js';
 
 // ---------------------------------------------------------------------------
 // Per-target scaffold dispatch
@@ -395,7 +405,7 @@ export async function runScaffold(
   }
 
   fs.mkdirSync(pluginDir, { recursive: true });
-  for (const file of files) {
+  for (const file of mergeSharedScaffoldFiles(files)) {
     writeFileEnsuringDir(path.join(pluginDir, file.path), file.content);
   }
 
@@ -404,6 +414,230 @@ export async function runScaffold(
   registerPluginInMarketplaces(path.dirname(pluginsDir), pluginDir, targets);
 
   return Promise.resolve();
+}
+
+/**
+ * Combine scaffolded files that two targets both write. Kiro and Open Plugins both scaffold the
+ * root `plugin.json` (the Agent Plugins manifest), and Kiro requires fields Open Plugins leaves
+ * optional, so the JSON objects are merged: the first writer's fields stay as written and later
+ * writers add the fields it lacks. Any other repeated path is a toolkit bug.
+ */
+function mergeSharedScaffoldFiles(files: readonly ScaffoldedFile[]): ScaffoldedFile[] {
+  const byPath = new Map<string, ScaffoldedFile>();
+  for (const file of files) {
+    const earlier = byPath.get(file.path);
+    if (earlier === undefined) {
+      byPath.set(file.path, file);
+      continue;
+    }
+    if (!file.path.endsWith('.json')) {
+      throw new Error(`Two targets scaffold ${file.path}; this is a toolkit bug.`);
+    }
+    const merged = {
+      ...(JSON.parse(file.content) as Record<string, unknown>),
+      ...(JSON.parse(earlier.content) as Record<string, unknown>),
+    };
+    byPath.set(file.path, { path: file.path, content: `${JSON.stringify(merged, null, 2)}\n` });
+  }
+  return [...byPath.values()];
+}
+
+/**
+ * Whether every number literal in `json` survives a parse-and-serialize round trip unchanged.
+ * Rewriting a file with one that does not (an integer beyond 2^53, `1e400`, `1e-400`, `1.0`)
+ * would change the author's value, so such a file is never rewritten.
+ */
+function numbersRoundTrip(json: string): boolean {
+  const token = /"(?:[^"\\]|\\.)*"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+  for (const match of json.matchAll(token)) {
+    const literal = match[1];
+    if (literal !== undefined && JSON.stringify(Number(literal)) !== literal) return false;
+  }
+  return true;
+}
+
+/** Whether a shared manifest lacks a top-level `version` that the scaffold would supply. */
+function lacksScaffoldVersion(existingJson: string, scaffoldJson: string): boolean {
+  try {
+    const existing: unknown = JSON.parse(existingJson);
+    const scaffold: unknown = JSON.parse(scaffoldJson);
+    const has = (v: unknown): boolean =>
+      typeof v === 'object' && v !== null && !Array.isArray(v) && 'version' in v;
+    return (
+      typeof existing === 'object' &&
+      existing !== null &&
+      !Array.isArray(existing) &&
+      !has(existing) &&
+      has(scaffold)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Scaffolded JSON files that more than one target can write into the same plugin. */
+const SHARED_SCAFFOLD_FILES: ReadonlySet<string> = new Set([
+  'plugin.json',
+  'mcp.json',
+  '.mcp.json',
+]);
+
+/**
+ * Add the fields of `scaffoldJson` that `existingJson` lacks, one object level deep (so a present
+ * `author` without `name` gains the placeholder name), and return the result; `'unchanged'` when
+ * nothing is missing or either side is not a JSON object; or `'lossy'` when fields are missing
+ * but rewriting the file would change one of its numbers (see {@link numbersRoundTrip}).
+ * Existing values are never changed. A missing `version`
+ * takes `version` (the version the plugin's config resolves to), never the scaffold's starter.
+ */
+function fillMissingJsonFields(
+  existingJson: string,
+  scaffoldJson: string,
+  version: string | undefined,
+): { readonly content: string } | 'unchanged' | 'lossy' {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  let existing: unknown;
+  let scaffold: unknown;
+  try {
+    existing = JSON.parse(existingJson);
+    scaffold = JSON.parse(scaffoldJson);
+  } catch {
+    return 'unchanged';
+  }
+  if (!isObject(existing) || !isObject(scaffold)) return 'unchanged';
+  if ('version' in scaffold) {
+    if (version === undefined) delete scaffold['version'];
+    else scaffold['version'] = version;
+  }
+  let changed = false;
+  const merged: Record<string, unknown> = { ...existing };
+  for (const [key, value] of Object.entries(scaffold)) {
+    const current = merged[key];
+    if (current === undefined) {
+      merged[key] = value;
+      changed = true;
+    } else if (isObject(current) && isObject(value)) {
+      const missing = Object.entries(value).filter(([k]) => current[k] === undefined);
+      if (missing.length > 0) {
+        merged[key] = { ...current, ...Object.fromEntries(missing) };
+        changed = true;
+      }
+    }
+  }
+  if (!changed) return 'unchanged';
+  return numbersRoundTrip(existingJson)
+    ? { content: `${JSON.stringify(merged, null, 2)}\n` }
+    : 'lossy';
+}
+
+/**
+ * Top-level directories no target validator reads. The pre-write check's copy links to them
+ * instead of copying them.
+ */
+const UNCOPIED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git']);
+
+/**
+ * The first part of `rel` under `pluginDir` that is a symlink, or the file itself when it exists
+ * and is not a regular file; `undefined` when writing `rel` can only create or replace a regular
+ * file inside the plugin.
+ */
+function unsafeWritePath(pluginDir: string, rel: string): string | undefined {
+  const parts = rel.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const sub = parts.slice(0, i).join('/');
+    const stat = fs.lstatSync(path.join(pluginDir, sub), { throwIfNoEntry: false });
+    if (stat === undefined) return undefined;
+    if (stat.isSymbolicLink() || (i === parts.length && !stat.isFile())) return sub;
+  }
+  return undefined;
+}
+
+/**
+ * Re-point every link copied from `from` into `to` (except the linked top-level directories) so
+ * it resolves to the same place: a target inside the plugin becomes the same path inside the
+ * copy, and a target outside the plugin stays where it is. Links that escape the plugin and links
+ * within it therefore look to a validator exactly as they do in the plugin.
+ */
+function retargetLinks(dir: string, from: string, to: string): void {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    if (dir === to && UNCOPIED_DIRS.has(entry.name)) continue;
+    if (entry.isSymbolicLink()) {
+      // Resolve through the real filesystem (so `link/..` means what the OS makes it mean).
+      const original = path.join(from, path.relative(to, abs));
+      let resolved: string;
+      try {
+        resolved = fs.realpathSync(original);
+      } catch {
+        resolved = path.resolve(path.dirname(original), fs.readlinkSync(abs)); // dangling
+      }
+      const realFrom = fs.realpathSync(from);
+      const rel = [realFrom, from]
+        .map((base) => path.relative(base, resolved))
+        .find((r) => r === '' || (!r.startsWith('..') && !path.isAbsolute(r)));
+      fs.unlinkSync(abs);
+      fs.symlinkSync(rel !== undefined ? path.join(to, rel) : resolved, abs);
+    } else if (entry.isDirectory()) {
+      retargetLinks(abs, from, to);
+    }
+  }
+}
+
+/**
+ * The hard findings `target`'s validator would report because of the shared files (root
+ * `plugin.json`, `mcp.json`, `.mcp.json`) as `runAddTarget` would leave them. The plugin is
+ * copied (links as links) to a temporary directory with `toWrite` applied and validated, then validated again with
+ * each shared file replaced by the target's own scaffold (or removed when the target scaffolds
+ * none). Findings present only in the first run come from the shared files' existing content.
+ * Both runs use the same path, so findings that name a path compare equal.
+ */
+function sharedFileHardFindings(
+  pluginDir: string,
+  target: TargetId,
+  scaffold: readonly ScaffoldedFile[],
+  toWrite: readonly ScaffoldedFile[],
+): Finding[] {
+  const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-add-target-'));
+  try {
+    const staged = path.join(stageRoot, path.basename(pluginDir));
+    // Links are copied as links, so the validator judges the copy as it judges the plugin.
+    // runAddTarget refuses before this when a write would pass through a link, so every write
+    // below lands inside the copy.
+    try {
+      fs.mkdirSync(staged);
+      for (const entry of fs.readdirSync(pluginDir)) {
+        const from = path.join(pluginDir, entry);
+        const to = path.join(staged, entry);
+        if (UNCOPIED_DIRS.has(entry)) fs.symlinkSync(from, to);
+        else fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+      }
+      retargetLinks(staged, path.resolve(pluginDir), staged);
+    } catch (e) {
+      throw new Error(
+        `Cannot add target '${target}': the plugin could not be copied to check it for ` +
+          `'${target}' (${e instanceof Error ? e.message : String(e)}).`,
+      );
+    }
+    for (const file of toWrite) writeFileEnsuringDir(path.join(staged, file.path), file.content);
+    const hardFindings = (): Finding[] =>
+      TARGET_VALIDATORS[target](staged).filter((f) => f.severity === 'hard');
+    const asLeft = hardFindings();
+    if (asLeft.length === 0) return [];
+
+    for (const shared of SHARED_SCAFFOLD_FILES) {
+      const abs = path.join(staged, shared);
+      const own = scaffold.find((f) => f.path === shared);
+      // Remove first, so a link is replaced rather than written through.
+      fs.rmSync(abs, { recursive: true, force: true });
+      if (own !== undefined) writeFileEnsuringDir(abs, own.content);
+    }
+    const key = (f: Finding): string => `${f.code}\0${f.message}`;
+    const baseline = new Set(hardFindings().map(key));
+    return asLeft.filter((f) => !baseline.has(key(f)));
+  } finally {
+    fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -415,7 +649,10 @@ export async function runScaffold(
  *
  * Manifest fields are emitted as placeholders for the author to complete. **Preserve-or-warn,
  * never destructive** (issue #90): an existing file this target would write is NEVER
- * overwritten — it is left untouched and reported in `preserved`. Only files that don't yet
+ * overwritten — it is left untouched and reported in `preserved`. The one exception is a JSON
+ * manifest several targets share (root `plugin.json`, `mcp.json`, `.mcp.json`): fields this target
+ * needs and the file lacks are added (reported in `written`), and existing values never change. A
+ * legacy Kiro power (`POWER.md` without `plugin.json`) is left as it is. Only files that don't yet
  * exist are written, reported in `written`. When every one of the target's files already exists,
  * the call is a friendly no-op (`status: 'already-present'`) rather than a thrown error — a
  * target that's already materialized is not a conflict to refuse, it's the desired end state
@@ -433,58 +670,166 @@ export async function runScaffold(
  * the plugin's grandparent (`<repoRoot>/plugins/<name>`), matching `discoverPlugins`. This is
  * idempotent and safe to run even on the no-op path.
  *
- * @throws Error when `pluginDir` does not exist, or the config's targets array cannot be located
- * for the update.
+ * Not safe to run concurrently on one plugin: two overlapping calls read and rewrite the same
+ * shared manifest and config, and the later write wins. The CLI runs one call per process; library
+ * callers must serialize calls per plugin.
+ *
+ * Before anything is written, the target's own validator runs on a temporary copy of the plugin as
+ * the call would leave it. If the shared files (root `plugin.json`, `mcp.json`, `.mcp.json`) give
+ * it a hard finding they would not give with this target's own scaffold, the call is refused.
+ *
+ * @throws Error when `pluginDir` does not exist, the config's targets array cannot be located
+ * for the update, a shared manifest needs a version and `aipm.config.ts` cannot be loaded, or
+ * the shared files would not be valid for `target`.
  */
-export function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
-  // Synchronous body wrapped so validation throws (missing plugin dir, unparseable envelope)
-  // surface as a rejected promise — matching `runAddTarget(...).catch(...)`/`.rejects.toThrow()`
-  // expectations — rather than throwing before the returned promise exists.
-  try {
-    if (!fs.existsSync(pluginDir)) {
-      throw new Error(`Plugin directory does not exist: ${pluginDir}`);
+export async function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
+  if (!fs.existsSync(pluginDir)) {
+    throw new Error(`Plugin directory does not exist: ${pluginDir}`);
+  }
+
+  // The shared files are what the pre-write check judges, so it must see exactly what the
+  // target's validator sees: on every path (a legacy Kiro power included), refuse, changing
+  // nothing, when one is a link or not a regular file.
+  for (const shared of SHARED_SCAFFOLD_FILES) {
+    const stat = fs.lstatSync(path.join(pluginDir, shared), { throwIfNoEntry: false });
+    if (stat !== undefined && !stat.isFile()) {
+      throw new Error(
+        `Cannot add target '${target}': ${shared} is a symlink or not a regular file, so it ` +
+          `cannot be checked for '${target}'. Replace it with a regular file, then add the ` +
+          'target again.',
+      );
     }
+  }
 
-    const pluginName = path.basename(pluginDir);
-    const files = TARGET_SCAFFOLDERS[target](pluginName, { placeholder: true });
+  const pluginName = path.basename(pluginDir);
+  const files = TARGET_SCAFFOLDERS[target](pluginName, { placeholder: true });
 
-    const preserved: string[] = [];
-    const toWrite: ScaffoldedFile[] = [];
-    for (const file of files) {
-      if (fs.existsSync(path.join(pluginDir, file.path))) {
-        preserved.push(file.path);
-      } else {
-        toWrite.push(file);
+  // A legacy Kiro power (POWER.md, no plugin.json) is already a Kiro plugin. Writing a root
+  // plugin.json would switch Kiro to the Agent Plugins layout, shadow POWER.md and invalidate the
+  // power's legacy-shape mcp.json, so leave it exactly as it is.
+  const legacyKiroPower =
+    target === 'kiro' &&
+    !fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
+    fs.existsSync(path.join(pluginDir, 'POWER.md'));
+
+  // The reverse: a new root plugin.json (Open Plugins) beside a legacy power would become the
+  // file Kiro reads, without Kiro's fields and with the power's legacy-shape mcp.json, and the
+  // two layouts cannot both hold. Refuse before writing anything.
+  if (
+    target !== 'kiro' &&
+    files.some((f) => f.path === 'plugin.json') &&
+    !fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
+    fs.existsSync(path.join(pluginDir, 'POWER.md'))
+  ) {
+    throw new Error(
+      `Cannot add target '${target}': its root plugin.json would replace this plugin's legacy ` +
+        'Kiro power (POWER.md) for Kiro. Migrate the power to a root plugin.json first (move the ' +
+        'POWER.md frontmatter into plugin.json with author.name and keywords, convert mcp.json to ' +
+        'the Agent Plugins shape, delete POWER.md), then add the target again.',
+    );
+  }
+
+  // A version filled into an existing manifest must equal the one the plugin's config resolves
+  // to (what version-consistency checks), so it comes from evaluating aipm.config.ts, and the
+  // call is refused when the config cannot be loaded.
+  let envelopeVersion: string | undefined;
+  const resolveEnvelopeVersion = async (manifest: string): Promise<string> => {
+    if (envelopeVersion === undefined) {
+      try {
+        envelopeVersion = (await loadPluginConfig(pluginDir)).version;
+      } catch (e) {
+        throw new Error(
+          `Cannot add target '${target}': ${manifest} has no version, and aipm.config.ts could ` +
+            `not be loaded to supply it (${e instanceof Error ? e.message : String(e)}). Fix the ` +
+            'config, or add the version to the manifest yourself, then add the target again.',
+        );
       }
     }
+    return envelopeVersion;
+  };
 
-    // Update the envelope BEFORE writing skeleton files, so a config we cannot parse aborts the
-    // whole operation rather than leaving orphan files with an unchanged envelope. Also run this
-    // on the already-present no-op path so the declared envelope never drifts from disk.
-    updateConfigTargets(pluginDir, target);
-
-    for (const file of toWrite) {
-      writeFileEnsuringDir(path.join(pluginDir, file.path), file.content);
+  const preserved: string[] = [];
+  const toWrite: ScaffoldedFile[] = [];
+  for (const file of files) {
+    const abs = path.join(pluginDir, file.path);
+    if (legacyKiroPower) {
+      preserved.push(file.path === 'plugin.json' ? 'POWER.md' : file.path);
+      continue;
     }
-
-    // Register in the repo-root marketplace registry when adding a registry-backed target
-    // (§4.4). repoRoot = dirname(dirname(pluginDir)) — the `<repoRoot>/<pluginsRoot>/<name>`
-    // grandparent. Idempotent (registerInMarketplace no-ops on an existing entry), so safe on
-    // every path.
-    registerPluginInMarketplaces(path.dirname(path.dirname(pluginDir)), pluginDir, [target]);
-
-    const written = toWrite.map((f) => f.path);
-    const status: AddTargetOutcome['status'] =
-      written.length === 0
-        ? 'already-present'
-        : preserved.length === 0
-          ? 'added'
-          : 'partially-added';
-
-    return Promise.resolve({ target, status, written, preserved });
-  } catch (e) {
-    return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+    if (!fs.existsSync(abs)) {
+      toWrite.push(file);
+      continue;
+    }
+    // A manifest another target already wrote (root plugin.json shared by Kiro and Open
+    // Plugins, say) gets the fields this target needs and lacks; existing values never change.
+    let filled: { readonly content: string } | 'unchanged' | 'lossy' = 'unchanged';
+    if (SHARED_SCAFFOLD_FILES.has(file.path)) {
+      const existing = fs.readFileSync(abs, 'utf-8');
+      const version = lacksScaffoldVersion(existing, file.content)
+        ? await resolveEnvelopeVersion(file.path)
+        : undefined;
+      filled = fillMissingJsonFields(existing, file.content, version);
+    }
+    if (filled === 'lossy') {
+      // Declaring the target over a manifest that lacks its fields would leave it invalid, so
+      // refuse with nothing changed.
+      throw new Error(
+        `Cannot add target '${target}': ${file.path} lacks fields this target needs, and rewriting ` +
+          'it would change one of its numbers (a value JSON tools cannot carry exactly). Add the ' +
+          `missing fields to ${file.path} yourself, then add the target again.`,
+      );
+    }
+    if (filled === 'unchanged') preserved.push(file.path);
+    else toWrite.push({ path: file.path, content: filled.content });
   }
+
+  // Every write must create or replace a regular file inside the plugin, never go through a
+  // link (a shared manifest that links elsewhere is the author's to merge), so refuse first.
+  for (const file of toWrite) {
+    const unsafe = unsafeWritePath(pluginDir, file.path);
+    if (unsafe !== undefined) {
+      throw new Error(
+        `Cannot add target '${target}': it would write ${file.path}, but ${unsafe} is a symlink ` +
+          'or not a regular file. Replace it with a regular file or directory, or make the ' +
+          'change yourself, then add the target again.',
+      );
+    }
+  }
+
+  // Declare the target only when the shared files, as this call leaves them, are valid for it
+  // (another target's mcp.json can hold servers Kiro rejects, say). Refuse with nothing changed.
+  if (!legacyKiroPower) {
+    const conflicts = sharedFileHardFindings(pluginDir, target, files, toWrite);
+    if (conflicts.length > 0) {
+      throw new Error(
+        `Cannot add target '${target}': files this plugin already shares with its other targets ` +
+          `would not be valid for '${target}':\n` +
+          conflicts.map((f) => `  - ${f.message}${f.hint ? ` (${f.hint})` : ''}`).join('\n') +
+          '\nFix them so they suit every target, then add the target again.',
+      );
+    }
+  }
+
+  // Update the envelope BEFORE writing skeleton files, so a config we cannot parse aborts the
+  // whole operation rather than leaving orphan files with an unchanged envelope. Also run this
+  // on the already-present no-op path so the declared envelope never drifts from disk.
+  updateConfigTargets(pluginDir, target);
+
+  for (const file of toWrite) {
+    writeFileEnsuringDir(path.join(pluginDir, file.path), file.content);
+  }
+
+  // Register in the repo-root marketplace registry when adding a registry-backed target
+  // (§4.4). repoRoot = dirname(dirname(pluginDir)) — the `<repoRoot>/<pluginsRoot>/<name>`
+  // grandparent. Idempotent (registerInMarketplace no-ops on an existing entry), so safe on
+  // every path.
+  registerPluginInMarketplaces(path.dirname(path.dirname(pluginDir)), pluginDir, [target]);
+
+  const written = toWrite.map((f) => f.path);
+  const status: AddTargetOutcome['status'] =
+    written.length === 0 ? 'already-present' : preserved.length === 0 ? 'added' : 'partially-added';
+
+  return { target, status, written, preserved };
 }
 
 /**
@@ -580,7 +925,9 @@ function missingMinRequired(pluginDir: string, target: TargetId): string[] {
   if (target === 'vercel') {
     return hasAnyVercelSkill(pluginDir) ? [] : ['skills/<skill-name>/SKILL.md'];
   }
-  return TARGET_MIN_REQUIRED[target].filter((rel) => !fs.existsSync(path.join(pluginDir, rel)));
+  return TARGET_MIN_REQUIRED[target].filter(
+    (rel) => !hasMinRequiredArtifact(pluginDir, target, rel),
+  );
 }
 
 /** The concrete files an author would write to add `target` (mirrors `missingMinRequired`). */

@@ -4,6 +4,8 @@
 
 ```ts
 
+import type { FindingCode as FindingCode_2 } from '@ai-plugin-marketplace/normalizer';
+
 // @public
 export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome>;
 
@@ -127,7 +129,7 @@ export interface Finding {
 }
 
 // @public
-export type FindingCode = 'envelope-invalid' | 'repo-config-invalid' | 'envelope-adherence' | 'schema-invalid' | 'name-consistency' | 'version-consistency' | 'mcp-key-sync' | 'marketplace-registration' | 'freshness' | 'single-artifact-host' | 'root-artifact-collision' | 'default-marketplace-name' | 'frontmatter-invalid' | 'metadata-dir-isolation' | 'open-plugins-conformance' | 'unpublished-skill-installable';
+export type FindingCode = FindingCode_2 | 'envelope-invalid' | 'repo-config-invalid' | 'envelope-adherence' | 'version-consistency' | 'mcp-key-sync' | 'marketplace-registration' | 'freshness' | 'single-artifact-host' | 'root-artifact-collision' | 'default-marketplace-name' | 'frontmatter-invalid' | 'unpublished-skill-installable';
 
 // @public
 export interface Fix {

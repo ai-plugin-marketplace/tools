@@ -19,12 +19,9 @@
  * @see docs/specs/architecture.md §5.2, §5.3 (build/validate consume the loaded envelope)
  */
 
-import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
-import * as module from 'node:module';
 import * as path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 import { createJiti } from 'jiti';
 
@@ -145,69 +142,6 @@ async function importDefaultExport(
   return defaultExport;
 }
 
-// registerHooks is optional on older Node releases supported by core.
-const { registerHooks }: { registerHooks?: typeof module.registerHooks } = module;
-const repoConfigScope = new AsyncLocalStorage<string>();
-
-/**
- * jiti's moduleCache option covers its transpiled modules. Native imports use Node's caches,
- * so give each repo config evaluation its own import URLs and release its new require entries.
- */
-async function evaluateRepoConfig<T>(
-  configPath: string,
-  fsCache: boolean,
-  read: (config: unknown) => T,
-): Promise<T> {
-  const cache = module.createRequire(import.meta.url).cache;
-  const existing = new Set(Object.keys(cache));
-  const loaded = new Set<string>();
-  const sharedImports = new Set([pathToFileURL(coreConfigEntrypoint() + '.js').href]);
-  const scope = randomUUID();
-  const hooks = registerHooks?.({
-    resolve(specifier, context, nextResolve) {
-      const resolved = nextResolve(specifier, context);
-      if (repoConfigScope.getStore() !== scope || !resolved.url.startsWith('file:')) {
-        return resolved;
-      }
-
-      // Keep the config helpers and their dependencies on the toolkit's module graph.
-      if (sharedImports.has(resolved.url) || sharedImports.has(context.parentURL ?? '')) {
-        sharedImports.add(resolved.url);
-        return resolved;
-      }
-
-      const url = new URL(resolved.url);
-      const filename = fileURLToPath(url);
-      if (!existing.has(filename)) loaded.add(filename);
-
-      if (
-        context.conditions.includes('import') &&
-        (resolved.format === 'module' ||
-          resolved.format === 'module-typescript' ||
-          resolved.format === 'commonjs' ||
-          resolved.format === 'commonjs-typescript' ||
-          resolved.format === 'json')
-      ) {
-        // Later evaluations and ordinary imports use different URLs.
-        url.searchParams.append('aipmRepoConfig', scope);
-        return { ...resolved, url: url.href };
-      }
-      return resolved;
-    },
-  });
-
-  try {
-    return await repoConfigScope.run(scope, async () =>
-      read(await importDefaultExport(configPath, AIPM_REPO_CONFIG_FILENAME, fsCache)),
-    );
-  } finally {
-    hooks?.deregister();
-    for (const filename of hooks === undefined ? Object.keys(cache) : loaded) {
-      if (!existing.has(filename)) Reflect.deleteProperty(cache, filename);
-    }
-  }
-}
-
 /**
  * A per-invocation memo of loaded plugin configs, keyed by absolute plugin directory. Created
  * fresh by an orchestrator (`runBuild`/`runValidate`) and threaded through the helpers it calls,
@@ -311,27 +245,26 @@ export async function loadRepoConfig(repoRoot: string): Promise<ResolvedRepoConf
     return { ...DEFAULT_REPO_CONFIG };
   }
 
-  return evaluateRepoConfig(configPath, true, (defaultExport) => {
-    try {
-      const config = defineRepoConfig(defaultExport as AipmRepoConfigInput);
-      return { pluginsRoot: config.pluginsRoot, distDir: config.distDir };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      throw new ConfigLoadError(`Invalid ${AIPM_REPO_CONFIG_FILENAME}: ${message}`, { cause: err });
-    }
-  });
+  const defaultExport = await importDefaultExport(configPath, AIPM_REPO_CONFIG_FILENAME);
+
+  try {
+    const config = defineRepoConfig(defaultExport as AipmRepoConfigInput);
+    return { pluginsRoot: config.pluginsRoot, distDir: config.distDir };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ConfigLoadError(`Invalid ${AIPM_REPO_CONFIG_FILENAME}: ${message}`, { cause: err });
+  }
 }
 
-/** Load only the field needed to locate a plugin by name. */
-export function loadPluginsRoot(repoRoot: string): Promise<string> {
+/** Load the field used by plugin name lookup without writing a transpile cache. */
+export async function loadPluginsRoot(repoRoot: string): Promise<string> {
   const configPath = path.join(repoRoot, AIPM_REPO_CONFIG_FILENAME);
-  return evaluateRepoConfig(configPath, false, (config) => {
-    if (typeof config !== 'object' || config === null || Array.isArray(config)) {
-      throw new TypeError('Expected a repo config object');
-    }
-    const pluginsRoot: unknown = Reflect.get(config, 'pluginsRoot');
-    return defineRepoConfig({ pluginsRoot } as AipmRepoConfigInput).pluginsRoot;
-  });
+  const config = await importDefaultExport(configPath, AIPM_REPO_CONFIG_FILENAME, false);
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new TypeError('Expected a repo config object');
+  }
+  const pluginsRoot: unknown = Reflect.get(config, 'pluginsRoot');
+  return defineRepoConfig({ pluginsRoot } as AipmRepoConfigInput).pluginsRoot;
 }
 
 /** True iff `repoRoot` contains an `aipm.workspace.ts` (i.e. registry generation is opted in). */

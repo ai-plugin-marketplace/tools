@@ -160,8 +160,11 @@ function errorFields(value: unknown, seen = new Map<object, unknown>()): unknown
   }
   const fields: object = Array.isArray(value) ? [] : {};
   seen.set(value, fields);
-  if (value instanceof Error) Object.assign(fields, { name: value.name, message: value.message });
-  for (const key of Reflect.ownKeys(value)) {
+  const keys = new Set(Reflect.ownKeys(value));
+  for (const key of ['name', 'message', 'code', 'cause']) {
+    if (key in value) keys.add(key);
+  }
+  for (const key of keys) {
     const field = errorFields(Reflect.get(value, key), seen);
     if (typeof key === 'symbol') {
       const description = Symbol.keyFor(key) ?? key.toString();
@@ -211,13 +214,22 @@ async function run(
   if (entry === 'cli') {
     const cli = path.join(build, 'packages/cli/dist');
     const invocation = [command, ...args];
-    const { report: _report, ...child } =
+    const { report, ...child } =
       launch === 'binary'
         ? await runNode([...nodeArgs, path.join(cli, 'bin.js'), ...invocation], cwd, env, timeout)
         : await runFixtureScript(
-            'import { run } from ' +
-              JSON.stringify(pathToFileURL(path.join(cli, 'index.js')).href) +
-              '; process.exitCode = await run(process.argv.slice(2));',
+            `
+              import { writeSync } from 'node:fs';
+              import { run } from ${JSON.stringify(pathToFileURL(path.join(cli, 'index.js')).href)};
+              process.exitCode = await run(process.argv.slice(2), {
+                stderr: {
+                  write(chunk) {
+                    writeSync(3, chunk);
+                    return process.stderr.write(chunk);
+                  },
+                },
+              });
+            `,
             scriptFile,
             invocation,
             cwd,
@@ -225,7 +237,7 @@ async function run(
             timeout,
             nodeArgs,
           );
-    return { ...child, publicResult: undefined };
+    return { ...child, publicResult: undefined, diagnostic: report };
   }
   const core = pathToFileURL(path.join(build, 'packages/core/dist/index.js')).href;
   const method =
@@ -253,7 +265,7 @@ async function run(
     timeout,
     nodeArgs,
   );
-  return { ...child, publicResult: deserialize(report) as unknown };
+  return { ...child, publicResult: deserialize(report) as unknown, diagnostic: undefined };
 }
 
 function plugin(root: string, dirname: string): void {
@@ -315,6 +327,8 @@ afterAll(() => {
   if (scratch !== '') removeFixture(scratch);
 }, 120_000);
 
+const commandDiagnostics = new WeakMap<object, Buffer>();
+
 async function observeInvocation(
   launch: 'binary' | 'export',
   build: string,
@@ -329,7 +343,7 @@ async function observeInvocation(
 ) {
   const trace = fixture + '-configs';
   try {
-    const result = await run(
+    const { diagnostic, ...result } = await run(
       launch,
       fixture + '-invoke.mjs',
       build,
@@ -344,7 +358,16 @@ async function observeInvocation(
     // Commands can write marketplace files above cwd. Capture the entire fixture and staging area.
     const snapshot = files(fixture);
     const configs = fs.existsSync(trace) ? fs.readFileSync(trace) : Buffer.alloc(0);
-    return { ...result, files: snapshot, temporaryFiles: temporaryFiles(fixture), configs };
+    const observation = {
+      ...result,
+      files: snapshot,
+      temporaryFiles: temporaryFiles(fixture),
+      configs,
+    };
+    if (launch === 'export' && diagnostic !== undefined) {
+      commandDiagnostics.set(observation, diagnostic);
+    }
+    return observation;
   } finally {
     fs.rmSync(trace, { force: true });
   }
@@ -466,7 +489,7 @@ function isPluginNotFound(
 ): boolean {
   const expected = failure(entry, command, message);
   if (observation.code !== expected.code) return false;
-  if (entry === 'cli') return observation.stderr.equals(expected.stderr);
+  if (entry === 'cli') return commandDiagnostics.get(observation)?.equals(expected.stderr) ?? false;
   return isDeepStrictEqual(
     comparableResult(observation, entry, command).publicResult,
     expected.publicResult,
@@ -529,11 +552,11 @@ async function compare(
   const { cwd = '.', selected, capture = observe, env, timeout, nodeArgs } = options;
   // Prepare the whole fixture for each invocation. cwd can be inside a plugin,
   // but add-target can also register it in the enclosing marketplace.
-  async function captureFixture(revision: string, invocation: string[]) {
+  async function captureFixture(revision: string, invocation: string[], observeCommand = capture) {
     const root = await prepare();
     return {
       root,
-      observation: await capture(
+      observation: await observeCommand(
         revision,
         entry,
         root,
@@ -558,8 +581,17 @@ async function compare(
     path.basename(argument) === argument &&
     selected !== undefined
   ) {
+    const diagnostic =
+      entry === 'cli' && main.code === 1 && !commandDiagnostics.has(main)
+        ? (await captureFixture(baseline, args, captureRun)).observation
+        : main;
     if (
-      isPluginNotFound(main, entry, command, missingMessage(entry, root, cwd, command, argument))
+      isPluginNotFound(
+        diagnostic,
+        entry,
+        command,
+        missingMessage(entry, root, cwd, command, argument),
+      )
     ) {
       const { observation: explicit } = await captureFixture(baseline, [
         path.join(root, selected),
@@ -1237,7 +1269,7 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     });
   });
 
-  it('stops at a marketplace where Git times out', { timeout: 12_000 }, async () => {
+  it('stops at a marketplace with a Git config FIFO', { timeout: 12_000 }, async () => {
     function prepare() {
       const root = emptyFixture('lookup-marker-git-fifo-' + entry);
       git(root, 'init', '--quiet');
@@ -1274,102 +1306,54 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     });
   });
 
-  it('stops at an unmarked directory where Git times out', { timeout: 12_000 }, async () => {
-    const executable = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  it('finds a plugin without running Git', async () => {
     function prepare() {
-      const root = emptyFixture('unmarked-git-timeout-' + entry);
-      git(root, 'init', '--quiet');
-      plugin(root, 'plugins/demo');
-      fs.mkdirSync(path.join(root, 'middle/docs'), { recursive: true });
-      write(
-        root,
-        'bin/git',
-        '#!/bin/sh\n' +
-          'if [ "$PWD" = "$AIPM_TEST_GIT_BLOCKED" ]; then\n' +
-          '  exec "$AIPM_TEST_NODE" -e "setInterval(() => {}, 1000)"\n' +
-          'fi\n' +
-          'exec "$AIPM_TEST_GIT" "$@"\n',
-      );
-      fs.chmodSync(path.join(root, 'bin/git'), 0o755);
-      return root;
-    }
-    const root = prepare();
-    const before = files(root);
-    const result = await compare(entry, 'check-support', ['demo'], prepare, {
-      cwd: 'middle/docs',
-      timeout: 9_000,
-      env: {
-        PATH: path.join(root, 'bin') + path.delimiter + (process.env['PATH'] ?? ''),
-        AIPM_TEST_GIT: executable,
-        AIPM_TEST_GIT_BLOCKED: path.join(root, 'middle'),
-        AIPM_TEST_NODE: process.execPath,
-      },
-    });
-    expect(result).toMatchObject({
-      ...failure(
-        entry,
-        'check-support',
-        'Plugin directory does not exist: ' +
-          (entry === 'cli' ? root + '/middle/docs/plugins/demo' : 'demo'),
-      ),
-      files: before,
-      configs: Buffer.alloc(0),
-    });
-  });
-
-  it.each(['slow', 'noisy'] as const)('resolves the plugin when Git is %s', async (behavior) => {
-    const executable = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
-    function prepare() {
-      const root = emptyFixture('lookup-git-' + behavior + '-' + entry);
+      const root = emptyFixture('lookup-without-git-' + entry);
       git(root, 'init', '--quiet');
       plugin(root, 'plugins/demo');
       fs.mkdirSync(path.join(root, 'docs'));
-      const prelude = behavior === 'slow' ? 'sleep 1' : 'head -c 1100000 /dev/zero >&2';
-      write(root, 'bin/git', '#!/bin/sh\n' + prelude + '\nexec "$AIPM_TEST_GIT" "$@"\n');
+      write(root, 'bin/git', '#!/bin/sh\ntouch "$AIPM_TEST_GIT_TRACE"\nexit 1\n');
       fs.chmodSync(path.join(root, 'bin/git'), 0o755);
       return root;
     }
     const root = prepare();
-    const expected = await compare(entry, 'check-support', ['demo'], prepare, {
+    const result = await compare(entry, 'check-support', ['demo'], prepare, {
       cwd: 'docs',
       selected: 'plugins/demo',
       env: {
         PATH: path.join(root, 'bin') + path.delimiter + (process.env['PATH'] ?? ''),
-        AIPM_TEST_GIT: executable,
+        AIPM_TEST_GIT_TRACE: path.join(root, 'git-invoked'),
       },
     });
-    expect(expected).toMatchObject(demoSupport(entry));
+    expect(result).toMatchObject(demoSupport(entry));
+    expect(result.files['git-invoked']).toBeUndefined();
   });
 
-  it(
-    'keeps the missing-name error when Git is blocked opening its config',
-    { timeout: 12_000 },
-    async () => {
-      const root = emptyFixture('lookup-git-fifo-' + entry);
-      git(root, 'init', '--quiet');
-      const config = path.join(root, '.git/config');
-      fs.unlinkSync(config);
-      execFileSync('mkfifo', [config]);
-      plugin(root, 'plugins/missing');
-      fs.mkdirSync(path.join(root, 'docs'));
-      const before = files(root);
-      const expected = await compare(entry, 'check-support', ['missing'], () => root, {
-        cwd: 'docs',
-        timeout: 9_000,
-      });
-      expect(expected).toMatchObject({
-        ...failure(
-          entry,
-          'check-support',
-          'Plugin directory does not exist: ' +
-            (entry === 'cli' ? root + '/docs/plugins/missing' : 'missing'),
-        ),
-        files: before,
-        configs: Buffer.alloc(0),
-      });
-      expect(expected.files['.git/config']).toStrictEqual({ type: 'fifo' });
-    },
-  );
+  it('keeps the missing-name error for a Git config FIFO', { timeout: 12_000 }, async () => {
+    const root = emptyFixture('lookup-git-fifo-' + entry);
+    git(root, 'init', '--quiet');
+    const config = path.join(root, '.git/config');
+    fs.unlinkSync(config);
+    execFileSync('mkfifo', [config]);
+    plugin(root, 'plugins/missing');
+    fs.mkdirSync(path.join(root, 'docs'));
+    const before = files(root);
+    const expected = await compare(entry, 'check-support', ['missing'], () => root, {
+      cwd: 'docs',
+      timeout: 9_000,
+    });
+    expect(expected).toMatchObject({
+      ...failure(
+        entry,
+        'check-support',
+        'Plugin directory does not exist: ' +
+          (entry === 'cli' ? root + '/docs/plugins/missing' : 'missing'),
+      ),
+      files: before,
+      configs: Buffer.alloc(0),
+    });
+    expect(expected.files['.git/config']).toStrictEqual({ type: 'fifo' });
+  });
 
   it('does not write Git trace files when looking up a plugin name', async () => {
     function prepare() {
@@ -1878,37 +1862,40 @@ it('requires the original core rejection fields to recognize a missing plugin', 
   }
 });
 
-it('requires the missing-path diagnostic to occupy the entire CLI error report', async () => {
-  const root = emptyFixture('lookup-stderr');
-  write(root, 'startup.cjs', "process.stderr.write('host startup\\n');\n");
-  const message = "Path 'demo' does not exist.";
-  const clean = await observe(baseline, 'cli', root, 'build', ['demo']);
-  const prefixed = await observe(baseline, 'cli', root, 'build', ['demo'], {}, '.', undefined, [
-    '--require',
-    './startup.cjs',
-  ]);
-  expect(clean.stderr).toEqual(Buffer.from("aipm: build failed: Path 'demo' does not exist.\n"));
-  expect(prefixed.stderr).toEqual(
+it('classifies the command diagnostic while comparing all stderr bytes', async () => {
+  function prepare() {
+    const root = emptyFixture('lookup-stderr');
+    git(root, 'init', '--quiet');
+    plugin(root, 'plugins/demo');
+    fs.mkdirSync(path.join(root, 'docs'));
+    write(root, 'docs/startup.cjs', "process.stderr.write('host startup\\n');\n");
+    return root;
+  }
+  const nodeArgs = ['--require', './startup.cjs'];
+  const main = await captureRun(
+    baseline,
+    'cli',
+    prepare(),
+    'build',
+    ['demo'],
+    {},
+    'docs',
+    undefined,
+    nodeArgs,
+  );
+  expect(main.stderr).toEqual(
     Buffer.from("host startup\naipm: build failed: Path 'demo' does not exist.\n"),
   );
-  expect(isPluginNotFound(clean, 'cli', 'build', message)).toBe(true);
-  expect(isPluginNotFound(prefixed, 'cli', 'build', message)).toBe(false);
-  const joined = {
-    ...prefixed,
-    stderr: Buffer.from("host startup: aipm: build failed: Path 'demo' does not exist.\n"),
-  };
-  expect(isPluginNotFound(joined, 'cli', 'build', message)).toBe(false);
-  expect(
-    isPluginNotFound(
-      {
-        ...clean,
-        stderr: Buffer.from("aipm: build failed: Path 'demo' does not exist."),
-      },
-      'cli',
-      'build',
-      message,
-    ),
-  ).toBe(false);
+  expect(isPluginNotFound(main, 'cli', 'build', "Path 'demo' does not exist.")).toBe(true);
+  const result = await compare('cli', 'build', ['demo'], prepare, {
+    cwd: 'docs',
+    selected: 'plugins/demo',
+    nodeArgs,
+  });
+  expect(result).toMatchObject({
+    code: 0,
+    ...streams('Built 1 plugin(s), 2 artifact(s).\nOK — no findings.\n', 'host startup\n'),
+  });
 });
 
 it('recognizes the missing diagnostic for a plugin name containing a newline', async () => {
@@ -1919,7 +1906,15 @@ it('recognizes the missing diagnostic for a plugin name containing a newline', a
     fs.mkdirSync(path.join(root, 'docs'));
     return root;
   }
-  const main = await observe(baseline, 'cli', prepare(), 'check-support', ['de\nmo'], {}, 'docs');
+  const main = await captureRun(
+    baseline,
+    'cli',
+    prepare(),
+    'check-support',
+    ['de\nmo'],
+    {},
+    'docs',
+  );
   const root = prepare();
   const message = 'Plugin directory does not exist: ' + path.join(root, 'docs/plugins/de\nmo');
   expect(main).toMatchObject(failure('cli', 'check-support', message));
@@ -2060,30 +2055,44 @@ it('uses the bundled core for explicit check-support', async () => {
   expect(observed).toMatchObject(demoSupport('cli'));
 });
 
-it('uses the core operation selected by hooks registered in the run host', async () => {
-  function prepare() {
-    const root = emptyFixture('host-core-hook');
-    plugin(root, 'plugins/demo');
-    write(
-      root,
-      'core.mjs',
-      `
+it.each(['check-support', 'build'] as const)(
+  'uses the %s operation selected by hooks registered in the run host',
+  async (command) => {
+    function prepare() {
+      const root = emptyFixture('host-core-hook');
+      plugin(root, 'plugins/demo');
+      write(
+        root,
+        'core.mjs',
+        `
       export function checkSupport(dir) {
         if (dir !== process.cwd() + '/plugins/demo' || arguments.length !== 1) {
           throw new Error('Unexpected check-support call');
         }
         return { plugin: 'host-demo', declared: ['gemini'], missingArtifacts: [], suggestions: [] };
       }
+      export function build(target, options) {
+        if (target !== 'demo' || JSON.stringify(Reflect.ownKeys(options)) !== '["forceDowngrade"]') {
+          throw new Error('Unexpected build call');
+        }
+        return [{ artifacts: [] }];
+      }
+      export function validate(target, options) {
+        if (target !== 'demo' || JSON.stringify(Reflect.ownKeys(options)) !== '["skipPublishedSurfaceBoundary"]') {
+          throw new Error('Unexpected validate call');
+        }
+        return { passed: true, findings: [] };
+      }
       export const applyRuleSeverityOverrides = null, init = null, lint = null, listTargets = null,
         migrate = null, refreshScaffold = null, registeredRuleIds = null, scaffold = null,
-        unknownRuleOverrideDiagnostics = null, validate = null, build = null, addTarget = null;
+        unknownRuleOverrideDiagnostics = null, addTarget = null;
     `,
-    );
-    return root;
-  }
-  const capture: typeof observe = async (revision, _entry, root, command, args) => {
-    const cli = pathToFileURL(path.join(revision, 'packages/cli/dist/index.js')).href;
-    const code = `
+      );
+      return root;
+    }
+    const capture: typeof observe = async (revision, _entry, root, command, args) => {
+      const cli = pathToFileURL(path.join(revision, 'packages/cli/dist/index.js')).href;
+      const code = `
       import { registerHooks } from 'node:module';
       registerHooks({
         resolve(specifier, context, nextResolve) {
@@ -2099,24 +2108,29 @@ it('uses the core operation selected by hooks registered in the run host', async
       const { run } = await import(${JSON.stringify(cli)});
       process.exitCode = await run(process.argv.slice(2));
     `;
-    const { report: _report, ...child } = await runFixtureScript(
-      code,
-      path.join(root, 'host.mjs'),
-      [command, ...args],
-      root,
-      {},
-    );
-    return {
-      ...child,
-      files: files(root),
-      temporaryFiles: temporaryFiles(root),
-      configs: Buffer.alloc(0),
-      publicResult: undefined,
+      const { report: _report, ...child } = await runFixtureScript(
+        code,
+        path.join(root, 'host.mjs'),
+        [command, ...args],
+        root,
+        {},
+      );
+      return {
+        ...child,
+        files: files(root),
+        temporaryFiles: temporaryFiles(root),
+        configs: Buffer.alloc(0),
+        publicResult: undefined,
+      };
     };
-  };
-  const observed = await compare('cli', 'check-support', ['./plugins/demo'], prepare, { capture });
-  expect(observed).toMatchObject({ code: 0, ...streams('host-demo: declared [gemini]\n') });
-});
+    const observed = await compare('cli', command, ['demo'], prepare, { capture });
+    const stdout =
+      command === 'build'
+        ? 'Built 1 plugin(s), 0 artifact(s).\nOK — no findings.\n'
+        : 'host-demo: declared [gemini]\n';
+    expect(observed).toMatchObject({ code: 0, ...streams(stdout) });
+  },
+);
 
 it('builds a name using the host’s initialized NODE_PATH', async () => {
   function prepare() {
@@ -2312,6 +2326,33 @@ it.each(['--loader', '--experimental-loader'] as const)(
     });
   },
 );
+
+it('compares inherited error codes from compiled config failures', async () => {
+  function capture(code: string) {
+    const root = emptyFixture('inherited-error-code');
+    write(
+      root,
+      'aipm.repo.ts',
+      `
+      class LayoutError extends Error {
+        get code() { return ${JSON.stringify(code)}; }
+      }
+      throw new LayoutError('Invalid layout');
+    `,
+    );
+    return observe(baseline, 'core', root, 'build', ['.']);
+  }
+  const main = comparableResult(await capture('ERR_LAYOUT'), 'core', 'build');
+  expect(main.publicResult).toStrictEqual({
+    error: {
+      name: 'ConfigLoadError',
+      message: 'Failed to import aipm.repo.ts: Invalid layout',
+      cause: { name: 'Error', message: 'Invalid layout', code: 'ERR_LAYOUT' },
+    },
+  });
+  const changed = comparableResult(await capture('ERR_CONFIG'), 'core', 'build');
+  expect(changed.publicResult).not.toStrictEqual(main.publicResult);
+});
 
 it('compares error fields and causes independently of stack formatting', () => {
   const report = {
@@ -2638,55 +2679,100 @@ it('loads the current plugins root on each awaited lookup', async () => {
   });
 });
 
-it.each(['mjs', 'ts'] as const)(
-  'reads the rewritten layout.%s before selecting a plugin',
-  async (extension) => {
-    const filename = 'layout.' + extension;
-    function layout(pluginsRoot: string): string {
-      const value = JSON.stringify(pluginsRoot);
-      return extension === 'mjs'
-        ? 'export const pluginsRoot = await Promise.resolve(' + value + ');'
-        : 'export const pluginsRoot: string = ' + value + ';';
-    }
-    async function capture(revision: string, names: [string, string]) {
-      const root = emptyFixture('rewritten-layout-' + extension);
+it.each(['build', 'check-support'] as const)('uses native module URLs for %s', async (command) => {
+  function prepare() {
+    const root = emptyFixture('native-url-' + command);
+    git(root, 'init', '--quiet');
+    fs.mkdirSync(path.join(root, 'docs'));
+    write(
+      root,
+      'layout.mjs',
+      `
+      export const pluginsRoot = await Promise.resolve(new URL(import.meta.url).search ? 'other' : 'extensions');
+      export const distDir = pluginsRoot + '-dist';
+    `,
+    );
+    write(
+      root,
+      'aipm.repo.ts',
+      `
+      export default await import('./layout.mjs').then(({ pluginsRoot, distDir }) => ({ pluginsRoot, distDir }));
+    `,
+    );
+    plugin(root, 'extensions/demo');
+    plugin(root, 'other/demo');
+    write(
+      root,
+      'other/demo/aipm.config.ts',
+      "export default { version: '0.0.1', targets: ['claude'] };",
+    );
+    return root;
+  }
+  if (command === 'build') {
+    const result = await compare('cli', 'build', ['.'], prepare);
+    expect(result).toMatchObject({
+      code: 0,
+      ...streams('Built 1 plugin(s), 2 artifact(s).\nOK — no findings.\n'),
+    });
+    expect(result.files['extensions-dist/gemini/demo/GEMINI.md']).toStrictEqual({
+      type: 'file',
+      bytes: Buffer.from('# Demo\n'),
+    });
+  } else {
+    const result = await compare('cli', 'check-support', ['demo'], prepare, {
+      cwd: 'docs',
+      selected: 'extensions/demo',
+    });
+    expect(result).toMatchObject(demoSupport('cli'));
+  }
+});
+
+it.each(['require', 'import'] as const)(
+  'uses the native layout.mjs cache across awaited builds (%s)',
+  async (mode) => {
+    async function capture(
+      revision: string,
+      operations: [string, string],
+      firstOperation: 'build' | 'checkSupport',
+    ) {
+      const root = emptyFixture('native-layout-cache-' + mode);
+      const layout = path.join(root, 'layout.mjs');
+      const layoutUrl = pathToFileURL(layout).href;
+      const core = pathToFileURL(path.join(revision, 'packages/core/dist/index.js')).href;
+      const source = (pluginsRoot: string) =>
+        'export const pluginsRoot = ' +
+        JSON.stringify(pluginsRoot) +
+        '; export const distDir = pluginsRoot + "-dist";';
       git(root, 'init', '--quiet');
       fs.mkdirSync(path.join(root, 'docs'));
+      plugin(root, 'first/demo');
+      plugin(root, 'second/demo');
+      write(root, 'layout.mjs', source('first'));
       write(
         root,
         'aipm.repo.ts',
-        'import { pluginsRoot } from "./' + filename + '"; export default { pluginsRoot };',
+        mode === 'require'
+          ? `import { createRequire } from 'node:module';
+          const { pluginsRoot, distDir } = createRequire(import.meta.url)('./layout.mjs');
+          export default { pluginsRoot, distDir };`
+          : `export default await import('./layout.mjs').then(({ pluginsRoot, distDir }) => ({ pluginsRoot, distDir }));`,
       );
-      write(root, filename, layout('first'));
-      plugin(root, 'first/demo');
-      plugin(root, 'second/demo');
-      write(
-        root,
-        'second/demo/aipm.config.ts',
-        "export default { version: '0.0.1', targets: ['claude'] };",
-      );
-      const core = pathToFileURL(path.join(revision, 'packages/core/dist/index.js')).href;
-      const layoutPath = path.join(root, filename);
-      const code = `
-        import { writeFileSync } from 'node:fs';
-        import { checkSupport } from ${JSON.stringify(core)};
-        const [first, second] = ${JSON.stringify(names)};
-        const { declared: before } = await checkSupport(first);
-        writeFileSync(${JSON.stringify(layoutPath)}, ${JSON.stringify(layout('second'))});
-        const { declared: after } = await checkSupport(second);
-        ${
-          extension === 'mjs'
-            ? `
-          writeFileSync(${JSON.stringify(layoutPath)}, ${JSON.stringify(layout('third'))});
-          const { pluginsRoot } = await import(${JSON.stringify(pathToFileURL(layoutPath).href)});
-          console.log(pluginsRoot);
-        `
-            : ''
-        }
-        console.log(JSON.stringify({ before, after }));
-      `;
+      const script = `
+      import { readdirSync, writeFileSync } from 'node:fs';
+      import { createRequire } from 'node:module';
+      import { build, checkSupport } from ${JSON.stringify(core)};
+      const layout = ${JSON.stringify(layout)};
+      const require = createRequire(import.meta.url);
+      await ${firstOperation}(${JSON.stringify(operations[0])});
+      console.log(Object.hasOwn(require.cache, layout));
+      writeFileSync(layout, ${JSON.stringify(source('second'))});
+      await build(${JSON.stringify(operations[1])});
+      console.log(Object.hasOwn(require.cache, layout));
+      console.log((await import(${JSON.stringify(layoutUrl)})).pluginsRoot);
+      console.log(readdirSync('..').filter((name) => name.endsWith('-dist')).join(','));
+    `;
       const { report: _report, ...child } = await runFixtureScript(
-        code,
+        script,
         root + '-invoke.mjs',
         [],
         path.join(root, 'docs'),
@@ -2694,16 +2780,135 @@ it.each(['mjs', 'ts'] as const)(
       );
       return child;
     }
-    const explicit = await capture(baseline, ['../first/demo', '../second/demo']);
-    expect(explicit).toStrictEqual({
+
+    const built = await capture(baseline, ['../first/demo', '../first/demo'], 'build');
+    expect(built).toStrictEqual({
       code: 0,
       ...streams(
-        extension === 'mjs'
-          ? 'third\n{"before":["gemini"],"after":["claude"]}\n'
-          : '{"before":["gemini"],"after":["claude"]}\n',
+        mode === 'require'
+          ? 'true\ntrue\nfirst\nfirst-dist\n'
+          : 'false\nfalse\nfirst\nfirst-dist\n',
       ),
     });
-    expect(await capture(candidate, ['demo', 'demo'])).toStrictEqual(explicit);
+    expect(await capture(candidate, ['demo', 'demo'], 'build')).toStrictEqual(built);
+
+    // check-support reads the plugin envelope without loading the repo config.
+    const supported = await capture(baseline, ['../first/demo', '../second/demo'], 'checkSupport');
+    expect(supported).toStrictEqual({
+      code: 0,
+      ...streams(
+        mode === 'require'
+          ? 'false\ntrue\nsecond\nsecond-dist\n'
+          : 'false\nfalse\nsecond\nsecond-dist\n',
+      ),
+    });
+    // Name lookup imports layout.mjs before check-support reads the envelope.
+    expect(await capture(candidate, ['demo', 'demo'], 'checkSupport')).toStrictEqual({
+      code: 0,
+      ...streams(
+        mode === 'require'
+          ? 'false\ntrue\nfirst\nfirst-dist\n'
+          : 'false\nfalse\nfirst\nfirst-dist\n',
+      ),
+    });
+  },
+);
+
+it('reads the rewritten layout.ts before selecting a plugin', async () => {
+  const filename = 'layout.ts';
+  function layout(pluginsRoot: string): string {
+    const value = JSON.stringify(pluginsRoot);
+    return 'export const pluginsRoot: string = ' + value + ';';
+  }
+  async function capture(revision: string, names: [string, string]) {
+    const root = emptyFixture('rewritten-layout-ts');
+    git(root, 'init', '--quiet');
+    fs.mkdirSync(path.join(root, 'docs'));
+    write(
+      root,
+      'aipm.repo.ts',
+      'import { pluginsRoot } from "./' + filename + '"; export default { pluginsRoot };',
+    );
+    write(root, filename, layout('first'));
+    plugin(root, 'first/demo');
+    plugin(root, 'second/demo');
+    write(
+      root,
+      'second/demo/aipm.config.ts',
+      "export default { version: '0.0.1', targets: ['claude'] };",
+    );
+    const core = pathToFileURL(path.join(revision, 'packages/core/dist/index.js')).href;
+    const layoutPath = path.join(root, filename);
+    const code = `
+        import { writeFileSync } from 'node:fs';
+        import { checkSupport } from ${JSON.stringify(core)};
+        const [first, second] = ${JSON.stringify(names)};
+        const { declared: before } = await checkSupport(first);
+        writeFileSync(${JSON.stringify(layoutPath)}, ${JSON.stringify(layout('second'))});
+        const { declared: after } = await checkSupport(second);
+        console.log(JSON.stringify({ before, after }));
+      `;
+    const { report: _report, ...child } = await runFixtureScript(
+      code,
+      root + '-invoke.mjs',
+      [],
+      path.join(root, 'docs'),
+      { TMPDIR: captureTemp(root) },
+    );
+    return child;
+  }
+  const explicit = await capture(baseline, ['../first/demo', '../second/demo']);
+  expect(explicit).toStrictEqual({
+    code: 0,
+    ...streams('{"before":["gemini"],"after":["claude"]}\n'),
+  });
+  expect(await capture(candidate, ['demo', 'demo'])).toStrictEqual(explicit);
+});
+
+it.each(['check-support', 'add-target'] as const)(
+  'keeps explicit paths for %s with extra arguments',
+  async (command) => {
+    function prepare() {
+      const root = emptyFixture('explicit-extra-arguments-' + command);
+      git(root, 'init', '--quiet');
+      plugin(root, 'plugins/demo');
+      return root;
+    }
+    const capture: typeof observe = async (revision, _entry, root, _command, args) => {
+      const core = pathToFileURL(path.join(revision, 'packages/core/dist/index.js')).href;
+      const operation = command === 'check-support' ? 'checkSupport' : 'addTarget';
+      const script = `
+      import { writeFileSync } from 'node:fs';
+      import { serialize } from 'node:v8';
+      import { ${operation} } from ${JSON.stringify(core)};
+      const errorFields = ${errorFields.toString()};
+      try {
+        writeFileSync(3, serialize({ result: await ${operation}(...process.argv.slice(2), { pluginName: 'demo' }) }));
+      } catch (error) {
+        writeFileSync(3, serialize({ error: errorFields(error) }));
+        process.exitCode = 1;
+      }
+    `;
+      const { report, ...child } = await runFixtureScript(
+        script,
+        root + '-invoke.mjs',
+        args,
+        root,
+        {},
+      );
+      return {
+        ...child,
+        files: files(root),
+        temporaryFiles: temporaryFiles(root),
+        configs: Buffer.alloc(0),
+        publicResult: deserialize(report) as unknown,
+      };
+    };
+    const args = command === 'check-support' ? ['./absent'] : ['./absent', 'claude'];
+    const observed = await compare('core', command, args, prepare, { capture });
+    expect(comparableResult(observed, 'core', command)).toMatchObject(
+      failure('core', command, 'Plugin directory does not exist: ./absent'),
+    );
   },
 );
 
@@ -2777,7 +2982,7 @@ it('keeps the own keys of compiled core functions', async () => {
     const code = `
       import * as core from ${JSON.stringify(core)};
       for (const [name, value] of Object.entries(core)) {
-        console.log(name + ': ' + Reflect.ownKeys(value).map(String).join(', '));
+        if (name !== 'resolveMissingPlugin' && name !== 'buildAndValidate') console.log(name + ': ' + Reflect.ownKeys(value).map(String).join(', '));
       }
     `;
     return {

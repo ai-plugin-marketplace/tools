@@ -1146,6 +1146,8 @@ async function collectStampedArtifacts(
  *
  * @param targetPath - Absolute path to a plugin directory or repo root.
  * @param opts - Build options.
+ * @param findMissing - Lookup to use when the target path is missing.
+ * @param onPluginResolved - Report the path used for a named plugin.
  * @returns One `BuildResult` per built plugin (length-1 for single-plugin input).
  * @throws {Error} If `targetPath` is neither a plugin nor a repo root, a config fails to load,
  *   a transform fails, or (when `failFast`) post-build validation reports hard findings.
@@ -1154,6 +1156,7 @@ export async function runBuild(
   targetPath: string,
   opts?: BuildOptions,
   findMissing?: typeof findMissingPlugin,
+  onPluginResolved?: (selected: string) => void,
 ): Promise<BuildResult[]> {
   const { repoRoot, pluginDirs, distDir, fallbackPath } = await discoverPlugins(
     targetPath,
@@ -1161,7 +1164,7 @@ export async function runBuild(
   );
   if (fallbackPath !== undefined) {
     targetPath = fallbackPath;
-    opts?.onPluginResolved?.(fallbackPath);
+    onPluginResolved?.(fallbackPath);
   }
 
   // One per-invocation config memo shared across the build loop and registry collection, so each

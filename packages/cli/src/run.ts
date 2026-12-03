@@ -35,6 +35,7 @@ import {
   unknownRuleOverrideDiagnostics,
   validate,
 } from '@ai-plugin-marketplace/core';
+import * as core from '@ai-plugin-marketplace/core';
 import type {
   AddTargetOutcome,
   Diagnostic,
@@ -47,6 +48,11 @@ import type {
 } from '@ai-plugin-marketplace/core';
 import { buildLintJson, buildLintSarif, formatLintText, lintExitCode } from './lint-format.js';
 import type { LintFormat } from './lint-format.js';
+
+// A host can provide the original core operations through a module hook.
+const pluginCommands = core as Partial<
+  Pick<typeof core, 'buildAndValidate' | 'resolveMissingPlugin'>
+>;
 
 interface RunOptions {
   stdout?: NodeJS.WritableStream;
@@ -154,6 +160,23 @@ function resolvePluginDir(arg: string): string {
 
 function barePluginName(arg: string): boolean {
   return arg !== '' && arg !== '.' && arg !== '..' && path.basename(arg) === arg;
+}
+
+async function runPluginCommand<T>(
+  plugin: string,
+  operation: (pluginDir: string) => Promise<T>,
+): Promise<{ result: T; display: string }> {
+  try {
+    return { result: await operation(resolvePluginDir(plugin)), display: plugin };
+  } catch (error) {
+    if (!barePluginName(plugin)) throw error;
+    const { resolveMissingPlugin } = pluginCommands;
+    const lookup = resolveMissingPlugin?.(plugin, error);
+    if (lookup === undefined) throw error;
+    const selected = await lookup;
+    if (selected === undefined) throw error;
+    return { result: await operation(selected), display: selected };
+  }
 }
 
 /** Format a single finding as `[plugin] code (severity): message`, with an indented hint line. */
@@ -305,26 +328,18 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         // Resolve the target from the first non-flag positional so `aipm build --force-downgrade`
         // does not mistake the flag for a path.
         const target = rest.find((a) => !a.startsWith('-')) ?? process.cwd();
-        let builtPath = target;
-        const results = await build(target, {
-          forceDowngrade,
-          ...(barePluginName(target) && {
-            onPluginResolved: (selected: string) => {
-              builtPath = selected;
-            },
-          }),
-        });
+        // The published-surface boundary check is left to aipm validate.
+        const { buildAndValidate } = pluginCommands;
+        let results;
+        let result;
+        if (buildAndValidate === undefined) {
+          results = await build(target, { forceDowngrade });
+          result = await validate(target, { skipPublishedSurfaceBoundary: true });
+        } else {
+          ({ results, validation: result } = await buildAndValidate(target, { forceDowngrade }));
+        }
         const artifactCount = results.reduce((n, r) => n + r.artifacts.length, 0);
-        // §5.4: build runs validate before reporting success. The success summary is written
-        // only when validate passes — printing it unconditionally would put a "Built N
-        // plugin(s)" line ABOVE a hard finding that fails the run, misleading the user into
-        // thinking the run succeeded (issue #97).
-        // The published-surface boundary check is left to `aipm validate`: an unmarked contributor
-        // skill elsewhere in the repo is not a reason for a build to fail.
-        const result = await validate(builtPath, {
-          skipPublishedSurfaceBoundary: true,
-          ...(barePluginName(builtPath) && { resolvePluginName: false }),
-        });
+        // Report a successful build only after validation passes (§5.4, issue #97).
         if (result.passed) {
           out.write(
             `Built ${String(results.length)} plugin(s), ${String(artifactCount)} artifact(s).\n`,
@@ -462,10 +477,7 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           err.write("aipm: 'check-support' requires a <plugin> argument.\n");
           return 2;
         }
-        const pluginDir = resolvePluginDir(plugin);
-        const report = await (barePluginName(plugin)
-          ? checkSupport(pluginDir, { pluginName: plugin })
-          : checkSupport(pluginDir));
+        const { result: report } = await runPluginCommand(plugin, checkSupport);
         reportSupport(report, out);
         return 0;
       }
@@ -482,16 +494,9 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           err.write(`aipm: unknown target '${target}'. Known: ${known.join(', ')}.\n`);
           return 2;
         }
-        let display = plugin;
-        const pluginDir = resolvePluginDir(plugin);
-        const outcome = await (barePluginName(plugin)
-          ? addTarget(pluginDir, target as TargetId, {
-              pluginName: plugin,
-              onPluginResolved: (selected) => {
-                display = selected;
-              },
-            })
-          : addTarget(pluginDir, target as TargetId));
+        const { result: outcome, display } = await runPluginCommand(plugin, (pluginDir) =>
+          addTarget(pluginDir, target as TargetId),
+        );
         reportAddTarget(outcome, display, out);
         return 0;
       }

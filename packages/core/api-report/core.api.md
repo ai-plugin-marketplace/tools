@@ -7,7 +7,7 @@
 import type { FindingCode as FindingCode_2 } from '@ai-plugin-marketplace/normalizer';
 
 // @public
-export function addTarget(pluginDir: string, target: TargetId, options?: PluginNameOptions | null): Promise<AddTargetOutcome>;
+export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome>;
 
 // @public
 export interface AddTargetOutcome {
@@ -68,10 +68,15 @@ export function applyRuleSeverityOverrides(diagnostics: readonly Diagnostic[], o
 export function build(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]>;
 
 // @public
+export function buildAndValidate(targetPath: string, opts?: BuildOptions): Promise<{
+    results: BuildResult[];
+    validation: ValidationResult;
+}>;
+
+// @public
 export interface BuildOptions {
     failFast?: boolean;
     forceDowngrade?: boolean;
-    onPluginResolved?: (pluginDir: string) => void;
 }
 
 // @public
@@ -83,7 +88,7 @@ export interface BuildResult {
 }
 
 // @public
-export function checkSupport(pluginDir: string, options?: PluginNameOptions | null): Promise<SupportReport>;
+export function checkSupport(pluginDir: string): Promise<SupportReport>;
 
 // @public
 export function defineConfig(config: AipmConfigInput): AipmConfig;
@@ -223,12 +228,6 @@ export interface MigrateResult {
 }
 
 // @public
-export interface PluginNameOptions {
-    onPluginResolved?: (pluginDir: string) => void;
-    pluginName?: string;
-}
-
-// @public
 export interface Position {
     // (undocumented)
     col: number;
@@ -260,6 +259,9 @@ export function refreshScaffold(targetDir: string, opts?: RefreshOptions): Promi
 
 // @public
 export function registeredRuleIds(): readonly string[];
+
+// @public
+export function resolveMissingPlugin(name: string, error: unknown): Promise<string | undefined> | undefined;
 
 // @public
 export interface Rule {
@@ -325,7 +327,6 @@ export function validate(targetPath: string, opts?: ValidateOptions): Promise<Va
 
 // @public
 export interface ValidateOptions {
-    resolvePluginName?: boolean;
     skipFreshness?: boolean;
     skipPublishedSurfaceBoundary?: boolean;
 }

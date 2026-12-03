@@ -17,7 +17,12 @@ import { findMissingPlugin } from './discover.js';
 import { runInit } from './init.js';
 import { loadRepoConfig } from './load-config.js';
 import { runRefreshScaffold } from './scaffold-refresh.js';
-import { runScaffold, runAddTarget, runCheckSupport } from './scaffold.js';
+import {
+  runScaffold,
+  runAddTarget,
+  runCheckSupport,
+  missingPluginDirectories,
+} from './scaffold.js';
 import { TARGET_IDS } from './types.js';
 import { runValidate } from './validate.js';
 import type {
@@ -28,7 +33,6 @@ import type {
   InitOutcome,
   MigrateOptions,
   MigrateResult,
-  PluginNameOptions,
   RefreshOptions,
   RefreshOutcome,
   ScaffoldOptions,
@@ -61,12 +65,27 @@ export function build(targetPath: string, opts?: BuildOptions): Promise<BuildRes
  * @public
  */
 export function validate(targetPath: string, opts?: ValidateOptions): Promise<ValidationResult> {
-  const options = { ...opts, ci: isCi() };
-  return runValidate(
-    targetPath,
-    options,
-    options.resolvePluginName === false ? undefined : findMissingPlugin,
-  );
+  return runValidate(targetPath, { ...opts, ci: isCi() }, findMissingPlugin);
+}
+
+/**
+ * Build a target and validate the same path for the CLI build command.
+ *
+ * @public
+ */
+export async function buildAndValidate(
+  targetPath: string,
+  opts?: BuildOptions,
+): Promise<{ results: BuildResult[]; validation: ValidationResult }> {
+  let builtPath = targetPath;
+  const results = await runBuild(targetPath, opts, findMissingPlugin, (selected) => {
+    builtPath = selected;
+  });
+  const validation = await runValidate(builtPath, {
+    skipPublishedSurfaceBoundary: true,
+    ci: isCi(),
+  });
+  return { results, validation };
 }
 
 /**
@@ -131,15 +150,17 @@ export function migrate(_path: string, _opts?: MigrateOptions): Promise<MigrateR
   });
 }
 
-function findPluginForOperation(
-  pluginDir: string,
-  options: PluginNameOptions | null,
-): ReturnType<typeof findMissingPlugin> {
-  const lookup = findMissingPlugin(options?.pluginName ?? pluginDir);
-  return lookup?.then((selected) => {
-    if (selected !== undefined) options?.onPluginResolved?.(selected);
-    return selected;
-  });
+/**
+ * Resolve the original plugin name after a CLI operation's default plugin path is missing.
+ *
+ * @public
+ */
+export function resolveMissingPlugin(
+  name: string,
+  error: unknown,
+): Promise<string | undefined> | undefined {
+  if (!(error instanceof Error) || !missingPluginDirectories.has(error)) return undefined;
+  return findMissingPlugin(name);
 }
 
 /**
@@ -147,11 +168,8 @@ function findPluginForOperation(
  *
  * @public
  */
-export function checkSupport(
-  pluginDir: string,
-  options: PluginNameOptions | null = null,
-): Promise<SupportReport> {
-  return runCheckSupport(pluginDir, () => findPluginForOperation(pluginDir, options));
+export function checkSupport(pluginDir: string): Promise<SupportReport> {
+  return runCheckSupport(pluginDir, () => findMissingPlugin(pluginDir));
 }
 
 /**
@@ -162,12 +180,8 @@ export function checkSupport(
  *
  * @public
  */
-export function addTarget(
-  pluginDir: string,
-  target: TargetId,
-  options: PluginNameOptions | null = null,
-): Promise<AddTargetOutcome> {
-  return runAddTarget(pluginDir, target, () => findPluginForOperation(pluginDir, options));
+export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
+  return runAddTarget(pluginDir, target, () => findMissingPlugin(pluginDir));
 }
 
 /**

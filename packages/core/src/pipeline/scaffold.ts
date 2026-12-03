@@ -645,6 +645,14 @@ function sharedFileHardFindings(
 // runAddTarget
 // ---------------------------------------------------------------------------
 
+export const missingPluginDirectories = new WeakSet<Error>();
+
+function missingPluginDirectory(pluginDir: string): Error {
+  const error = new Error(`Plugin directory does not exist: ${pluginDir}`);
+  missingPluginDirectories.add(error);
+  return error;
+}
+
 /**
  * Scaffold one target's skeleton files into an existing plugin (§6.4 `aipm add-target`).
  *
@@ -689,7 +697,7 @@ export async function runAddTarget(
   findMissing?: () => ReturnType<typeof findMissingPlugin>,
 ): Promise<AddTargetOutcome> {
   if (!fs.existsSync(pluginDir)) {
-    const missing = new Error(`Plugin directory does not exist: ${pluginDir}`);
+    const missing = missingPluginDirectory(pluginDir);
     const lookup = findMissing?.();
     if (lookup === undefined) throw missing;
     const fallbackPath = await lookup;
@@ -896,7 +904,7 @@ export async function runCheckSupport(
   findMissing?: () => ReturnType<typeof findMissingPlugin>,
 ): Promise<SupportReport> {
   if (!fs.existsSync(pluginDir)) {
-    const missing = new Error(`Plugin directory does not exist: ${pluginDir}`);
+    const missing = missingPluginDirectory(pluginDir);
     const lookup = findMissing?.();
     if (lookup === undefined) throw missing;
     const fallbackPath = await lookup;

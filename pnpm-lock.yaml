@@ -85,8 +85,8 @@ importers:
   packages/core:
     dependencies:
       '@ai-plugin-marketplace/normalizer':
-        specifier: ^0.1.0
-        version: 0.1.0
+        specifier: ^0.3.0
+        version: 0.3.0
       jiti:
         specifier: ^2.7.0
         version: 2.7.0
@@ -109,8 +109,8 @@ importers:
 
 packages:
 
-  '@ai-plugin-marketplace/normalizer@0.1.0':
-    resolution: {integrity: sha512-c/hXOVqZ0wYMUlBi7sRqbMQXeYxPpPW1e2uKSJH7MPlPZyBsA97ueYH0iLtJNIPoJm83E9HBdcPQfIiXfLT5GA==}
+  '@ai-plugin-marketplace/normalizer@0.3.0':
+    resolution: {integrity: sha512-J5IAHj1SjzTUa8q3H80Vr3hzYm/KVqBON4EiNOCg0FW4OSDM6ZSt4BEZsBfPsh4BgsaV/GXoyrHG7GFxKsd6FQ==}
     engines: {node: '>=20.0.0'}
 
   '@api-extractor-tools/eslint-plugin@0.1.1':
@@ -2570,7 +2570,7 @@ packages:
 
 snapshots:
 
-  '@ai-plugin-marketplace/normalizer@0.1.0':
+  '@ai-plugin-marketplace/normalizer@0.3.0':
     dependencies:
       yaml: 2.9.1
       zod: 4.3.6

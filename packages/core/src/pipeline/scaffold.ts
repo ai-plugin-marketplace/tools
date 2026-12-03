@@ -531,13 +531,38 @@ function fillMissingJsonFields(
     : 'lossy';
 }
 
-/** Directories a plugin may carry that no target validator reads; not copied for the pre-write check. */
+/** Top-level directories a plugin may carry that no target validator reads; not copied for the pre-write check. */
 const UNVALIDATED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist']);
+
+/**
+ * Copy `src` to `dst` with every symlink resolved: links become regular files and directories
+ * holding what they point to, so the copy reads the same bytes as the plugin and nothing written
+ * into it can reach a file outside it. A directory reached twice through links is copied once.
+ * Entries that are neither files nor directories are left out.
+ *
+ * @throws Error when an entry (a dangling link, say) cannot be read.
+ */
+function copyResolved(src: string, dst: string, seen: Set<string>, top: boolean): void {
+  const stat = fs.statSync(src);
+  if (stat.isFile()) {
+    fs.writeFileSync(dst, fs.readFileSync(src));
+    return;
+  }
+  if (!stat.isDirectory()) return;
+  const real = fs.realpathSync(src);
+  if (seen.has(real)) return;
+  seen.add(real);
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src)) {
+    if (top && UNVALIDATED_DIRS.has(entry)) continue;
+    copyResolved(path.join(src, entry), path.join(dst, entry), seen, false);
+  }
+}
 
 /**
  * The hard findings `target`'s validator would report because of the shared files (root
  * `plugin.json`, `mcp.json`, `.mcp.json`) as `runAddTarget` would leave them. The plugin is
- * copied to a temporary directory with `toWrite` applied and validated, then validated again with
+ * copied, with symlinks resolved, to a temporary directory with `toWrite` applied and validated, then validated again with
  * each shared file replaced by the target's own scaffold (or removed when the target scaffolds
  * none). Findings present only in the first run come from the shared files' existing content.
  * Both runs use the same path, so findings that name a path compare equal.
@@ -551,11 +576,15 @@ function sharedFileHardFindings(
   const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-add-target-'));
   try {
     const staged = path.join(stageRoot, path.basename(pluginDir));
-    fs.cpSync(pluginDir, staged, {
-      recursive: true,
-      verbatimSymlinks: true,
-      filter: (src) => src === pluginDir || !UNVALIDATED_DIRS.has(path.basename(src)),
-    });
+    try {
+      copyResolved(pluginDir, staged, new Set(), true);
+    } catch (e) {
+      throw new Error(
+        `Cannot add target '${target}': the plugin could not be read to check it for '${target}' ` +
+          `(${e instanceof Error ? e.message : String(e)}). Fix or remove the entry, then add ` +
+          'the target again.',
+      );
+    }
     for (const file of toWrite) writeFileEnsuringDir(path.join(staged, file.path), file.content);
     const hardFindings = (): Finding[] =>
       TARGET_VALIDATORS[target](staged).filter((f) => f.severity === 'hard');

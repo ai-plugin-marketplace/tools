@@ -375,6 +375,61 @@ describe('runAddTarget', () => {
     expect(read(pluginDir, 'mcp.json')).toBe(mcpBefore);
   });
 
+  /** An Open Plugins mcp.json that Kiro rejects (Open Plugins only warns about it). */
+  const KIRO_INVALID_MCP = JSON.stringify({
+    mcpServers: { odd: { type: 'carrier-pigeon', url: 'https://example.com' } },
+  });
+
+  it('leaves symlinked shared files and their targets byte-identical when it refuses', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    // plugin.json is an absolute link to a richer manifest inside the plugin.
+    const realManifest = path.join(pluginDir, 'meta', 'manifest.json');
+    fs.mkdirSync(path.dirname(realManifest));
+    fs.writeFileSync(
+      realManifest,
+      JSON.stringify({ name: 'my-plugin', version: '0.0.1', description: 'Mine', x: 1 }),
+      'utf-8',
+    );
+    fs.rmSync(path.join(pluginDir, 'plugin.json'));
+    fs.symlinkSync(realManifest, path.join(pluginDir, 'plugin.json'));
+    fs.writeFileSync(path.join(pluginDir, 'mcp.json'), KIRO_INVALID_MCP, 'utf-8');
+    const manifestBefore = read(pluginDir, 'meta/manifest.json');
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/would not be valid for 'kiro'/);
+    expect(fs.lstatSync(path.join(pluginDir, 'plugin.json')).isSymbolicLink()).toBe(true);
+    expect(read(pluginDir, 'meta/manifest.json')).toBe(manifestBefore);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
+  it('checks a shared mcp.json that links outside the plugin by what it points to', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    fs.writeFileSync(path.join(tmpDir, 'shared.json'), KIRO_INVALID_MCP, 'utf-8');
+    fs.symlinkSync('../shared.json', path.join(pluginDir, 'mcp.json'));
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/would not be valid for 'kiro'/);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
+  it.each(['dist', 'node_modules', '.git'])(
+    'adds the target when the shared manifest links into %s/',
+    async (dir) => {
+      await runScaffold('my-plugin', tmpDir, { targets: ['kiro'] });
+      const pluginDir = path.join(tmpDir, 'my-plugin');
+      const linked = path.join(pluginDir, 'assets', dir, 'manifest.json');
+      fs.mkdirSync(path.dirname(linked), { recursive: true });
+      fs.renameSync(path.join(pluginDir, 'plugin.json'), linked);
+      fs.symlinkSync(`assets/${dir}/manifest.json`, path.join(pluginDir, 'plugin.json'));
+
+      await runAddTarget(pluginDir, 'open-plugins');
+
+      expect(read(pluginDir, 'aipm.config.ts')).toContain("'open-plugins'");
+    },
+  );
+
   it('adds the target when a shared mcp.json is valid for it', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
     const pluginDir = path.join(tmpDir, 'my-plugin');

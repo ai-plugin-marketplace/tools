@@ -434,6 +434,17 @@ function mergeSharedScaffoldFiles(files: readonly ScaffoldedFile[]): ScaffoldedF
   return [...byPath.values()];
 }
 
+/**
+ * The literal `version` declared in `pluginDir/aipm.config.ts`, or `undefined` when there is none
+ * this lexical reader can see (a computed version, say).
+ */
+function readConfigVersion(pluginDir: string): string | undefined {
+  const configPath = path.join(pluginDir, 'aipm.config.ts');
+  if (!fs.existsSync(configPath)) return undefined;
+  const match = /\bversion\s*:\s*(['"])([^'"\n]+)\1/.exec(fs.readFileSync(configPath, 'utf-8'));
+  return match?.[2];
+}
+
 /** Scaffolded JSON files that more than one target can write into the same plugin. */
 const SHARED_SCAFFOLD_FILES: ReadonlySet<string> = new Set([
   'plugin.json',
@@ -444,9 +455,15 @@ const SHARED_SCAFFOLD_FILES: ReadonlySet<string> = new Set([
 /**
  * Add the fields of `scaffoldJson` that `existingJson` lacks, one object level deep (so a present
  * `author` without `name` gains the placeholder name), and return the result, or `undefined` when
- * nothing is missing or either side is not a JSON object. Existing values are never changed.
+ * nothing is missing or either side is not a JSON object. Existing values are never changed. A
+ * missing `version` takes `version` (the envelope's), never the scaffold's starter value, and is
+ * left out when the envelope's version is unknown.
  */
-function fillMissingJsonFields(existingJson: string, scaffoldJson: string): string | undefined {
+function fillMissingJsonFields(
+  existingJson: string,
+  scaffoldJson: string,
+  version: string | undefined,
+): string | undefined {
   const isObject = (v: unknown): v is Record<string, unknown> =>
     typeof v === 'object' && v !== null && !Array.isArray(v);
   let existing: unknown;
@@ -458,6 +475,10 @@ function fillMissingJsonFields(existingJson: string, scaffoldJson: string): stri
     return undefined;
   }
   if (!isObject(existing) || !isObject(scaffold)) return undefined;
+  if ('version' in scaffold) {
+    if (version === undefined) delete scaffold['version'];
+    else scaffold['version'] = version;
+  }
   let changed = false;
   const merged: Record<string, unknown> = { ...existing };
   for (const [key, value] of Object.entries(scaffold)) {
@@ -529,6 +550,27 @@ export function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTa
       !fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
       fs.existsSync(path.join(pluginDir, 'POWER.md'));
 
+    // The reverse: a new root plugin.json (Open Plugins) beside a legacy power would become the
+    // file Kiro reads, without Kiro's fields and with the power's legacy-shape mcp.json, and the
+    // two layouts cannot both hold. Refuse before writing anything.
+    if (
+      target !== 'kiro' &&
+      files.some((f) => f.path === 'plugin.json') &&
+      !fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
+      fs.existsSync(path.join(pluginDir, 'POWER.md'))
+    ) {
+      throw new Error(
+        `Cannot add target '${target}': its root plugin.json would replace this plugin's legacy ` +
+          'Kiro power (POWER.md) for Kiro. Migrate the power to a root plugin.json first (move the ' +
+          'POWER.md frontmatter into plugin.json with author.name and keywords, convert mcp.json to ' +
+          'the Agent Plugins shape, delete POWER.md), then add the target again.',
+      );
+    }
+
+    // Fields filled into an existing manifest must agree with the envelope, so the scaffold's
+    // starter version is replaced by the version aipm.config.ts declares (or left out).
+    const configVersion = readConfigVersion(pluginDir);
+
     const preserved: string[] = [];
     const toWrite: ScaffoldedFile[] = [];
     for (const file of files) {
@@ -544,7 +586,7 @@ export function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTa
       // A manifest another target already wrote (root plugin.json shared by Kiro and Open
       // Plugins, say) gets the fields this target needs and lacks; existing values never change.
       const filled = SHARED_SCAFFOLD_FILES.has(file.path)
-        ? fillMissingJsonFields(fs.readFileSync(abs, 'utf-8'), file.content)
+        ? fillMissingJsonFields(fs.readFileSync(abs, 'utf-8'), file.content, configVersion)
         : undefined;
       if (filled === undefined) preserved.push(file.path);
       else toWrite.push({ path: file.path, content: filled });

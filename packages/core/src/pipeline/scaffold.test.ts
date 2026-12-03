@@ -248,6 +248,30 @@ describe('runAddTarget', () => {
     expect(read(pluginDir, 'mcp.json')).toBe(legacyMcp);
   });
 
+  it("fills a missing manifest version from aipm.config.ts, not the scaffold's starter", async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'plugin.json': `${JSON.stringify({ name: 'fixture-plugin' }, null, 2)}\n`,
+    });
+    const config = path.join(pluginDir, 'aipm.config.ts');
+    fs.writeFileSync(config, read(pluginDir, 'aipm.config.ts').replace("'0.1.0'", "'2.3.4'"));
+
+    await runAddTarget(pluginDir, 'kiro');
+
+    const manifest = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    expect(manifest['version']).toBe('2.3.4');
+  });
+
+  it('refuses to add open-plugins over a legacy Kiro power, writing nothing', async () => {
+    const pluginDir = buildFixture(['kiro'], {
+      'POWER.md': '---\nname: fixture-plugin\ndescription: A power\n---\n',
+    });
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'open-plugins')).rejects.toThrow(/legacy Kiro power/);
+    expect(fs.existsSync(path.join(pluginDir, 'plugin.json'))).toBe(false);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
   it('fills the fields Kiro needs into a root plugin.json that Open Plugins wrote', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
     const pluginDir = path.join(tmpDir, 'my-plugin');

@@ -106,9 +106,13 @@ Validation assumes source inputs stay unchanged by other processes during the ca
 Functions that receive repository contents, listings, presence, or stats
 directly from the reader take its branded types, including when an optional lookup
 finds no file or Git falls back to a filesystem walk. A type test checks the return types
-of the reader methods. The module making the build or validation decision unwraps the
-value with a reader accessor. It can then pass plain text to general-purpose helpers for position calculation, hashing, or
-removing a generator version.
+of the reader methods. Outside `pipeline/repository-fs.ts`, the module making the build or
+validation decision uses a reader accessor to unwrap the branded value. The reader also
+accepts branded inputs through `parseRepositoryJson`, `parseRepositoryYaml`,
+`repositoryBytesEqual`, and `repositoryBytesMatchArtifact`. These functions unwrap their
+inputs and perform the parsing or byte comparison inside `pipeline/repository-fs.ts`.
+Consumers can pass the plain text returned by `repositoryText` to general-purpose helpers for
+position calculation, hashing, or removing a generator version.
 
 Core production lint passes exactly the parsed core TypeScript project’s file list
 to ESLint and ignores inline ESLint configuration in those files. Nx reruns core’s lint and package check targets so changes to included files
@@ -125,15 +129,16 @@ The repository reader rules therefore cover the same `.ts`, `.mts`, `.cts`, and 
 re-exports, and requires of `fs`, `fs/promises`, `node:fs`, `node:fs/promises`,
 `module`, and `node:module`, including type imports. Dynamic imports and
 requires must use string literal specifiers, and passing `require` around is
-forbidden. ESLint forbids `getBuiltinModule` and `loadEnvFile` in all positions,
-including identifiers, property keys, string literals, and template literals. Reader
+forbidden. The same rule rejects identifiers, string literals, and template literal
+segments named `getBuiltinModule` or `loadEnvFile`, including property keys. Reader
 factories and pipeline entry points have designated callers. That rule matches
 resolved pipeline paths. In core production code, including the reader,
 TypeScript ESLint's
 `consistent-type-assertions` uses `assertionStyle: 'never'` and allows
 `as const`. ESLint fixtures cover all four extensions, and type tests check
 that reader values stay branded at consumer boundaries. Bundle tree comparisons require
-reader bytes on both sides. Generated repo-root artifacts use a separate comparison.
+reader bytes on both sides. `repositoryBytesMatchArtifact` compares reader bytes with
+generated repo-root artifact bytes.
 
 The lint guarantee covers these rules. Deliberate circumvention through other
 APIs, type-level tricks, and deliberate brand forgery are outside its scope.

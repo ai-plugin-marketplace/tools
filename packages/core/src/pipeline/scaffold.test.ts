@@ -349,6 +349,50 @@ describe('runAddTarget', () => {
     expect(findings).toStrictEqual([]);
   });
 
+  it('refuses, changing nothing, when a shared mcp.json is not valid for the new target', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    // Open Plugins only warns about this document; Kiro rejects it.
+    fs.writeFileSync(
+      path.join(pluginDir, 'mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          ok: { command: 'node', args: ['server.js'] },
+          odd: { type: 'carrier-pigeon', url: 'https://example.com' },
+        },
+      }),
+      'utf-8',
+    );
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+    const manifestBefore = read(pluginDir, 'plugin.json');
+    const mcpBefore = read(pluginDir, 'mcp.json');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(
+      /would not be valid for 'kiro'[\s\S]*mcp\.json/,
+    );
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+    expect(read(pluginDir, 'plugin.json')).toBe(manifestBefore);
+    expect(read(pluginDir, 'mcp.json')).toBe(mcpBefore);
+  });
+
+  it('adds the target when a shared mcp.json is valid for it', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    fs.writeFileSync(
+      path.join(pluginDir, 'mcp.json'),
+      JSON.stringify({
+        $schema: 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json',
+        mcpServers: { ok: { type: 'stdio', command: 'node', args: ['server.js'] } },
+      }),
+      'utf-8',
+    );
+
+    await runAddTarget(pluginDir, 'kiro');
+
+    expect(read(pluginDir, 'aipm.config.ts')).toContain("'kiro'");
+    expect(validateKiroPlugin(pluginDir).filter((f) => f.severity === 'hard')).toStrictEqual([]);
+  });
+
   it('adds the target skeleton files and updates the envelope', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['claude'] });
     const pluginDir = path.join(tmpDir, 'my-plugin');

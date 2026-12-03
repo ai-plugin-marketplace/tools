@@ -1333,7 +1333,8 @@ function validateStaleClaudeHooksMarker(pluginDir: string): Finding[] {
   ];
 }
 
-const TARGET_VALIDATORS: Record<TargetId, (pluginDir: string) => Finding[]> = {
+/** @internal Per-target validators, shared with `runAddTarget`'s pre-write check. */
+export const TARGET_VALIDATORS: Record<TargetId, (pluginDir: string) => Finding[]> = {
   claude: (pluginDir) => [
     ...validateClaudePlugin(pluginDir, { isGeneratedHooksFile: isGeneratedClaudeHooksFile }),
     ...validateStaleClaudeHooksMarker(pluginDir),

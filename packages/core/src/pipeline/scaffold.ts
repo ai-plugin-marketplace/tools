@@ -26,6 +26,7 @@
  */
 
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 import {
@@ -40,9 +41,15 @@ import {
 } from '@ai-plugin-marketplace/normalizer';
 import type { ScaffoldedFile, TargetScaffoldOptions } from '@ai-plugin-marketplace/normalizer';
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
-import type { AddTargetOutcome, ScaffoldOptions, SupportReport, TargetId } from './types.js';
+import type {
+  AddTargetOutcome,
+  Finding,
+  ScaffoldOptions,
+  SupportReport,
+  TargetId,
+} from './types.js';
 import { loadPluginConfig } from './load-config.js';
-import { TARGET_MIN_REQUIRED, hasMinRequiredArtifact } from './validate.js';
+import { TARGET_MIN_REQUIRED, TARGET_VALIDATORS, hasMinRequiredArtifact } from './validate.js';
 
 // ---------------------------------------------------------------------------
 // Per-target scaffold dispatch
@@ -524,6 +531,51 @@ function fillMissingJsonFields(
     : 'lossy';
 }
 
+/** Directories a plugin may carry that no target validator reads; not copied for the pre-write check. */
+const UNVALIDATED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist']);
+
+/**
+ * The hard findings `target`'s validator would report because of the shared files (root
+ * `plugin.json`, `mcp.json`, `.mcp.json`) as `runAddTarget` would leave them. The plugin is
+ * copied to a temporary directory with `toWrite` applied and validated, then validated again with
+ * each shared file replaced by the target's own scaffold (or removed when the target scaffolds
+ * none). Findings present only in the first run come from the shared files' existing content.
+ * Both runs use the same path, so findings that name a path compare equal.
+ */
+function sharedFileHardFindings(
+  pluginDir: string,
+  target: TargetId,
+  scaffold: readonly ScaffoldedFile[],
+  toWrite: readonly ScaffoldedFile[],
+): Finding[] {
+  const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-add-target-'));
+  try {
+    const staged = path.join(stageRoot, path.basename(pluginDir));
+    fs.cpSync(pluginDir, staged, {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (src) => src === pluginDir || !UNVALIDATED_DIRS.has(path.basename(src)),
+    });
+    for (const file of toWrite) writeFileEnsuringDir(path.join(staged, file.path), file.content);
+    const hardFindings = (): Finding[] =>
+      TARGET_VALIDATORS[target](staged).filter((f) => f.severity === 'hard');
+    const asLeft = hardFindings();
+    if (asLeft.length === 0) return [];
+
+    for (const shared of SHARED_SCAFFOLD_FILES) {
+      const abs = path.join(staged, shared);
+      const own = scaffold.find((f) => f.path === shared);
+      if (own !== undefined) writeFileEnsuringDir(abs, own.content);
+      else fs.rmSync(abs, { force: true });
+    }
+    const key = (f: Finding): string => `${f.code}\0${f.message}`;
+    const baseline = new Set(hardFindings().map(key));
+    return asLeft.filter((f) => !baseline.has(key(f)));
+  } finally {
+    fs.rmSync(stageRoot, { recursive: true, force: true });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // runAddTarget
 // ---------------------------------------------------------------------------
@@ -558,8 +610,13 @@ function fillMissingJsonFields(
  * shared manifest and config, and the later write wins. The CLI runs one call per process; library
  * callers must serialize calls per plugin.
  *
+ * Before anything is written, the target's own validator runs on a temporary copy of the plugin as
+ * the call would leave it. If the shared files (root `plugin.json`, `mcp.json`, `.mcp.json`) give
+ * it a hard finding they would not give with this target's own scaffold, the call is refused.
+ *
  * @throws Error when `pluginDir` does not exist, the config's targets array cannot be located
- * for the update, or a shared manifest needs a version and `aipm.config.ts` cannot be loaded.
+ * for the update, a shared manifest needs a version and `aipm.config.ts` cannot be loaded, or
+ * the shared files would not be valid for `target`.
  */
 export async function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
   if (!fs.existsSync(pluginDir)) {
@@ -646,6 +703,20 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
     }
     if (filled === 'unchanged') preserved.push(file.path);
     else toWrite.push({ path: file.path, content: filled.content });
+  }
+
+  // Declare the target only when the shared files, as this call leaves them, are valid for it
+  // (another target's mcp.json can hold servers Kiro rejects, say). Refuse with nothing changed.
+  if (!legacyKiroPower) {
+    const conflicts = sharedFileHardFindings(pluginDir, target, files, toWrite);
+    if (conflicts.length > 0) {
+      throw new Error(
+        `Cannot add target '${target}': files this plugin already shares with its other targets ` +
+          `would not be valid for '${target}':\n` +
+          conflicts.map((f) => `  - ${f.message}${f.hint ? ` (${f.hint})` : ''}`).join('\n') +
+          '\nFix them so they suit every target, then add the target again.',
+      );
+    }
   }
 
   // Update the envelope BEFORE writing skeleton files, so a config we cannot parse aborts the

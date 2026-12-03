@@ -15,7 +15,7 @@
  * value. This catch mirrors `runValidate()`'s envelope-load catch in `pipeline/validate.ts`, so
  * the two surfaces agree by construction rather than by a duplicated message string.
  *
- * Loading goes through {@link loadPluginConfig} with `ctx.configCache` rather than importing the
+ * Loading goes through {@link loadPluginConfig} rather than importing the
  * raw config a second time: `loadPluginConfig` transpiles-and-validates once and caches the
  * result, so when the engine's subsequent envelope resolution calls `loadPluginConfig` for the
  * same plugin, it is a cache hit rather than a second jiti transpile.
@@ -28,12 +28,12 @@ import { z } from 'zod';
 import { ConfigLoadError, loadPluginConfig } from '../../pipeline/load-config.js';
 import { zodEnvelopeIssuesToFindings } from '../../pipeline/validate.js';
 import { findingToDiagnostic } from '../diagnostic.js';
-import type { Diagnostic, InternalRuleContext, Rule } from '../types.js';
+import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
 import { docsUrlFor } from './docs-url.js';
 
 const RULE_ID = 'schema/envelope-shape';
 
-export const envelopeShapeRule: Rule = {
+export const envelopeShapeRule: InternalRule = {
   meta: {
     id: RULE_ID,
     category: 'schema',
@@ -47,7 +47,7 @@ export const envelopeShapeRule: Rule = {
     try {
       // A cache hit here (already validated by an earlier call in this invocation) means the
       // envelope is known-valid — nothing further to report.
-      await loadPluginConfig(ctx.pluginDir, ctx.configCache);
+      await loadPluginConfig(ctx.pluginDir, ctx.fs);
       return [];
     } catch (err) {
       if (err instanceof ConfigLoadError && err.cause instanceof z.ZodError) {

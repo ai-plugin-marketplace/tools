@@ -23,6 +23,8 @@
  * @see docs/specs/architecture.md §5.2 (build phase — consumer of the apply helpers)
  */
 
+import { repositoryText, type RepositoryText } from './repository-fs.js';
+import { isRepositoryObject } from './repository-input.js';
 import type { ClaudeHooksFile } from '@ai-plugin-marketplace/normalizer';
 
 /**
@@ -57,7 +59,7 @@ interface JsonSentinelField {
    * whose installed core version is OLDER than a stamped version refuses to overwrite the artifact.
    * Serialized LAST within `_generated` so the human-relevant `by`/`source` stay at the head.
    */
-  version: string;
+  version: unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -90,10 +92,10 @@ const INLINE_VERSION_PREFIX = '# version: ';
  * @param version - The `@ai-plugin-marketplace/core` version that produced the file.
  * @returns The four-line comment block, newline-terminated.
  */
-function inlineSentinelBlock(source: string, version: string): string {
+function inlineSentinelBlock(source: string, version: unknown): string {
   return (
     `${INLINE_LINE_1}\n${INLINE_LINE_2}\n` +
-    `${INLINE_SOURCE_PREFIX}${source}\n${INLINE_VERSION_PREFIX}${version}\n`
+    `${INLINE_SOURCE_PREFIX}${source}\n${INLINE_VERSION_PREFIX}${String(version)}\n`
   );
 }
 
@@ -124,7 +126,7 @@ const SIDECAR_SUFFIX = '.generated';
  * @param version - The `@ai-plugin-marketplace/core` version that produced the artifact.
  * @returns The four-line sentinel block, newline-terminated.
  */
-export function sidecarContent(source: string, version: string): string {
+export function sidecarContent(source: string, version: unknown): string {
   return inlineSentinelBlock(source, version);
 }
 
@@ -146,8 +148,9 @@ export function sidecarPath(artifactPath: string): string {
 /**
  * Serialize an object as canonical JSON with a top-level `_generated` sentinel (§4.3). The
  * `_generated` key is emitted FIRST, every other own-enumerable key follows in its original
- * order, and the output uses 2-space indentation with a trailing newline — matching the JSON
- * conventions in `claude/transform.ts`'s `serializeClaudeHooksJson`.
+ * order, and the output uses 2-space indentation with a trailing newline. Claude's
+ * `serializeClaudeHooksJson` uses the same indentation and newline for its hooks-only JSON,
+ * with a separate sentinel sidecar.
  *
  * Any pre-existing `_generated` key on the input is overwritten by the fresh sentinel rather
  * than duplicated, so re-applying is idempotent at the field level.
@@ -159,7 +162,7 @@ export function sidecarPath(artifactPath: string): string {
  * @returns Canonical JSON string with `_generated` first and a trailing `\n`.
  * @throws {TypeError} If `obj` is not a plain JSON object (null, array, or primitive).
  */
-export function applyJsonSentinel(obj: unknown, source: string, version: string): string {
+export function applyJsonSentinel(obj: unknown, source: string, version: unknown): string {
   if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) {
     throw new TypeError(
       'applyJsonSentinel: expected a plain object to carry a top-level _generated field',
@@ -181,8 +184,8 @@ export function applyJsonSentinel(obj: unknown, source: string, version: string)
 }
 
 /**
- * Convenience overload for validated Claude hooks data, matching the call shape of
- * `serializeClaudeHooksJson`. Equivalent to {@link applyJsonSentinel} with the hooks object.
+ * Apply an inline sentinel to a validated Claude hooks document. The generated Claude artifact
+ * uses `serializeClaudeHooksJson` with a separate sentinel sidecar instead.
  *
  * @param data - Validated {@link ClaudeHooksFile}.
  * @param source - Author-authored source path, relative to the plugin directory.
@@ -213,25 +216,10 @@ function parseJsonObject(content: string): Record<string, unknown> | undefined {
   } catch {
     return undefined;
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isRepositoryObject(parsed) || Array.isArray(parsed)) {
     return undefined;
   }
-  return parsed as Record<string, unknown>;
-}
-
-/**
- * Read the `source` from a JSON `_generated` field, validating that the field is a well-formed
- * {@link JsonSentinelField}. Returns `undefined` if absent or malformed.
- */
-function readJsonSentinelSource(content: string): string | undefined {
-  const obj = parseJsonObject(content);
-  if (!obj) return undefined;
-  const generated = obj['_generated'];
-  if (typeof generated !== 'object' || generated === null || Array.isArray(generated)) {
-    return undefined;
-  }
-  const source = (generated as Record<string, unknown>)['source'];
-  return typeof source === 'string' ? source : undefined;
+  return parsed;
 }
 
 /**
@@ -259,19 +247,38 @@ function readInlineSentinelVersion(content: string): string | undefined {
   return versionLine.slice(INLINE_VERSION_PREFIX.length);
 }
 
-/**
- * Read the generation-engine version from a JSON `_generated.version` field (§4.3.1), or
- * `undefined` if absent (an unstamped file), malformed, or not a string.
- */
-function readJsonSentinelVersion(content: string): string | undefined {
-  const obj = parseJsonObject(content);
-  if (!obj) return undefined;
-  const generated = obj['_generated'];
+export interface RepositorySentinel {
+  source: string | undefined;
+  version: string | undefined;
+  owned: boolean;
+}
+
+function parseSentinel(content: string, mode: SentinelMode): RepositorySentinel | undefined {
+  if (mode !== 'json-field') {
+    const source = readInlineSentinelSource(content);
+    return source === undefined
+      ? undefined
+      : { source, version: readInlineSentinelVersion(content), owned: true };
+  }
+
+  const generated = parseJsonObject(content)?.['_generated'];
   if (typeof generated !== 'object' || generated === null || Array.isArray(generated)) {
     return undefined;
   }
-  const version = (generated as Record<string, unknown>)['version'];
-  return typeof version === 'string' ? version : undefined;
+  const source = 'source' in generated ? generated.source : undefined;
+  const version = 'version' in generated ? generated.version : undefined;
+  return {
+    source: typeof source === 'string' ? source : undefined,
+    version: typeof version === 'string' ? version : undefined,
+    owned: 'by' in generated && generated.by === GENERATOR_ID,
+  };
+}
+
+export function parseRepositorySentinel(
+  content: RepositoryText,
+  mode: SentinelMode,
+): RepositorySentinel | undefined {
+  return parseSentinel(repositoryText(content), mode);
 }
 
 /**
@@ -303,19 +310,12 @@ export function hasSentinel(content: string, mode: SentinelMode): boolean {
  * @returns `true` iff the file carries this toolkit's sentinel for one of `sources`.
  */
 export function isToolkitSentinelFor(
-  content: string,
-  mode: SentinelMode,
+  sentinel: RepositorySentinel | undefined,
   sources: readonly string[],
 ): boolean {
-  const source = readSentinelSource(content, mode);
-  if (source === undefined || !sources.includes(source)) return false;
-  if (mode !== 'json-field') return true;
-  const generated = parseJsonObject(content)?.['_generated'];
-  return (
-    typeof generated === 'object' &&
-    generated !== null &&
-    (generated as Record<string, unknown>)['by'] === GENERATOR_ID
-  );
+  if (sentinel === undefined) return false;
+  const { source, owned } = sentinel;
+  return source !== undefined && owned && sources.includes(source);
 }
 
 /**
@@ -328,33 +328,11 @@ export function isToolkitSentinelFor(
  * @returns The recorded source path, or `undefined`.
  */
 export function readSentinelSource(content: string, mode: SentinelMode): string | undefined {
-  switch (mode) {
-    case 'inline':
-    case 'sidecar':
-      return readInlineSentinelSource(content);
-    case 'json-field':
-      return readJsonSentinelSource(content);
-  }
+  return parseSentinel(content, mode)?.source;
 }
 
-/**
- * Extract the generation-engine (`@ai-plugin-marketplace/core`) version recorded in a sentinel
- * (§4.3.1), or `undefined` when the content carries no well-formed sentinel of the given carrier
- * OR carries a sentinel that predates version stamping. The build downgrade guard reads this from
- * each committed artifact to detect a stale (older) installed toolkit before overwriting.
- *
- * @param content - File content to inspect (artifact body, or sidecar body for `'sidecar'`).
- * @param mode - Which carrier to read.
- * @returns The recorded generation-engine version, or `undefined`.
- */
-export function readSentinelVersion(content: string, mode: SentinelMode): string | undefined {
-  switch (mode) {
-    case 'inline':
-    case 'sidecar':
-      return readInlineSentinelVersion(content);
-    case 'json-field':
-      return readJsonSentinelVersion(content);
-  }
+export function readSentinelVersion(sentinel: RepositorySentinel | undefined): string | undefined {
+  return sentinel?.version;
 }
 
 /**
@@ -477,4 +455,16 @@ function stripJsonSentinel(content: string): string {
     rest[key] = value;
   }
   return JSON.stringify(rest, null, 2) + '\n';
+}
+
+/** Compare the emitted artifact with generated text, ignoring the generator version. */
+export function generatedArtifactMatches(
+  onDisk: RepositoryText,
+  expected: string,
+  mode: SentinelMode,
+): boolean {
+  return (
+    withoutGeneratorVersion(repositoryText(onDisk), mode) ===
+    withoutGeneratorVersion(expected, mode)
+  );
 }

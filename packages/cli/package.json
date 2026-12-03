@@ -30,6 +30,13 @@
     "test": "vitest run",
     "clean": "rimraf dist *.tsbuildinfo"
   },
+  "nx": {
+    "targets": {
+      "check": {
+        "cache": false
+      }
+    }
+  },
   "dependencies": {
     "@ai-plugin-marketplace/core": "workspace:^"
   },

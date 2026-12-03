@@ -36,15 +36,16 @@ export const invalidMatcherRule: Rule = {
     if (doc?.value === undefined) return [];
     const value = doc.value;
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return [];
-    const hooks = (value as Record<string, unknown>)['hooks'];
+    const hooks = 'hooks' in value ? value.hooks : undefined;
     if (typeof hooks !== 'object' || hooks === null || Array.isArray(hooks)) return [];
 
     const diagnostics: Diagnostic[] = [];
     for (const [eventName, matchers] of Object.entries(hooks)) {
       if (!Array.isArray(matchers)) continue;
-      matchers.forEach((matcherEntry, index) => {
+      const entries: unknown[] = matchers;
+      entries.forEach((matcherEntry, index) => {
         if (typeof matcherEntry !== 'object' || matcherEntry === null) return;
-        const matcher = (matcherEntry as Record<string, unknown>)['matcher'];
+        const matcher = 'matcher' in matcherEntry ? matcherEntry.matcher : undefined;
         if (typeof matcher !== 'string') return;
         if (isValidRegex(matcher)) return;
         const nodePath = ['hooks', eventName, index, 'matcher'];

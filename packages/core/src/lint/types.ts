@@ -4,8 +4,9 @@
  * @see docs/specs/lint-engine.md L-D1 (Diagnostic), L-D4 (Rule)
  */
 
-import type { AipmWorkspace } from '../config.js';
-import type { ConfigCache } from '../pipeline/load-config.js';
+import type { Discovery } from '../pipeline/discover.js';
+import type { InvocationRepositoryFs } from '../pipeline/repository-fs.js';
+import type { ValidatedPluginConfig, ValidatedWorkspaceConfig, AipmWorkspace } from '../config.js';
 import type { FindingCode, TargetId } from '../pipeline/types.js';
 import type { Document } from './document.js';
 
@@ -105,32 +106,27 @@ export interface RuleContext {
   getDocument(absPath: string): Document | undefined;
 }
 
-/**
- * Internal extension of {@link RuleContext} carrying implementation-only fields needed by the
- * legacy freshness/envelope-shape rules. Not part of the public `Rule` contract — L-D4 specifies
- * that `RuleContext` "exposes the parsed document set and workspace model read-only" — so this
- * type is never exported from the package's public surface (`lint/index.ts` / root `index.ts`).
- *
- * Rule modules that live in this package may type their `check()` parameter as
- * `InternalRuleContext` instead of the public `RuleContext`: because {@link Rule.check} is
- * declared with TypeScript method syntax (not a function-typed property), method parameters are
- * checked bivariantly, so a `check(ctx: InternalRuleContext)` implementation still satisfies the
- * public `Rule` interface even though `InternalRuleContext` is a strict extension of
- * `RuleContext`. `createRuleContext` (`context.ts`) is the only place that constructs one.
- */
+/** Context for built-in rules, including the invocation's repository reader. */
 export interface InternalRuleContext extends RuleContext {
+  readonly fs: InvocationRepositoryFs;
+  readonly registryDiscovery: Discovery | undefined;
+  readonly workspaceConfig: ValidatedWorkspaceConfig | undefined;
+  readonly scannedFiles?: Set<string> | undefined;
   /**
    * True to skip drift-detection freshness findings (structural gates like
    * `single-artifact-host`/`root-artifact-collision` still run). Mirrors `ValidateOptions`'
    * `skipFreshness` — set only by `validate()`'s post-build re-validation; `lint()` never sets it.
    */
   readonly skipFreshness: boolean;
-  /**
-   * Optional per-invocation `aipm.config.ts` transpile memo (see `pipeline/load-config.ts`'s
-   * `ConfigCache`), threaded through so repo-scoped freshness rules reuse the same cache
-   * `validate()`'s orchestrator already warmed rather than re-transpiling every config.
-   */
-  readonly configCache?: ConfigCache;
+}
+
+export interface PluginRuleContext extends InternalRuleContext {
+  readonly config: ValidatedPluginConfig;
+}
+
+export interface InternalRule<Context extends InternalRuleContext = InternalRuleContext> {
+  readonly meta: Rule['meta'];
+  check: (ctx: Context) => Diagnostic[] | Promise<Diagnostic[]>;
 }
 
 /**

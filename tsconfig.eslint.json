@@ -7,6 +7,10 @@
     "declarationMap": false,
     "sourceMap": false
   },
-  "include": ["packages/*/src/**/*"],
-  "exclude": ["**/dist/**", "**/node_modules/**"]
+  "include": [
+    "packages/cli/src/**/*",
+    "packages/core/src/**/*.test.ts",
+    "packages/core/src/test-support/**/*"
+  ],
+  "exclude": ["packages/*/dist", "**/node_modules"]
 }

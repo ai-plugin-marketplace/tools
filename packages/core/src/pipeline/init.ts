@@ -19,10 +19,16 @@
  * @see docs/specs/scaffold-refresh-and-upgrade.md (`aipm init --refresh`)
  */
 
-import * as fs from 'node:fs';
+import {
+  repositoryFs as fs,
+  repositoryListing,
+  repositoryPresence,
+  repositoryStat,
+} from './repository-fs.js';
 import * as path from 'node:path';
 
 import { getGeneratorVersion } from './generator-version.js';
+import { createValidationReader } from './repository-fs.js';
 import { buildInitFiles } from './init-template.js';
 import { writeScaffoldSidecar } from './scaffold-refresh.js';
 import type { InitOptions, InitOutcome } from './types.js';
@@ -66,10 +72,10 @@ function resolveProvidedName(value: string | undefined, field: string): string |
  * path that exists as a non-directory) is treated as "would clobber".
  */
 function isFreshTarget(dir: string): boolean {
-  if (!fs.existsSync(dir)) return true;
-  const stat = fs.statSync(dir);
-  if (!stat.isDirectory()) return false;
-  return fs.readdirSync(dir).length === 0;
+  if (!repositoryPresence(fs.existsSync(dir))) return true;
+  const stat = repositoryStat(fs.statSync(dir));
+  if (!stat.directory) return false;
+  return repositoryListing(fs.readdirSync(dir)).length === 0;
 }
 
 /**
@@ -91,13 +97,13 @@ function findAncestorPnpmWorkspace(dir: string): string | undefined {
   // Loop until the filesystem root is reached: dirname(root) === root.
   while (current !== parent) {
     const candidate = path.join(current, 'pnpm-workspace.yaml');
-    if (fs.existsSync(candidate)) return candidate;
+    if (repositoryPresence(fs.existsSync(candidate))) return candidate;
     current = parent;
     parent = path.dirname(current);
   }
   // `current` is now the filesystem root itself — check it too before giving up.
   const rootCandidate = path.join(current, 'pnpm-workspace.yaml');
-  return fs.existsSync(rootCandidate) ? rootCandidate : undefined;
+  return repositoryPresence(fs.existsSync(rootCandidate)) ? rootCandidate : undefined;
 }
 
 /**
@@ -150,9 +156,9 @@ export async function runInit(targetDir: string, opts: InitOptions = {}): Promis
   // env-derived `${USER}-ai-plugins`, resolved here so `buildInitFiles` stays pure.
   const marketplaceName =
     resolveProvidedName(opts.marketplaceName, 'marketplaceName') ?? defaultMarketplaceName();
-  const core = getGeneratorVersion();
+  const core = getGeneratorVersion(createValidationReader());
   const cli = opts.cliVersion ?? core;
-  const files = buildInitFiles(name, marketplaceName, cli, core);
+  const files = buildInitFiles(name, marketplaceName, String(cli), String(core));
 
   fs.mkdirSync(resolved, { recursive: true });
   for (const file of files) {

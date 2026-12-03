@@ -19,14 +19,24 @@
  * @see docs/specs/lint-engine.md L-D13
  */
 
-import { execFileSync } from 'node:child_process';
-import * as fs from 'node:fs';
+import { getRepositoryDocument } from './document.js';
+import {
+  requireRepositoryReader,
+  repositoryListing,
+  repositoryOptional,
+  repositoryPresence,
+  repositoryDirent,
+  repositoryPath,
+  parseRepositoryJson,
+  type InvocationRepositoryFs,
+  type Dirent,
+} from '../pipeline/repository-fs.js';
 import * as path from 'node:path';
 
-import { readRootManifestPaths } from '../pipeline/build.js';
+import { readRootOwnership } from '../pipeline/build.js';
+import { rethrowRepositoryInternalError } from '../pipeline/repository-input.js';
 import { discoverPlugins } from '../pipeline/discover.js';
 import { hasRepoConfig, loadRepoConfig } from '../pipeline/load-config.js';
-import type { RuleContext } from './types.js';
 
 /**
  * The file name that makes a directory a skill, per the Agent Skills convention. Matched without
@@ -60,7 +70,7 @@ const WALK_SKIP_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git']);
 type SkillClass = 'generated' | 'published' | 'installed' | 'unpublished';
 
 /** One classified `SKILL.md` under the repo root. */
-export interface ClassifiedSkill {
+interface SkillClassification {
   /** Absolute path to the `SKILL.md`. */
   absPath: string;
   /** Repo-relative, `/`-separated path — the form `Diagnostic.file` uses for repo-scoped rules. */
@@ -103,33 +113,17 @@ function toRepoRel(repoRoot: string, absPath: string): string {
  * build output, nested checkouts) out of the scan. Returns `undefined` when `repoRoot` is not
  * inside a git work tree or git is unavailable, so the caller can fall back to a filesystem walk.
  */
-function listSkillFilesViaGit(repoRoot: string): string[] | undefined {
-  let stdout: string;
-  try {
-    stdout = execFileSync(
-      'git',
-      [
-        'ls-files',
-        '--cached',
-        '--others',
-        '--exclude-standard',
-        '-z',
-        '--',
-        `:(glob,icase)**/${SKILL_FILENAME}`,
-      ],
-      { cwd: repoRoot, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 1 << 26 },
-    );
-  } catch {
-    return undefined;
-  }
+function listSkillFilesViaGit(repoRoot: string, fs: InvocationRepositoryFs): string[] | undefined {
+  const files = repositoryOptional(fs.listGitFiles(repoRoot, `:(glob,icase)**/${SKILL_FILENAME}`));
+  if (files === undefined) return undefined;
   const out: string[] = [];
-  for (const rel of stdout.split('\0')) {
+  for (const rel of repositoryListing(files)) {
     if (rel.length === 0) continue;
     const segments = rel.split('/');
     if (segments.some((segment) => WALK_SKIP_DIRS.has(segment))) continue;
     const abs = path.join(repoRoot, ...segments);
     // A tracked-but-deleted file is still listed by `--cached`; only files present on disk count.
-    if (fs.existsSync(abs)) out.push(abs);
+    if (repositoryPresence(fs.existsSync(abs))) out.push(abs);
   }
   return out;
 }
@@ -139,25 +133,28 @@ function listSkillFilesViaGit(repoRoot: string): string[] | undefined {
  * {@link WALK_SKIP_DIRS} and nested repositories (a subdirectory with its own `.git` entry is
  * someone else's checkout, not this repo's content).
  */
-function listSkillFilesViaWalk(repoRoot: string): string[] {
+function listSkillFilesViaWalk(repoRoot: string, fs: InvocationRepositoryFs): string[] {
   const out: string[] = [];
   const stack: string[] = [repoRoot];
   while (stack.length > 0) {
     const dir = stack.pop();
     if (dir === undefined) break;
-    let entries: fs.Dirent[];
+    let entries: readonly Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = repositoryListing(fs.readdirSync(dir, { withFileTypes: true }));
     } catch {
       continue;
     }
     for (const entry of entries) {
-      const abs = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (WALK_SKIP_DIRS.has(entry.name)) continue;
-        if (fs.existsSync(path.join(abs, '.git'))) continue;
+      const abs = path.join(dir, repositoryDirent(entry).name);
+      if (repositoryDirent(entry).directory) {
+        if (WALK_SKIP_DIRS.has(repositoryDirent(entry).name)) continue;
+        if (repositoryPresence(fs.existsSync(path.join(abs, '.git')))) continue;
         stack.push(abs);
-      } else if ((entry.isFile() || entry.isSymbolicLink()) && isSkillFileName(entry.name)) {
+      } else if (
+        (repositoryDirent(entry).file || repositoryDirent(entry).symbolicLink) &&
+        isSkillFileName(repositoryDirent(entry).name)
+      ) {
         out.push(abs);
       }
     }
@@ -172,9 +169,14 @@ function isWithin(parent: string, child: string): boolean {
 }
 
 /** Resolve symlinks in `p`, or return `undefined` when it cannot be resolved (a dangling link). */
-function realpathOrUndefined(p: string): string | undefined {
+function realpathOrUndefined(
+  p: string,
+  fs: InvocationRepositoryFs,
+  optional = false,
+): string | undefined {
   try {
-    return fs.realpathSync(p);
+    const resolved = optional ? repositoryOptional(fs.realpathIfPresent(p)) : fs.realpathSync(p);
+    return resolved === undefined ? undefined : repositoryPath(resolved);
   } catch {
     return undefined;
   }
@@ -193,11 +195,19 @@ function normalizeSkillName(name: string): string {
  * from the repo-root lock file. Empty when there is no lock file or it is not a lock-shaped object
  * (the CLI itself treats an invalid lock as "nothing locked").
  */
-function readInstalledSkillNames(repoRoot: string): ReadonlySet<string> {
+function readInstalledSkillNames(
+  repoRoot: string,
+  fs: InvocationRepositoryFs,
+): ReadonlySet<string> {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(fs.readFileSync(path.join(repoRoot, SKILLS_LOCK_FILENAME), 'utf-8'));
-  } catch {
+    const content = repositoryOptional(
+      fs.readFileIfPresent(path.join(repoRoot, SKILLS_LOCK_FILENAME), 'utf-8'),
+    );
+    if (content === undefined) return new Set();
+    parsed = parseRepositoryJson(content);
+  } catch (error) {
+    rethrowRepositoryInternalError(error);
     return new Set();
   }
   if (!isRecord(parsed) || typeof parsed['version'] !== 'number') return new Set();
@@ -218,39 +228,45 @@ function readInstalledSkillNames(repoRoot: string): ReadonlySet<string> {
  * run targets, so a single-plugin run inside a real repo classifies sibling plugins' skills
  * correctly instead of reporting them as unpublished.
  */
-export async function classifyRepoSkills(ctx: RuleContext): Promise<ClassifiedSkill[] | undefined> {
-  const { repoRoot } = ctx;
+export async function classifyRepoSkills(
+  repoRoot: string,
+  distDir: string,
+  fs: InvocationRepositoryFs,
+  scannedFiles?: Set<string>,
+): Promise<readonly SkillClassification[] | undefined> {
+  requireRepositoryReader(fs);
 
-  let pluginDirs: string[];
+  let pluginDirs: readonly string[];
   try {
-    const repoConfig = await loadRepoConfig(repoRoot);
+    const repoConfig = await loadRepoConfig(repoRoot, fs);
     const pluginsRootDir = path.join(repoRoot, repoConfig.pluginsRoot);
     const isRepoRoot =
-      hasRepoConfig(repoRoot) ||
-      (fs.existsSync(pluginsRootDir) && fs.statSync(pluginsRootDir).isDirectory());
+      repositoryPresence(hasRepoConfig(repoRoot, fs)) ||
+      repositoryPresence(fs.directoryExists(pluginsRootDir));
     if (!isRepoRoot) return undefined;
-    pluginDirs = (await discoverPlugins(repoRoot)).pluginDirs;
-  } catch {
+    pluginDirs = (await discoverPlugins(repoRoot, fs)).pluginDirs;
+  } catch (error) {
+    rethrowRepositoryInternalError(error);
     // An unloadable `aipm.repo.ts` is reported by the repo-config check; without a usable
     // topology there is no published set to classify against.
     return undefined;
   }
 
-  const generatedRootPaths = new Set(readRootManifestPaths(repoRoot));
-  const installedNames = readInstalledSkillNames(repoRoot);
-  const skillFiles = listSkillFilesViaGit(repoRoot) ?? listSkillFilesViaWalk(repoRoot);
+  const generatedRootPaths = new Set(readRootOwnership(repoRoot, fs));
+  const installedNames = readInstalledSkillNames(repoRoot, fs);
+  const skillFiles = listSkillFilesViaGit(repoRoot, fs) ?? listSkillFilesViaWalk(repoRoot, fs);
 
   // Containment is decided on resolved paths, so a symlinked plugins root, dist root, or skill
   // file is classified by where the content really lives.
-  const realDistDir = realpathOrUndefined(ctx.distDir) ?? ctx.distDir;
-  const realPluginDirs = pluginDirs.map((dir) => realpathOrUndefined(dir) ?? dir);
-  const realRepoRoot = realpathOrUndefined(repoRoot) ?? repoRoot;
+  const realDistDir = realpathOrUndefined(distDir, fs, true) ?? distDir;
+  const realPluginDirs = pluginDirs.map((dir) => realpathOrUndefined(dir, fs) ?? dir);
+  const realRepoRoot = realpathOrUndefined(repoRoot, fs) ?? repoRoot;
 
   // Resolve every entry once. `direct` is true when the entry is the file itself rather than a
   // symlink to it — i.e. its resolved path is exactly where its repo-relative path says it is.
   const entries = skillFiles.map((absPath) => {
     const relPath = toRepoRel(repoRoot, absPath);
-    const realPath = realpathOrUndefined(absPath);
+    const realPath = realpathOrUndefined(absPath, fs);
     const direct = realPath === path.join(realRepoRoot, ...relPath.split('/'));
     return { absPath, relPath, realPath, direct };
   });
@@ -260,7 +276,7 @@ export async function classifyRepoSkills(ctx: RuleContext): Promise<ClassifiedSk
     ),
   );
 
-  const classified: ClassifiedSkill[] = [];
+  const classified: SkillClassification[] = [];
   for (const { absPath, relPath, realPath, direct } of entries) {
     // A dangling symlink has no content for any channel to install.
     if (realPath === undefined) continue;
@@ -270,7 +286,8 @@ export async function classifyRepoSkills(ctx: RuleContext): Promise<ClassifiedSk
     // marker on a file that is really the published one.
     if (!direct && directRealPaths.has(realPath)) continue;
 
-    const frontmatter = ctx.getDocument(absPath)?.value;
+    const published = realPluginDirs.some((dir) => isWithin(dir, realPath));
+    const frontmatter = getRepositoryDocument(fs, absPath, scannedFiles)?.value;
     const record = isRecord(frontmatter) ? frontmatter : {};
     const declaredName = record['name'];
     const metadata = record['metadata'];
@@ -281,7 +298,7 @@ export async function classifyRepoSkills(ctx: RuleContext): Promise<ClassifiedSk
     let skillClass: SkillClass;
     if (isWithin(realDistDir, realPath) || generatedRootPaths.has(relPath)) {
       skillClass = 'generated';
-    } else if (realPluginDirs.some((pluginDir) => isWithin(pluginDir, realPath))) {
+    } else if (published) {
       skillClass = 'published';
     } else if (
       // Mirrors the `skills` CLI's own exclusion: a skill in a host's project-local (dot) folder

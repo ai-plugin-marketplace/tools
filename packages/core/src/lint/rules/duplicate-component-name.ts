@@ -9,10 +9,14 @@
  * effective identity a host would key on regardless).
  */
 
-import * as fs from 'node:fs';
+import {
+  repositoryDirent,
+  repositoryPresence,
+  repositoryListing,
+} from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
-import { rangeForPath } from '../document.js';
-import type { Diagnostic, Rule, RuleContext } from '../types.js';
+import { getRepositoryDocument, rangeForPath } from '../document.js';
+import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
 import { docsUrlFor } from './docs-url.js';
 
 const RULE_ID = 'correctness/duplicate-component-name';
@@ -25,47 +29,56 @@ interface ComponentEntry {
 
 /** Resolve a component's effective name: frontmatter `name` field, else the fallback basename. */
 function resolveName(
-  ctx: RuleContext,
+  ctx: InternalRuleContext,
   rel: string,
   fallback: string,
 ): { name: string; hasNameField: boolean } {
   const absPath = path.join(ctx.pluginDir, rel);
-  const doc = ctx.getDocument(absPath);
+  const doc = getRepositoryDocument(ctx.fs, absPath, ctx.scannedFiles);
   const value = doc?.value;
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    const name = (value as Record<string, unknown>)['name'];
+    const name = 'name' in value ? value.name : undefined;
     if (typeof name === 'string' && name.length > 0) return { name, hasNameField: true };
   }
   return { name: fallback, hasNameField: false };
 }
 
-function collectSkills(ctx: RuleContext): ComponentEntry[] {
+function collectSkills(ctx: InternalRuleContext): ComponentEntry[] {
+  const { fs } = ctx;
   const skillsDir = path.join(ctx.pluginDir, 'skills');
-  if (!fs.existsSync(skillsDir)) return [];
+  if (!repositoryPresence(fs.existsSync(skillsDir))) return [];
   const out: ComponentEntry[] = [];
-  for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const rel = `skills/${entry.name}/SKILL.md`;
-    if (!fs.existsSync(path.join(ctx.pluginDir, rel))) continue;
-    out.push({ rel, ...resolveName(ctx, rel, entry.name) });
+  for (const entry of repositoryListing(fs.readdirSync(skillsDir, { withFileTypes: true }))) {
+    if (!repositoryDirent(entry).directory) continue;
+    const rel = `skills/${repositoryDirent(entry).name}/SKILL.md`;
+    if (!repositoryPresence(fs.existsSync(path.join(ctx.pluginDir, rel)))) continue;
+    out.push({ rel, ...resolveName(ctx, rel, repositoryDirent(entry).name) });
   }
   return out;
 }
 
-function collectFlatMarkdown(ctx: RuleContext, sub: 'agents' | 'commands'): ComponentEntry[] {
+function collectFlatMarkdown(
+  ctx: InternalRuleContext,
+  sub: 'agents' | 'commands',
+): ComponentEntry[] {
+  const { fs } = ctx;
   const dir = path.join(ctx.pluginDir, sub);
-  if (!fs.existsSync(dir)) return [];
+  if (!repositoryPresence(fs.existsSync(dir))) return [];
   const out: ComponentEntry[] = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
-    const rel = `${sub}/${entry.name}`;
-    const fallback = entry.name.slice(0, -'.md'.length);
+  for (const entry of repositoryListing(fs.readdirSync(dir, { withFileTypes: true }))) {
+    if (!repositoryDirent(entry).file || !repositoryDirent(entry).name.endsWith('.md')) continue;
+    const rel = `${sub}/${repositoryDirent(entry).name}`;
+    const fallback = repositoryDirent(entry).name.slice(0, -'.md'.length);
     out.push({ rel, ...resolveName(ctx, rel, fallback) });
   }
   return out;
 }
 
-function reportDuplicates(ctx: RuleContext, kind: string, entries: ComponentEntry[]): Diagnostic[] {
+function reportDuplicates(
+  ctx: InternalRuleContext,
+  kind: string,
+  entries: ComponentEntry[],
+): Diagnostic[] {
   const byName = new Map<string, ComponentEntry[]>();
   for (const entry of entries) {
     const group = byName.get(entry.name) ?? [];
@@ -78,7 +91,11 @@ function reportDuplicates(ctx: RuleContext, kind: string, entries: ComponentEntr
     if (group.length < 2) continue;
     for (const entry of group) {
       const others = group.filter((e) => e !== entry).map((e) => e.rel);
-      const doc = ctx.getDocument(path.join(ctx.pluginDir, entry.rel));
+      const doc = getRepositoryDocument(
+        ctx.fs,
+        path.join(ctx.pluginDir, entry.rel),
+        ctx.scannedFiles,
+      );
       const range = doc !== undefined ? rangeForPath(doc, ['name']) : undefined;
       diagnostics.push({
         ruleId: RULE_ID,
@@ -95,7 +112,7 @@ function reportDuplicates(ctx: RuleContext, kind: string, entries: ComponentEntr
   return diagnostics;
 }
 
-export const duplicateComponentNameRule: Rule = {
+export const duplicateComponentNameRule: InternalRule = {
   meta: {
     id: RULE_ID,
     category: 'correctness',
@@ -104,7 +121,7 @@ export const duplicateComponentNameRule: Rule = {
     // Content-only (needs just the skills/agents/commands directories) — applies broadly.
     appliesTo: ['aipm-repo', 'claude-plugin', 'open-plugins', 'skills-dir', 'claude-user-config'],
   },
-  check(ctx: RuleContext): Diagnostic[] {
+  check(ctx: InternalRuleContext): Diagnostic[] {
     return [
       ...reportDuplicates(ctx, 'skill', collectSkills(ctx)),
       ...reportDuplicates(ctx, 'agent', collectFlatMarkdown(ctx, 'agents')),

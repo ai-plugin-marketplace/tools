@@ -24,10 +24,14 @@
  * @see docs/specs/lint-engine.md §3.2
  */
 
-import * as fs from 'node:fs';
+import {
+  repositoryText,
+  repositoryPresence,
+  type RepositoryText,
+} from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
-import { offsetToPosition, rangeForPath } from '../document.js';
-import type { Diagnostic, Range, Rule, RuleContext } from '../types.js';
+import { getRepositoryDocumentRead, offsetToPosition, rangeForPath } from '../document.js';
+import type { Diagnostic, InternalRuleContext, Range, InternalRule } from '../types.js';
 import { candidateRelPaths, collectTopLevelRefs, type FoundRef } from './broken-file-ref.js';
 import { docsUrlFor } from './docs-url.js';
 
@@ -141,8 +145,8 @@ interface BodyLink {
  * in-page anchors, or site-absolute (`/x`, which has no defined base inside a plugin) are not
  * file references and are skipped. Any `#fragment` or `?query` suffix is dropped.
  */
-function collectBodyLinks(text: string): BodyLink[] {
-  const scannable = blankLiteralRegions(text);
+export function collectBodyLinks(source: RepositoryText): BodyLink[] {
+  const scannable = blankLiteralRegions(repositoryText(source));
   const links: BodyLink[] = [];
   for (const re of [INLINE_LINK_RE, LINK_DEFINITION_RE]) {
     re.lastIndex = 0;
@@ -178,7 +182,7 @@ function diagnosticFor(
   };
 }
 
-export const pluginSelfContainmentRule: Rule = {
+export const pluginSelfContainmentRule: InternalRule = {
   meta: {
     id: RULE_ID,
     category: 'correctness',
@@ -188,13 +192,14 @@ export const pluginSelfContainmentRule: Rule = {
     // Needs a plugin directory to be "inside of" — every mode whose unit is a plugin.
     appliesTo: ['aipm-repo', 'claude-plugin', 'open-plugins'],
   },
-  check(ctx: RuleContext): Diagnostic[] {
+  check(ctx: InternalRuleContext): Diagnostic[] {
+    const { fs } = ctx;
     const diagnostics: Diagnostic[] = [];
 
-    for (const rel of candidateRelPaths(ctx.pluginDir)) {
+    for (const rel of candidateRelPaths(ctx.pluginDir, fs)) {
       const absPath = path.join(ctx.pluginDir, rel);
-      if (!fs.existsSync(absPath)) continue;
-      const doc = ctx.getDocument(absPath);
+      if (!repositoryPresence(fs.existsSync(absPath))) continue;
+      const { document: doc, source } = getRepositoryDocumentRead(fs, absPath, ctx.scannedFiles);
 
       if (doc?.value !== undefined) {
         const refs: FoundRef[] = [];
@@ -211,8 +216,9 @@ export const pluginSelfContainmentRule: Rule = {
       if (rel.endsWith('.md')) {
         // Read through the document layer when it parsed (so the file counts toward scan scope);
         // a markdown file without frontmatter has no document, so fall back to the raw text.
-        const text = doc?.text ?? fs.readFileSync(absPath, 'utf-8');
-        for (const { target, offset } of collectBodyLinks(text)) {
+        const markdown = source ?? fs.readFileSync(absPath, 'utf-8');
+        const text = repositoryText(markdown);
+        for (const { target, offset } of collectBodyLinks(markdown)) {
           const resolved = path.resolve(path.dirname(absPath), toPosixSeparators(target));
           if (isWithin(ctx.pluginDir, resolved)) continue;
           diagnostics.push(

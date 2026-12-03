@@ -50,7 +50,26 @@ Apply `--rule` overrides to a diagnostic list: a diagnostic whose `ruleId` has a
 
 </td><td>
 
-Build a single plugin or every plugin under a repo root. `path` may be a plugin directory (contains `aipm.config.ts`<!-- -->) or a repo root (contains `plugins/`<!-- -->); the orchestrator detects which and returns a length-1 array for single-plugin input. See §5.2, §8.1.
+Build a single plugin or every plugin under a repo root. Returns an array with one result per built plugin. Post-build validation skips freshness checks and the published-surface boundary. Use [buildWithOutcome()](./core.buildwithoutcome.md) to receive validation findings alongside the results.
+
+
+</td></tr>
+<tr><td>
+
+[buildWithOutcome(targetPath, opts)](./core.buildwithoutcome.md)
+
+
+</td><td>
+
+Build a single plugin or every plugin under a repo root. Returns one result per built plugin and the findings from standalone validation after the build. Artifact drift is hard in CI and soft locally. Includes the published-surface boundary check from [validate()](./core.validate.md)<!-- -->.
+
+For regular files, directories, and symlinks to them, the repository reader uses the filesystem operations used by [build()](./core.build.md) and [validate()](./core.validate.md)<!-- -->. It records exceptions from those operations as hard `freshness-io` findings. Native presence checks can report absence, and optional reads can return no entry. Both retain their usual fallback. Other findings after a read failure are best effort. Discovery checks absent lookups for I/O errors and preserves the native presence decision. The normalizer supplies target findings, including the migration advisory for a legacy Kiro power.
+
+Filesystem findings name the path passed to the reader and have no plugin field. Repeated failures with the same path and error code produce one finding. When a native operation reports a failure at a shared parent path, it is reported at that path. A failed child operation is reported at the child path. Any hard finding sets `validation.passed` to false in a returned outcome.
+
+The reader checks for the top-level config entries (`aipm.config.ts`<!-- -->, `aipm.repo.ts`<!-- -->, and `aipm.workspace.ts`<!-- -->). Jiti handles the config module and its imports, including resolution, evaluation, transpilation, and its own reads. Aipm checks the resolved default export of a present config. Config load and schema failures produce hard `freshness-io` findings naming the config path. Reads by subprocesses and special filesystem entries such as FIFOs and device files are outside the reader's scope. Validation assumes source inputs stay unchanged by other processes during the call.
+
+With [BuildOptions.failFast](./core.buildoptions.failfast.md)<!-- -->, the build phase rejects with the same unmodified error as `build()`<!-- -->. When `failFast` is disabled and a read failure interrupts the build, the outcome includes the completed plugin results and the observed I/O findings. Findings are available only in a returned outcome. Once the build succeeds, a failure in standalone validation returns the completed results with a hard finding, even with `failFast` enabled.
 
 
 </td></tr>
@@ -266,12 +285,34 @@ Raw input shape accepted by `defineWorkspace`<!-- -->. Authored as `aipm.workspa
 </td></tr>
 <tr><td>
 
+[BuildFreshnessIoFinding](./core.buildfreshnessiofinding.md)
+
+
+</td><td>
+
+A repository read, config, or standalone validation failure in [BuildOutcome](./core.buildoutcome.md)<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
 [BuildOptions](./core.buildoptions.md)
 
 
 </td><td>
 
 Options for [build()](./core.build.md)<!-- -->.
+
+
+</td></tr>
+<tr><td>
+
+[BuildOutcome](./core.buildoutcome.md)
+
+
+</td><td>
+
+Artifacts and post-build diagnostics from [buildWithOutcome()](./core.buildwithoutcome.md)<!-- -->.
 
 
 </td></tr>

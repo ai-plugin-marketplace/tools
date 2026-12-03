@@ -4,9 +4,9 @@
  * `aipm.config.ts` is authored in TypeScript and imports `defineConfig` from
  * `@ai-plugin-marketplace/core`. The build (§5.2) and validate (§5.3) orchestrators need to
  * evaluate that module at runtime to read its `default` export. We use {@link https://github.com/unjs/jiti | jiti}
- * to transpile-and-import the TS module on the fly, then re-run it through {@link defineConfig}
- * so the result is a properly-branded {@link AipmConfig} regardless of what the on-disk module
- * happened to call.
+ * to transpile-and-import the TS module on the fly, then re-run it through defineConfig
+ * so the pipeline receives a {@link ValidatedPluginConfig} regardless of how the module
+ * constructed its default export.
  *
  * **Module resolution.** A plugin's `aipm.config.ts` can live anywhere on disk (including a
  * temp dir during tests), so a bare `import '@ai-plugin-marketplace/core'` would not resolve
@@ -19,20 +19,28 @@
  * @see docs/specs/architecture.md §5.2, §5.3 (build/validate consume the loaded envelope)
  */
 
-import * as fs from 'node:fs';
+import {
+  repositoryPresence,
+  type RepositoryPresence,
+  repositoryInvocation,
+  isObservingRepositoryReader,
+  type InvocationRepositoryFs,
+} from './repository-fs.js';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createJiti } from 'jiti';
 
-import { defineConfig, defineRepoConfig, defineWorkspace } from '../config.js';
 import type {
-  AipmConfig,
-  AipmConfigInput,
-  AipmRepoConfigInput,
-  AipmWorkspace,
-  AipmWorkspaceInput,
+  ValidatedPluginConfig,
+  ValidatedRepoConfig,
+  ValidatedWorkspaceConfig,
 } from '../config.js';
+import {
+  validatePluginConfig,
+  validateRepoConfig,
+  validateWorkspaceConfig,
+} from '../config-validation.js';
 
 /** The canonical config filename every plugin must provide (§6.1). */
 export const AIPM_CONFIG_FILENAME = 'aipm.config.ts';
@@ -74,7 +82,7 @@ export class ConfigLoadError extends Error {
  * compiled `dist/` (production).
  *
  * **Why `config`, not `index`.** Config files only import the `define*` functions, which all live
- * in `config.ts` (whose only deps are `zod` + the tiny `types.ts`). Aliasing to the package
+ * in `config.ts` (which loads only the config schemas and their helpers). Aliasing to the package
  * `index` would instead drag the *entire* source graph — `operations` → `build`/`validate` →
  * all six target modules + `yaml` — through jiti's on-the-fly transpiler on **every** config load.
  * With one fresh jiti instance per load, that meant re-transpiling the whole package hundreds of
@@ -94,19 +102,8 @@ function configPathFor(pluginDir: string): string {
   return path.join(pluginDir, AIPM_CONFIG_FILENAME);
 }
 
-/**
- * Transpile-import a config module's `default` export via jiti, with the core package specifier
- * aliased to this package's entrypoint (so a bare `import '@ai-plugin-marketplace/core'` resolves
- * regardless of where the config file lives). Shared by {@link loadPluginConfig},
- * {@link loadRepoConfig}, and {@link loadWorkspaceConfig} — all in-module callers, so this is not
- * exported (the `schema/envelope-shape` lint rule that used to call it directly now goes through
- * {@link loadPluginConfig} instead, per the shared-`ConfigCache` fix for the double-transpile it
- * used to cause).
- *
- * @throws {ConfigLoadError} If the module fails to import or has no usable default export.
- */
-async function importDefaultExport(configPath: string, filename: string): Promise<unknown> {
-  const jiti = createJiti(import.meta.url, {
+function createConfigLoader() {
+  return createJiti(import.meta.url, {
     alias: { [CORE_PACKAGE_SPECIFIER]: coreConfigEntrypoint() },
     // Disable the default↔namespace interop so a config with no `default` export reads as a
     // genuinely-absent default rather than jiti synthesizing one from the namespace.
@@ -121,113 +118,130 @@ async function importDefaultExport(configPath: string, filename: string): Promis
     // pegging a worker long enough to trip vitest's birpc heartbeat ("Timeout calling onTaskUpdate").
     fsCache: true,
   });
+}
+
+/**
+ * Transpile-import a config module's `default` export via jiti, with the core package specifier
+ * aliased to this package's entrypoint (so a bare `import '@ai-plugin-marketplace/core'` resolves
+ * regardless of where the config file lives). Shared by {@link loadPluginConfig},
+ * {@link loadRepoConfig}, and {@link loadWorkspaceConfig} — all in-module callers, so this is not
+ * exported (the `schema/envelope-shape` lint rule that used to call it directly now goes through
+ * {@link loadPluginConfig} instead, per the shared config cache fix for the double-transpile it
+ * used to cause).
+ *
+ * @throws {ConfigLoadError} If the module fails to import or has no usable default export.
+ */
+async function importDefaultExport(
+  configPath: string,
+  filename: string,
+  recordImportFailure: (error: unknown) => void,
+): Promise<unknown> {
+  const jiti = createConfigLoader();
 
   let mod: Record<string, unknown>;
   try {
     mod = await jiti.import<Record<string, unknown>>(configPath);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new ConfigLoadError(`Failed to import ${filename}: ${message}`, { cause: err });
+  } catch (error) {
+    recordImportFailure(error);
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ConfigLoadError(`Failed to import ${filename}: ${message}`, { cause: error });
   }
 
   const defaultExport = mod['default'];
   if (defaultExport === undefined || defaultExport === null) {
-    throw new ConfigLoadError(
-      `${filename} at ${configPath} has no default export. Export the result of the matching \`define*({...})\` call as default.`,
-    );
+    throw missingConfigDefault(configPath, filename);
   }
   return defaultExport;
 }
 
-/**
- * A per-invocation memo of loaded plugin configs, keyed by absolute plugin directory. Created
- * fresh by an orchestrator (`runBuild`/`runValidate`) and threaded through the helpers it calls,
- * so a single invocation transpiles each `aipm.config.ts` **once** instead of repeatedly (the
- * build loop, registry collection, and post-build validate would otherwise each reload every
- * config — an expensive jiti transpile with module/fs caching disabled).
- *
- * Intentionally **per-invocation, not a module-level cache**: configs are static within one CLI
- * run but may change between runs (and tests overwrite-and-reload across invocations), so a
- * longer-lived cache would risk serving stale parses. Each `createConfigCache()` lives only for
- * the orchestrator call that created it.
- *
- * Not part of the public API — `validate()`/`lint()` construct and thread this internally; a
- * caller of either public entry point never sees or supplies a `ConfigCache` directly.
- */
-export type ConfigCache = Map<string, AipmConfig>;
-
-/** Create an empty {@link ConfigCache} for a single orchestrator invocation. */
-export function createConfigCache(): ConfigCache {
-  return new Map();
+function missingConfigDefault(configPath: string, filename: string): ConfigLoadError {
+  return new ConfigLoadError(
+    `${filename} at ${configPath} has no default export. Export the result of the matching \`define*({...})\` call as default.`,
+  );
 }
 
-/**
- * Load and validate a plugin's `aipm.config.ts`, returning the branded {@link AipmConfig}.
- *
- * The on-disk module's `default` export is re-validated through {@link defineConfig} so callers
- * receive a value that provably passed the canonical Zod schema — even if the author bypassed
- * `defineConfig` in their source (e.g. exported a plain object literal).
- *
- * @param pluginDir - Absolute path to the `plugins/<name>/` directory.
- * @param cache - Optional per-invocation memo (see {@link ConfigCache}). When supplied, a config
- *   already loaded in this invocation is returned without re-transpiling.
- * @returns The validated, branded config.
- * @throws {ConfigLoadError} If the file is absent, fails to import, has no default export, or
- *   the default export fails schema validation.
- */
-export async function loadPluginConfig(
-  pluginDir: string,
-  cache?: ConfigCache,
-): Promise<AipmConfig> {
-  const cached = cache?.get(pluginDir);
-  if (cached !== undefined) return cached;
-
-  const configPath = configPathFor(pluginDir);
-
-  if (!fs.existsSync(configPath)) {
-    throw new ConfigLoadError(
-      `No ${AIPM_CONFIG_FILENAME} found in ${pluginDir}. Every plugin must declare a support envelope (spec §6.1).`,
-    );
-  }
-
-  const defaultExport = await importDefaultExport(configPath, AIPM_CONFIG_FILENAME);
-
-  // Re-validate through defineConfig so the result is a branded AipmConfig. defineConfig throws
-  // a ZodError on malformed input; wrap it so callers get a single ConfigLoadError type.
-  let config: AipmConfig;
+async function loadConfig<Config>(
+  configPath: string,
+  filename: string,
+  fs: InvocationRepositoryFs,
+  validate: (input: unknown) => Config,
+): Promise<Config> {
+  let defaultExport: unknown;
+  const importStatus = { recorded: false };
   try {
-    config = defineConfig(defaultExport as AipmConfigInput);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new ConfigLoadError(`Invalid ${AIPM_CONFIG_FILENAME}: ${message}`, { cause: err });
+    defaultExport = await importDefaultExport(configPath, filename, (error) => {
+      fs.recordConfigError(configPath, error);
+      importStatus.recorded = true;
+    });
+  } catch (error) {
+    if (importStatus.recorded) fs.noteConfigError(error);
+    else fs.recordConfigError(configPath, error);
+    throw error;
   }
-  cache?.set(pluginDir, config);
+
+  let config: Config;
+  try {
+    config = validate(defaultExport);
+  } catch (cause) {
+    return fs.throwConfigError(configPath, cause, () => {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      return new ConfigLoadError(`Invalid ${filename}: ${message}`, { cause });
+    });
+  }
+  // The repo schema applies defaults to undefined, including a promise that resolves to it.
+  if (defaultExport === undefined && isObservingRepositoryReader(fs)) {
+    fs.recordConfigError(configPath, missingConfigDefault(configPath, filename));
+  }
   return config;
 }
 
-/**
- * Resolved repo-level configuration: the plugins/dist roots after defaults are applied. These are
- * repo-root-relative directory names that {@link discoverPlugins} joins onto the repo root.
- */
-export interface ResolvedRepoConfig {
-  /** Directory (relative to the repo root) holding plugin folders. Default: `'plugins'`. */
-  pluginsRoot: string;
-  /** Directory (relative to the repo root) for generated dist bundles. Default: `'dist'`. */
-  distDir: string;
+/** Plugin configs are evaluated once per build or validation phase. */
+const pluginConfigs = new WeakMap<object, Map<string, ValidatedPluginConfig>>();
+
+export async function loadPluginConfig(
+  pluginDir: string,
+  fs: InvocationRepositoryFs,
+): Promise<ValidatedPluginConfig> {
+  const invocation = repositoryInvocation(fs);
+  let configs = pluginConfigs.get(invocation);
+  if (configs === undefined) {
+    configs = new Map();
+    pluginConfigs.set(invocation, configs);
+  }
+  const cached = configs.get(pluginDir);
+  if (cached !== undefined) return cached;
+
+  const config = await readPluginConfig(pluginDir, fs);
+  configs.set(pluginDir, config);
+  return config;
 }
 
-/** The resolved config used when no `aipm.repo.ts` is present — i.e. the historical topology. */
-export const DEFAULT_REPO_CONFIG: ResolvedRepoConfig = { pluginsRoot: 'plugins', distDir: 'dist' };
+async function readPluginConfig(
+  pluginDir: string,
+  fs: InvocationRepositoryFs,
+): Promise<ValidatedPluginConfig> {
+  const configPath = configPathFor(pluginDir);
+
+  if (!repositoryPresence(fs.existsSync(configPath))) {
+    const error = new ConfigLoadError(
+      `No ${AIPM_CONFIG_FILENAME} found in ${pluginDir}. Every plugin must declare a support envelope (spec §6.1).`,
+    );
+    fs.recordConfigError(configPath, error);
+    throw error;
+  }
+
+  return loadConfig(configPath, AIPM_CONFIG_FILENAME, fs, validatePluginConfig);
+}
 
 /** True iff `repoRoot` contains an `aipm.repo.ts`. */
-export function hasRepoConfig(repoRoot: string): boolean {
-  return fs.existsSync(path.join(repoRoot, AIPM_REPO_CONFIG_FILENAME));
+export function hasRepoConfig(repoRoot: string, fs: InvocationRepositoryFs): RepositoryPresence {
+  return fs.discoveryPresence(path.join(repoRoot, AIPM_REPO_CONFIG_FILENAME));
 }
 
 /**
  * Load the optional `aipm.repo.ts` at `repoRoot`, returning the resolved plugins/dist roots.
  *
- * When the file is **absent**, returns {@link DEFAULT_REPO_CONFIG} — so a repo with no repo
+ * When the file is **absent**, returns the schema defaults — so a repo with no repo
  * config is byte-identical to the historical behavior. When **present**, the module's `default`
  * export is re-validated through `defineRepoConfig` (applying defaults, rejecting absolute/`..`
  * paths and unknown keys).
@@ -236,31 +250,29 @@ export function hasRepoConfig(repoRoot: string): boolean {
  * @returns The resolved repo config.
  * @throws {ConfigLoadError} If the file exists but cannot be imported or fails validation.
  */
-export async function loadRepoConfig(repoRoot: string): Promise<ResolvedRepoConfig> {
+export async function loadRepoConfig(
+  repoRoot: string,
+  fs: InvocationRepositoryFs,
+): Promise<ValidatedRepoConfig> {
   const configPath = path.join(repoRoot, AIPM_REPO_CONFIG_FILENAME);
-  if (!fs.existsSync(configPath)) {
-    return { ...DEFAULT_REPO_CONFIG };
+  if (!repositoryPresence(fs.discoveryPresence(configPath))) {
+    return validateRepoConfig();
   }
 
-  const defaultExport = await importDefaultExport(configPath, AIPM_REPO_CONFIG_FILENAME);
-
-  try {
-    const config = defineRepoConfig(defaultExport as AipmRepoConfigInput);
-    return { pluginsRoot: config.pluginsRoot, distDir: config.distDir };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new ConfigLoadError(`Invalid ${AIPM_REPO_CONFIG_FILENAME}: ${message}`, { cause: err });
-  }
+  return loadConfig(configPath, AIPM_REPO_CONFIG_FILENAME, fs, validateRepoConfig);
 }
 
 /** True iff `repoRoot` contains an `aipm.workspace.ts` (i.e. registry generation is opted in). */
-export function hasWorkspaceConfig(repoRoot: string): boolean {
+export function hasWorkspaceConfig(
+  repoRoot: string,
+  fs: InvocationRepositoryFs,
+): RepositoryPresence {
   return fs.existsSync(path.join(repoRoot, AIPM_WORKSPACE_CONFIG_FILENAME));
 }
 
 /**
  * Load the optional `aipm.workspace.ts` at `repoRoot`, returning the validated, branded
- * {@link AipmWorkspace}.
+ * {@link ValidatedWorkspaceConfig}.
  *
  * When the file is **absent**, returns `undefined` — the signal that this repo has NOT opted into
  * registry generation (the toolkit then leaves the hand-authored registries alone). When
@@ -271,20 +283,14 @@ export function hasWorkspaceConfig(repoRoot: string): boolean {
  * @returns The validated workspace config, or `undefined` when no `aipm.workspace.ts` exists.
  * @throws {ConfigLoadError} If the file exists but cannot be imported or fails validation.
  */
-export async function loadWorkspaceConfig(repoRoot: string): Promise<AipmWorkspace | undefined> {
+export async function loadWorkspaceConfig(
+  repoRoot: string,
+  fs: InvocationRepositoryFs,
+): Promise<ValidatedWorkspaceConfig | undefined> {
   const configPath = path.join(repoRoot, AIPM_WORKSPACE_CONFIG_FILENAME);
-  if (!fs.existsSync(configPath)) {
+  if (!repositoryPresence(fs.existsSync(configPath))) {
     return undefined;
   }
 
-  const defaultExport = await importDefaultExport(configPath, AIPM_WORKSPACE_CONFIG_FILENAME);
-
-  try {
-    return defineWorkspace(defaultExport as AipmWorkspaceInput);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new ConfigLoadError(`Invalid ${AIPM_WORKSPACE_CONFIG_FILENAME}: ${message}`, {
-      cause: err,
-    });
-  }
+  return loadConfig(configPath, AIPM_WORKSPACE_CONFIG_FILENAME, fs, validateWorkspaceConfig);
 }

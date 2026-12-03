@@ -1,3 +1,4 @@
+import { readFixtureText } from '../test-support/repository-text.js';
 /**
  * Tests for the `aipm init --refresh` engine: the pure per-file decision table
  * ({@link decideManagedFile}), the hash/serialization helpers, and the filesystem orchestrator
@@ -66,7 +67,12 @@ describe('decideManagedFile', () => {
 
   it('leaves an in-sync file unchanged and records its hash (adoption)', () => {
     expect(
-      decideManagedFile({ render, current: render, recordedHash: null, force: false }),
+      decideManagedFile({
+        render,
+        current: readFixtureText(render),
+        recordedHash: null,
+        force: false,
+      }),
     ).toEqual({ status: 'unchanged', write: false, recordHash: renderHash });
   });
 
@@ -75,7 +81,7 @@ describe('decideManagedFile', () => {
     expect(
       decideManagedFile({
         render,
-        current: old,
+        current: readFixtureText(old),
         recordedHash: hashScaffoldContent(old),
         force: false,
       }),
@@ -86,7 +92,7 @@ describe('decideManagedFile', () => {
     expect(
       decideManagedFile({
         render,
-        current: 'edited\n',
+        current: readFixtureText('edited\n'),
         recordedHash: hashScaffoldContent('what-the-toolkit-wrote\n'),
         force: false,
       }),
@@ -95,13 +101,23 @@ describe('decideManagedFile', () => {
 
   it('reports a conflict for an untracked, out-of-sync file', () => {
     expect(
-      decideManagedFile({ render, current: 'different\n', recordedHash: null, force: false }),
+      decideManagedFile({
+        render,
+        current: readFixtureText('different\n'),
+        recordedHash: null,
+        force: false,
+      }),
     ).toEqual({ status: 'conflict', write: false, recordHash: null });
   });
 
   it('overwrites a conflicting file under force', () => {
     expect(
-      decideManagedFile({ render, current: 'edited\n', recordedHash: null, force: true }),
+      decideManagedFile({
+        render,
+        current: readFixtureText('edited\n'),
+        recordedHash: null,
+        force: true,
+      }),
     ).toEqual({ status: 'overwritten', write: true, recordHash: renderHash });
   });
 });

@@ -8,6 +8,7 @@
  * @see docs/specs/lint-engine.md L-D3
  */
 
+import { readFixtureText } from '../test-support/repository-text.js';
 import { describe, expect, it } from 'vitest';
 import {
   offsetToPosition,
@@ -58,19 +59,19 @@ describe('JSON document — position fidelity', () => {
   const text = '{\n  "name": "foo",\n  "version": 1\n}\n';
 
   it('resolves the range of a top-level property to its exact line/col', () => {
-    const doc = parseJsonDocument('manifest.json', text);
+    const doc = parseJsonDocument('manifest.json', readFixtureText(text));
     expect(doc.value).toEqual({ name: 'foo', version: 1 });
     const range = rangeForPath(doc, ['version']);
     expect(range).toEqual({ start: { line: 3, col: 14 }, end: { line: 3, col: 15 } });
   });
 
   it('returns undefined for a path that does not exist in the document', () => {
-    const doc = parseJsonDocument('manifest.json', text);
+    const doc = parseJsonDocument('manifest.json', readFixtureText(text));
     expect(rangeForPath(doc, ['nonexistent'])).toBeUndefined();
   });
 
   it('reports a parse error (and no value) for malformed JSON, without throwing', () => {
-    const doc = parseJsonDocument('manifest.json', '{ "name": "foo", }');
+    const doc = parseJsonDocument('manifest.json', readFixtureText('{ "name": "foo", }'));
     expect(doc.value).toBeUndefined();
     expect(doc.parseError).toBeDefined();
   });
@@ -92,7 +93,7 @@ describe('YAML document — position fidelity', () => {
   const text = 'name: foo\nversion: 1\n';
 
   it('resolves the range of a top-level property to its exact line/col', () => {
-    const doc = parseYamlDocumentFile('hooks/claude.yaml', text);
+    const doc = parseYamlDocumentFile('hooks/claude.yaml', readFixtureText(text));
     expect(doc.value).toEqual({ name: 'foo', version: 1 });
     const range = rangeForPath(doc, ['version']);
     expect(range).toEqual({ start: { line: 2, col: 10 }, end: { line: 2, col: 11 } });
@@ -100,7 +101,7 @@ describe('YAML document — position fidelity', () => {
 
   it('reports a parse error (and no value) for malformed YAML, without throwing', () => {
     // A tab character is illegal as YAML indentation.
-    const doc = parseYamlDocumentFile('hooks/claude.yaml', 'a:\n\tb: 1\n');
+    const doc = parseYamlDocumentFile('hooks/claude.yaml', readFixtureText('a:\n\tb: 1\n'));
     expect(doc.value).toBeUndefined();
     expect(doc.parseError).toBeDefined();
   });
@@ -130,7 +131,7 @@ describe('Frontmatter document — position fidelity', () => {
   const text = '---\nname: skill-foo\nversion: 1\n---\n\n# Title\n';
 
   it('extracts the frontmatter block and resolves a field to its exact line/col', () => {
-    const doc = parseFrontmatterDocument('SKILL.md', text);
+    const doc = parseFrontmatterDocument('SKILL.md', readFixtureText(text));
     expect(doc).toBeDefined();
     expect(doc?.value).toEqual({ name: 'skill-foo', version: 1 });
     const range = doc !== undefined ? rangeForPath(doc, ['version']) : undefined;
@@ -138,14 +139,16 @@ describe('Frontmatter document — position fidelity', () => {
   });
 
   it('returns undefined when the file has no leading frontmatter block', () => {
-    expect(parseFrontmatterDocument('SKILL.md', '# No frontmatter here\n')).toBeUndefined();
+    expect(
+      parseFrontmatterDocument('SKILL.md', readFixtureText('# No frontmatter here\n')),
+    ).toBeUndefined();
   });
 
   it('does not mistake a "---" thematic break in the body for frontmatter', () => {
     // No leading "---" at the very start of the file — FRONTMATTER_RE has no `m` flag, so a
     // mid-document "---" is never treated as a frontmatter fence.
     const body = '# Title\n\n---\n\nSome content.\n';
-    expect(parseFrontmatterDocument('SKILL.md', body)).toBeUndefined();
+    expect(parseFrontmatterDocument('SKILL.md', readFixtureText(body))).toBeUndefined();
   });
 
   it('computes yamlOffset correctly for an empty frontmatter block (regression)', () => {
@@ -164,7 +167,7 @@ describe('Frontmatter document — position fidelity', () => {
     // the regex engine's own `d`-flag `.indices` array gives the correct value regardless of
     // whether the captured group is empty.
     const text = '---\n\n---\n';
-    const doc = parseFrontmatterDocument('SKILL.md', text);
+    const doc = parseFrontmatterDocument('SKILL.md', readFixtureText(text));
     expect(doc).toBeDefined();
     expect(doc?.yamlText).toBe('');
     expect(doc?.yamlOffset).toBe(4);

@@ -64,12 +64,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .nx/cache
-          key: nx-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'nx.json', 'tsconfig.base.json', 'eslint.config.mjs', '.prettierrc.json', 'vitest.config.ts', 'packages/*/tsconfig.json', 'packages/*/vitest.config.ts', 'packages/*/src/**') }}
+          key: nx-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'nx.json', '.github/with-main-core.mjs', 'tsconfig.base.json', 'eslint.config.mjs', '.prettierrc.json', 'vitest.config.ts', 'packages/*/tsconfig.json', 'packages/*/vitest.config.ts', 'packages/*/src/**') }}
           restore-keys: |
             nx-${{ runner.os }}-
 
+      - name: Fetch origin/main for compiled parity tests
+        run: git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+
       # Single validation gate. `check` fans out to:
-      #   - check:packages → `nx run-many --target=check` (dependency-aware, cached):
+      #   - check:packages → `nx run-many --target=check`:
       #       per package: check:typecheck (tsc --build, outputs dist), check:lint-ts
       #       (incl. cross-target-import isolation per spec §3.4, §12.4, §13; depends on
       #       ^check:typecheck so cross-package types resolve), core's check:api-report
@@ -83,7 +86,7 @@ jobs:
       # failure instead of the local skip-with-reason behavior (anti-regression-to-skip guard —
       # see packages/core/src/test-support/template-repo.ts).
       - name: Check (typecheck, lint, api-report, test, knip, syncpack, format)
-        run: pnpm run check
+        run: env -u CODEX_HOME pnpm run check
         env:
           AIPM_TEMPLATE_REPO: ${{ github.workspace }}/.template-repo
           AIPM_REQUIRE_TEMPLATE: '1'
@@ -118,7 +121,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .nx/cache
-          key: nx-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'nx.json', 'tsconfig.base.json', 'eslint.config.mjs', '.prettierrc.json', 'vitest.config.ts', 'packages/*/tsconfig.json', 'packages/*/vitest.config.ts', 'packages/*/src/**') }}
+          key: nx-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'nx.json', '.github/with-main-core.mjs', 'tsconfig.base.json', 'eslint.config.mjs', '.prettierrc.json', 'vitest.config.ts', 'packages/*/tsconfig.json', 'packages/*/vitest.config.ts', 'packages/*/src/**') }}
           restore-keys: |
             nx-${{ runner.os }}-
 

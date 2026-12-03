@@ -336,8 +336,13 @@ Invoked by `aipm validate` (or as a subphase of `aipm build`). Inspects on-disk 
 ### 5.4 Phase invariants
 
 - Author produces inputs; Build produces outputs; Validate inspects both.
-- `aipm build` always runs `aipm validate` before returning success in CI; locally it emits warnings and continues.
-- No phase calls another's internals; they communicate through on-disk state.
+- `build()` returns the per-plugin results array and skips freshness checks during post-build validation. `buildWithOutcome()` runs the same build and then runs standalone validation, including freshness and the published-surface boundary. With `failFast` enabled, the build phase rejects with the same unmodified error as `build()`. With `failFast` disabled, a read failure that interrupts the build returns the completed plugin results and observed I/O findings. Standalone validation read failures are hard findings. Findings are available only in a returned outcome.
+- The CLI calls `build()` and then `validate()` with the published-surface boundary check disabled. Fatal errors go to stderr, and hard validation findings go to stdout with exit status 1. Artifact drift is hard in CI and soft locally. Standalone validation also checks the published-surface boundary.
+- `buildWithOutcome()` passes an invocation-specific repository reader through discovery, generation, and validation. Its scope covers paths aipm itself reads or selects, including plugin sources, bundle copy sources, manifests, registries, ownership sidecars, root artifacts, and the top-level config entries (`aipm.config.ts`, `aipm.repo.ts`, and `aipm.workspace.ts`).
+- When filesystem operations succeed, `buildWithOutcome()` emits the same artifact bytes as `build()` and returns the ordinary findings from `validate()`. The repository reader uses the same native filesystem operations for regular files, directories, and symlinks to them. Read exceptions produce hard `freshness-io` findings. Presence checks and missing optional inputs retain their usual results. Discovery records an I/O failure when a stat lookup explains a negative presence result. The normalizer supplies target findings and performs bundle generation through its synchronous filesystem operations. Other findings after a read failure are best effort.
+- The reader records a finding for the path passed to the failing operation and deduplicates by path and error code. Filesystem findings have no `plugin` field. A failure at a shared parent path is reported there. Failed child operations are reported at their own lookup paths. Each `freshness-io` finding sets `validation.passed` to false in a returned outcome.
+- FIFOs, device files, and entries on procfs, sysfs, cgroup, and other virtual filesystems are outside these guarantees. This includes special entries reached through symlinks, the top-level config entry, or a `.gitignore` file Git reads. With such inputs `buildWithOutcome()` may hang, throw, or return with `validation.passed` set to true.
+- The repository reader brands file contents, listings, presence checks, and stats. Consumer signatures require those results for raw repository data. ESLint restricts direct filesystem reads and brand assertions. Parsed documents and generated artifacts are ordinary internal values. The reader checks for top-level config entries. Aipm checks the resolved default export of any present config. Both build APIs and standalone validation use `jiti.import(configPath)`. Jiti owns module resolution and evaluation, including directory entries, native loading, transpilation, the cache, imported modules, and any `tsconfig.json` it reads. The config schemas produce branded values for downstream use. Config load and schema failures produce hard findings, including during skill classification. The reader's scope excludes filesystem operations performed by config code and reads by programs aipm invokes, such as Git reading `.gitignore`. `buildWithOutcome()` assumes source inputs stay unchanged by other processes during the call.
 
 ---
 
@@ -446,6 +451,7 @@ export function defineConfig(config: AipmConfigInput): AipmConfig;
 // Operations
 export function init(dir: string, opts?: InitOptions): Promise<InitOutcome>;
 export function build(path: string, opts?: BuildOptions): Promise<BuildResult[]>;
+export function buildWithOutcome(path: string, opts?: BuildOptions): Promise<BuildOutcome>;
 export function validate(path: string, opts?: ValidateOptions): Promise<ValidationResult>;
 export function scaffold(name: string, opts: ScaffoldOptions): Promise<void>;
 export function migrate(path: string, opts?: MigrateOptions): Promise<MigrateResult>;
@@ -462,6 +468,20 @@ export type TargetId =
   | 'kiro'
   | 'open-plugins' // vendor-neutral Open Plugins standard (open-plugins.com); see open-plugins-target.md
   | 'vercel';
+
+export interface BuildOutcome {
+  results: BuildResult[];
+  validation: {
+    findings: (Finding | BuildFreshnessIoFinding)[];
+    passed: boolean;
+  };
+}
+
+export interface BuildFreshnessIoFinding {
+  severity: 'hard';
+  code: 'freshness-io';
+  message: string;
+}
 
 export interface BuildResult {
   plugin: string; // plugin name
@@ -570,16 +590,16 @@ export interface InitOutcome {
 
 **Subcommands.**
 
-| Subcommand                          | Wraps                                  |
-| ----------------------------------- | -------------------------------------- |
-| `aipm init [dir]`                   | `core.init(dir)` — default cwd         |
-| `aipm build [path]`                 | `core.build(path)` — default cwd       |
-| `aipm validate [path]`              | `core.validate(path)`                  |
-| `aipm scaffold <name>`              | `core.scaffold(name)`                  |
-| `aipm migrate [path]`               | `core.migrate(path)` — no-op in v0.1.0 |
-| `aipm check-support <plugin>`       | `core.checkSupport(pluginDir)`         |
-| `aipm add-target <plugin> <target>` | `core.addTarget(pluginDir, target)`    |
-| `aipm list-targets`                 | `core.listTargets()`                   |
+| Subcommand                          | Wraps                                     |
+| ----------------------------------- | ----------------------------------------- |
+| `aipm init [dir]`                   | `core.init(dir)` — default cwd            |
+| `aipm build [path]`                 | Build and report validation — default cwd |
+| `aipm validate [path]`              | `core.validate(path)`                     |
+| `aipm scaffold <name>`              | `core.scaffold(name)`                     |
+| `aipm migrate [path]`               | `core.migrate(path)` — no-op in v0.1.0    |
+| `aipm check-support <plugin>`       | `core.checkSupport(pluginDir)`            |
+| `aipm add-target <plugin> <target>` | `core.addTarget(pluginDir, target)`       |
+| `aipm list-targets`                 | `core.listTargets()`                      |
 
 **Naming convention.** CLI subcommand names are kebab-case; `core` exports are camelCase. The CLI handles the mapping at its argv boundary; downstream consumers never see the hyphenated form.
 

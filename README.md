@@ -31,6 +31,26 @@ Then ask your agent to _"add AI plugin marketplace support to this repo"_ and th
 | [`@ai-plugin-marketplace/core`](./packages/core) | Build pipeline, validation, scaffolding. Programmatic API. |
 | [`@ai-plugin-marketplace/cli`](./packages/cli)   | `aipm` binary. Thin wrapper around `core`.                 |
 
+For programmatic builds that need both per-plugin results and standalone validation findings, use
+`buildWithOutcome()`. Failed repository reads observed by aipm produce hard `freshness-io`
+findings that name the reader’s lookup path, omit the `plugin` field, and set
+`validation.passed` to false. When `failFast` is disabled, a read failure that interrupts
+the build returns those findings with the completed plugin results. With `failFast: true`,
+`buildWithOutcome()` propagates the build error unchanged whenever `build()` rejects.
+Findings are available only in a returned outcome. Once the build succeeds, a failure in standalone validation
+returns the completed results with a hard `freshness-io` finding naming the path. Output
+write failures during the build reject it. Aipm checks the top-level
+config entries and validates their resolved default exports. Jiti handles module resolution and
+evaluation with its existing settings, including reads of imported modules and `tsconfig.json`.
+Discovery preserves the native presence decision. If that decision is absence and a lookup
+fails because access is denied, the reader records a hard finding at the lookup path.
+Repeated failures at the same path and error code produce one finding.
+
+Build and validation use the normalizer's target rules. Open Plugins requires a root
+`plugin.json`. Kiro accepts a legacy `POWER.md` and reports the migration advisory in the outcome.
+See [core operations](./packages/core/README.md#operations) for parity, the scope of the reader, and
+the lint rules.
+
 Plugin authors depend only on `@ai-plugin-marketplace/cli`. The consumer flow:
 
 ```sh

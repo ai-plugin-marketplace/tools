@@ -18,15 +18,15 @@
  * @see docs/specs/lint-engine.md §3.2, L-D13
  */
 
-import { rangeForPath } from '../document.js';
+import { getRepositoryDocument, rangeForPath } from '../document.js';
 import { classifyRepoSkills } from '../skill-classification.js';
-import type { Diagnostic, Rule, RuleContext } from '../types.js';
+import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
 import { docsUrlFor } from './docs-url.js';
 
 const UNPUBLISHED_INSTALLABLE_ID = 'correctness/unpublished-skill-installable';
 const PUBLISHED_INTERNAL_ID = 'correctness/published-skill-internal';
 
-export const unpublishedSkillInstallableRule: Rule = {
+export const unpublishedSkillInstallableRule = {
   meta: {
     id: UNPUBLISHED_INSTALLABLE_ID,
     category: 'correctness',
@@ -36,12 +36,13 @@ export const unpublishedSkillInstallableRule: Rule = {
     // "Published" is defined by the aipm plugins root — meaningless without an aipm repo layout.
     appliesTo: ['aipm-repo'],
   },
-  async check(ctx: RuleContext): Promise<Diagnostic[]> {
-    const skills = await classifyRepoSkills(ctx);
+  async check(ctx: InternalRuleContext): Promise<Diagnostic[]> {
+    const skills = await classifyRepoSkills(ctx.repoRoot, ctx.distDir, ctx.fs, ctx.scannedFiles);
     if (skills === undefined) return [];
 
     const diagnostics: Diagnostic[] = [];
-    for (const skill of skills) {
+    for (const result of skills) {
+      const skill = result;
       if (skill.skillClass !== 'unpublished' || skill.markedInternal) continue;
       diagnostics.push({
         ruleId: UNPUBLISHED_INSTALLABLE_ID,
@@ -56,9 +57,9 @@ export const unpublishedSkillInstallableRule: Rule = {
     }
     return diagnostics;
   },
-};
+} satisfies InternalRule;
 
-export const publishedSkillInternalRule: Rule = {
+export const publishedSkillInternalRule = {
   meta: {
     id: PUBLISHED_INTERNAL_ID,
     category: 'correctness',
@@ -67,14 +68,15 @@ export const publishedSkillInternalRule: Rule = {
       'No published skill is marked `metadata.internal: true`, which would hide it from the users it is published for.',
     appliesTo: ['aipm-repo'],
   },
-  async check(ctx: RuleContext): Promise<Diagnostic[]> {
-    const skills = await classifyRepoSkills(ctx);
+  async check(ctx: InternalRuleContext): Promise<Diagnostic[]> {
+    const skills = await classifyRepoSkills(ctx.repoRoot, ctx.distDir, ctx.fs, ctx.scannedFiles);
     if (skills === undefined) return [];
 
     const diagnostics: Diagnostic[] = [];
-    for (const skill of skills) {
+    for (const result of skills) {
+      const skill = result;
       if (skill.skillClass !== 'published' || !skill.markedInternal) continue;
-      const doc = ctx.getDocument(skill.absPath);
+      const doc = getRepositoryDocument(ctx.fs, skill.absPath, ctx.scannedFiles);
       const range = doc !== undefined ? rangeForPath(doc, ['metadata', 'internal']) : undefined;
       diagnostics.push({
         ruleId: PUBLISHED_INTERNAL_ID,
@@ -89,4 +91,4 @@ export const publishedSkillInternalRule: Rule = {
     }
     return diagnostics;
   },
-};
+} satisfies InternalRule;

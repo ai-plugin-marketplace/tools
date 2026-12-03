@@ -13,12 +13,9 @@
 
 import * as path from 'node:path';
 
-import {
-  createConfigCache,
-  loadPluginConfig,
-  loadWorkspaceConfig,
-} from '../pipeline/load-config.js';
+import { loadPluginConfig, loadWorkspaceConfig } from '../pipeline/load-config.js';
 import { discoverPlugins } from '../pipeline/discover.js';
+import { createValidationReader } from '../pipeline/repository-fs.js';
 import { createRuleContext } from './context.js';
 import {
   PER_PLUGIN_RULES,
@@ -41,9 +38,10 @@ import type { Diagnostic, LintOptions, LintResult } from './types.js';
  */
 export async function lint(targetPath: string, options?: LintOptions): Promise<LintResult> {
   const ci = options?.ci ?? false;
-  const { repoRoot, distDir, pluginDirs } = await discoverPlugins(targetPath);
-  const workspace = await loadWorkspaceConfig(repoRoot);
-  const configCache = createConfigCache();
+  const fs = createValidationReader();
+  const discovery = await discoverPlugins(targetPath, fs);
+  const { repoRoot, distDir, pluginDirs } = discovery;
+  const workspace = await loadWorkspaceConfig(repoRoot, fs);
   // Registry generation opted in (aipm.workspace.ts present) — mirrors `runValidate`'s
   // `generatesRegistries`. When true, marketplace-registration is skipped below in favor of the
   // registry-freshness rule, which is what actually enforces registry correctness in that mode
@@ -63,16 +61,16 @@ export async function lint(targetPath: string, options?: LintOptions): Promise<L
       distDir,
       envelope: [],
       allPluginDirs: pluginDirs,
-      workspace,
+      workspaceConfig: workspace,
+      fs,
       ci,
-      configCache,
       scannedFiles,
     });
     diagnostics.push(...(await envelopeShapeRule.check(shapeCtx)));
 
-    let envelope;
+    let config;
     try {
-      envelope = (await loadPluginConfig(pluginDir, configCache)).targets;
+      config = await loadPluginConfig(pluginDir, fs);
     } catch {
       // Unusable envelope: envelopeShapeRule ran first against this same pluginDir and has
       // already reported why (missing/unimportable/schema-violating aipm.config.ts), so this
@@ -80,15 +78,17 @@ export async function lint(targetPath: string, options?: LintOptions): Promise<L
       continue;
     }
 
+    const envelope = config.targets;
     const ctx = createRuleContext({
       pluginDir,
       repoRoot,
       distDir,
       envelope,
+      config,
       allPluginDirs: pluginDirs,
-      workspace,
+      workspaceConfig: workspace,
+      fs,
       ci,
-      configCache,
       scannedFiles,
     });
 
@@ -125,9 +125,10 @@ export async function lint(targetPath: string, options?: LintOptions): Promise<L
     distDir,
     envelope: [],
     allPluginDirs: pluginDirs,
-    workspace,
+    registryDiscovery: discovery,
+    workspaceConfig: workspace,
+    fs,
     ci,
-    configCache,
     scannedFiles,
   });
   for (const rule of REPO_SCOPED_RULES) {

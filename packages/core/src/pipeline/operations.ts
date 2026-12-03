@@ -15,25 +15,26 @@ import * as path from 'node:path';
 import { runBuild } from './build.js';
 import { runInit } from './init.js';
 import { loadRepoConfig } from './load-config.js';
+import { createValidationReader } from './repository-fs.js';
 import { runRefreshScaffold } from './scaffold-refresh.js';
 import { runScaffold, runAddTarget, runCheckSupport } from './scaffold.js';
-import { TARGET_IDS } from './types.js';
 import { runValidate } from './validate.js';
-import type {
-  AddTargetOutcome,
-  BuildOptions,
-  BuildResult,
-  InitOptions,
-  InitOutcome,
-  MigrateOptions,
-  MigrateResult,
-  RefreshOptions,
-  RefreshOutcome,
-  ScaffoldOptions,
-  SupportReport,
-  TargetId,
-  ValidateOptions,
-  ValidationResult,
+import {
+  TARGET_IDS,
+  type AddTargetOutcome,
+  type BuildOptions,
+  type BuildResult,
+  type InitOptions,
+  type InitOutcome,
+  type MigrateOptions,
+  type MigrateResult,
+  type RefreshOptions,
+  type RefreshOutcome,
+  type ScaffoldOptions,
+  type SupportReport,
+  type TargetId,
+  type ValidateOptions,
+  type ValidationResult,
 } from './types.js';
 
 /** True when running in a CI environment. Freshness findings are hard in CI, soft locally (§10.2). */
@@ -42,9 +43,9 @@ function isCi(): boolean {
 }
 
 /**
- * Build a single plugin or every plugin under a repo root. `path` may be a plugin directory
- * (contains `aipm.config.ts`) or a repo root (contains `plugins/`); the orchestrator detects
- * which and returns a length-1 array for single-plugin input. See §5.2, §8.1.
+ * Build a single plugin or every plugin under a repo root. Returns an array with one result per
+ * built plugin. Post-build validation skips freshness checks and the published-surface boundary.
+ * Use {@link @ai-plugin-marketplace/core#buildWithOutcome} to receive validation findings alongside the results.
  *
  * @public
  */
@@ -104,7 +105,7 @@ export function refreshScaffold(
  */
 export async function scaffold(name: string, opts: ScaffoldOptions = {}): Promise<void> {
   const cwd = process.cwd();
-  const repoConfig = await loadRepoConfig(cwd);
+  const repoConfig = await loadRepoConfig(cwd, createValidationReader());
   const pluginsDir = path.join(cwd, repoConfig.pluginsRoot);
   return runScaffold(name, pluginsDir, opts);
 }

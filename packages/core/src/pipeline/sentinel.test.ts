@@ -15,6 +15,7 @@
  * @see docs/specs/architecture.md §10.5 (freshness check — consumer of detect/strip/normalize)
  */
 
+import { readFixtureText } from '../test-support/repository-text.js';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -23,6 +24,7 @@ import {
   applyJsonSentinel,
   applyJsonSentinelToHooks,
   hasSentinel,
+  parseRepositorySentinel,
   isToolkitSentinelFor,
   readSentinelSource,
   readSentinelVersion,
@@ -67,7 +69,14 @@ describe('applyInlineSentinel', () => {
   });
 
   it('round-trips the version: readSentinelVersion(apply(content)) === version (§4.3.1)', () => {
-    expect(readSentinelVersion(applyInlineSentinel('x', SOURCE, VERSION), 'inline')).toBe(VERSION);
+    expect(
+      readSentinelVersion(
+        parseRepositorySentinel(
+          readFixtureText(applyInlineSentinel('x', SOURCE, VERSION)),
+          'inline',
+        ),
+      ),
+    ).toBe(VERSION);
   });
 
   it('hasSentinel detects an applied inline sentinel', () => {
@@ -99,7 +108,9 @@ describe('applyInlineSentinel', () => {
       '# Edit the source file listed in the sentinel and run `aipm build`.\n' +
       '# source: hooks/claude.yaml\n';
     expect(readSentinelSource(legacy + 'body\n', 'inline')).toBe(SOURCE);
-    expect(readSentinelVersion(legacy + 'body\n', 'inline')).toBeUndefined();
+    expect(
+      readSentinelVersion(parseRepositorySentinel(readFixtureText(legacy + 'body\n'), 'inline')),
+    ).toBeUndefined();
     expect(stripSentinel(legacy + 'body\n', 'inline')).toBe('body\n');
   });
 });
@@ -114,7 +125,9 @@ describe('inline negative / passthrough cases', () => {
   });
 
   it('readSentinelVersion is undefined for content with no sentinel', () => {
-    expect(readSentinelVersion('just some text\n', 'inline')).toBeUndefined();
+    expect(
+      readSentinelVersion(parseRepositorySentinel(readFixtureText('just some text\n'), 'inline')),
+    ).toBeUndefined();
   });
 
   it('stripSentinel returns content unchanged when no sentinel is present', () => {
@@ -165,7 +178,11 @@ describe('sidecarContent', () => {
   });
 
   it('readSentinelVersion round-trips the version (§4.3.1)', () => {
-    expect(readSentinelVersion(sidecarContent(SOURCE, VERSION), 'sidecar')).toBe(VERSION);
+    expect(
+      readSentinelVersion(
+        parseRepositorySentinel(readFixtureText(sidecarContent(SOURCE, VERSION)), 'sidecar'),
+      ),
+    ).toBe(VERSION);
   });
 
   it('stripSentinel yields an empty body (sidecar is wholly sentinel)', () => {
@@ -242,9 +259,14 @@ describe('applyJsonSentinel', () => {
   });
 
   it('round-trips the version via readSentinelVersion (§4.3.1)', () => {
-    expect(readSentinelVersion(applyJsonSentinel({ a: 1 }, SOURCE, VERSION), 'json-field')).toBe(
-      VERSION,
-    );
+    expect(
+      readSentinelVersion(
+        parseRepositorySentinel(
+          readFixtureText(applyJsonSentinel({ a: 1 }, SOURCE, VERSION)),
+          'json-field',
+        ),
+      ),
+    ).toBe(VERSION);
   });
 
   it('hasSentinel detects an applied JSON sentinel', () => {
@@ -293,13 +315,19 @@ describe('JSON negative / malformed cases', () => {
   });
 
   it('readSentinelVersion is undefined for valid JSON without _generated', () => {
-    expect(readSentinelVersion('{"name":"x"}', 'json-field')).toBeUndefined();
+    expect(
+      readSentinelVersion(parseRepositorySentinel(readFixtureText('{"name":"x"}'), 'json-field')),
+    ).toBeUndefined();
   });
 
   it('handles malformed JSON gracefully (no throw)', () => {
     expect(hasSentinel('{not valid json', 'json-field')).toBe(false);
     expect(readSentinelSource('{not valid json', 'json-field')).toBeUndefined();
-    expect(readSentinelVersion('{not valid json', 'json-field')).toBeUndefined();
+    expect(
+      readSentinelVersion(
+        parseRepositorySentinel(readFixtureText('{not valid json'), 'json-field'),
+      ),
+    ).toBeUndefined();
     expect(stripSentinel('{not valid json', 'json-field')).toBe('{not valid json');
   });
 
@@ -315,12 +343,24 @@ describe('JSON negative / malformed cases', () => {
   it('reads source but not version from a legacy _generated field without version', () => {
     const legacy = '{"_generated":{"by":"x","source":"hooks/claude.yaml"}}';
     expect(readSentinelSource(legacy, 'json-field')).toBe(SOURCE);
-    expect(readSentinelVersion(legacy, 'json-field')).toBeUndefined();
+    expect(
+      readSentinelVersion(parseRepositorySentinel(readFixtureText(legacy), 'json-field')),
+    ).toBeUndefined();
+  });
+
+  it('reads a JSON version when the source field is missing', () => {
+    const text = readFixtureText('{"_generated":{"by":"x","version":"0.1.0"}}');
+    expect(readSentinelVersion(parseRepositorySentinel(text, 'json-field'))).toBe('0.1.0');
   });
 
   it('ignores a non-string version field', () => {
     expect(
-      readSentinelVersion('{"_generated":{"by":"x","source":"s","version":7}}', 'json-field'),
+      readSentinelVersion(
+        parseRepositorySentinel(
+          readFixtureText('{"_generated":{"by":"x","source":"s","version":7}}'),
+          'json-field',
+        ),
+      ),
     ).toBeUndefined();
   });
 
@@ -441,31 +481,49 @@ describe('isToolkitSentinelFor', () => {
   const SOURCES = ['hooks/claude.yaml', 'hooks/claude.yml'];
 
   it("accepts this toolkit's sidecar and JSON markers for a listed source", () => {
-    expect(isToolkitSentinelFor(sidecarContent(SOURCE, '0.11.0'), 'sidecar', SOURCES)).toBe(true);
+    expect(
+      isToolkitSentinelFor(
+        parseRepositorySentinel(readFixtureText(sidecarContent(SOURCE, '0.11.0')), 'sidecar'),
+        SOURCES,
+      ),
+    ).toBe(true);
     const json = applyJsonSentinel({ hooks: {} }, SOURCE, '0.11.0');
-    expect(isToolkitSentinelFor(json, 'json-field', SOURCES)).toBe(true);
+    expect(
+      isToolkitSentinelFor(parseRepositorySentinel(readFixtureText(json), 'json-field'), SOURCES),
+    ).toBe(true);
   });
 
   it('rejects a JSON marker whose generator is another tool', () => {
     const json = JSON.stringify({ _generated: { by: 'other-tool', source: SOURCE }, hooks: {} });
     expect(hasSentinel(json, 'json-field')).toBe(true);
-    expect(isToolkitSentinelFor(json, 'json-field', SOURCES)).toBe(false);
+    expect(
+      isToolkitSentinelFor(parseRepositorySentinel(readFixtureText(json), 'json-field'), SOURCES),
+    ).toBe(false);
   });
 
   it('rejects a toolkit marker for a source that is not listed', () => {
     const json = applyJsonSentinel({ hooks: {} }, 'hooks/other.yaml', '0.11.0');
-    expect(isToolkitSentinelFor(json, 'json-field', SOURCES)).toBe(false);
+    expect(
+      isToolkitSentinelFor(parseRepositorySentinel(readFixtureText(json), 'json-field'), SOURCES),
+    ).toBe(false);
   });
 
   it('accepts a sidecar whose line endings are CRLF', () => {
     const crlf = sidecarContent(SOURCE, '0.11.0').replace(/\n/g, '\r\n');
-    expect(isToolkitSentinelFor(crlf, 'sidecar', SOURCES)).toBe(true);
-    expect(readSentinelVersion(crlf, 'sidecar')).toBe('0.11.0');
+    expect(
+      isToolkitSentinelFor(parseRepositorySentinel(readFixtureText(crlf), 'sidecar'), SOURCES),
+    ).toBe(true);
+    expect(readSentinelVersion(parseRepositorySentinel(readFixtureText(crlf), 'sidecar'))).toBe(
+      '0.11.0',
+    );
   });
 
   it('rejects a sidecar that is not a toolkit sentinel block', () => {
-    expect(isToolkitSentinelFor('# generated by unrelated tooling\n', 'sidecar', SOURCES)).toBe(
-      false,
-    );
+    expect(
+      isToolkitSentinelFor(
+        parseRepositorySentinel(readFixtureText('# generated by unrelated tooling\n'), 'sidecar'),
+        SOURCES,
+      ),
+    ).toBe(false);
   });
 });

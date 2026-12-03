@@ -16,6 +16,14 @@
 
 import * as jsonc from 'jsonc-parser';
 import { parseDocument as parseYamlDocument, type Document as YamlCstDocument } from 'yaml';
+import {
+  requireRepositoryReader,
+  repositoryInvocation,
+  repositoryText,
+  type InvocationRepositoryFs,
+  type RepositoryText,
+} from '../pipeline/repository-fs.js';
+import { rethrowRepositoryInternalError } from '../pipeline/repository-input.js';
 import type { Position, Range } from './types.js';
 
 /**
@@ -95,6 +103,55 @@ export interface FrontmatterDocument {
  */
 export type Document = JsonDocument | YamlDocument | FrontmatterDocument;
 
+interface DocumentRead {
+  readonly document: Document | undefined;
+  readonly read: boolean;
+  readonly source?: RepositoryText;
+}
+
+const repositoryDocuments = new WeakMap<object, Map<string, DocumentRead>>();
+
+export function getRepositoryDocument(
+  fs: InvocationRepositoryFs,
+  absPath: string,
+  scannedFiles?: Set<string>,
+): Document | undefined {
+  return getRepositoryDocumentRead(fs, absPath, scannedFiles).document;
+}
+
+export function getRepositoryDocumentRead(
+  fs: InvocationRepositoryFs,
+  absPath: string,
+  scannedFiles?: Set<string>,
+): DocumentRead {
+  requireRepositoryReader(fs);
+  const invocation = repositoryInvocation(fs);
+  let cache = repositoryDocuments.get(invocation);
+  if (cache === undefined) {
+    cache = new Map();
+    repositoryDocuments.set(invocation, cache);
+  }
+  let result = cache.get(absPath);
+  if (result === undefined) {
+    let read = false;
+    let document: Document | undefined;
+    let source: RepositoryText | undefined;
+    try {
+      const text = fs.readFileSync(absPath, 'utf-8');
+      read = true;
+      document = parseDocument(absPath, text);
+      if (document !== undefined) source = text;
+    } catch (error) {
+      rethrowRepositoryInternalError(error);
+      // Unreadable files and documents the parser cannot load have no position data.
+    }
+    result = { document, read, ...(source === undefined ? {} : { source }) };
+    cache.set(absPath, result);
+  }
+  if (result.read) scannedFiles?.add(absPath);
+  return result;
+}
+
 /**
  * Convert a 0-indexed character offset into a 1-indexed {@link Position} within `text`.
  * Counts UTF-16 code units (matching how JS string indices and `jsonc-parser`/`yaml` offsets
@@ -116,7 +173,8 @@ export function offsetToPosition(text: string, offset: number): Position {
 }
 
 /** Parse a JSON file into a position-tracked {@link JsonDocument}. */
-export function parseJsonDocument(path: string, text: string): JsonDocument {
+export function parseJsonDocument(path: string, contents: RepositoryText): JsonDocument {
+  const text = repositoryText(contents);
   const errors: jsonc.ParseError[] = [];
   const tree = jsonc.parseTree(text, errors, {
     allowTrailingComma: false,
@@ -124,7 +182,7 @@ export function parseJsonDocument(path: string, text: string): JsonDocument {
   });
   let doc: JsonDocument;
   try {
-    doc = { format: 'json', path, text, value: JSON.parse(text) as unknown };
+    doc = { format: 'json', path, text, value: JSON.parse(text) };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     doc = { format: 'json', path, text, value: undefined, parseError: message };
@@ -134,7 +192,8 @@ export function parseJsonDocument(path: string, text: string): JsonDocument {
 }
 
 /** Parse a standalone YAML file into a position-tracked {@link YamlDocument}. */
-export function parseYamlDocumentFile(path: string, text: string): YamlDocument {
+export function parseYamlDocumentFile(path: string, contents: RepositoryText): YamlDocument {
+  const text = repositoryText(contents);
   const cstDoc = parseYamlDocument(text);
   let doc: YamlDocument;
   if (cstDoc.errors.length > 0) {
@@ -146,7 +205,7 @@ export function parseYamlDocumentFile(path: string, text: string): YamlDocument 
       parseError: cstDoc.errors[0]?.message ?? 'YAML parse error',
     };
   } else {
-    doc = { format: 'yaml', path, text, value: cstDoc.toJS() as unknown };
+    doc = { format: 'yaml', path, text, value: cstDoc.toJS() };
   }
   internalTrees.set(doc, cstDoc);
   return doc;
@@ -159,8 +218,9 @@ export function parseYamlDocumentFile(path: string, text: string): YamlDocument 
  */
 export function parseFrontmatterDocument(
   path: string,
-  text: string,
+  contents: RepositoryText,
 ): FrontmatterDocument | undefined {
+  const text = repositoryText(contents);
   const match = FRONTMATTER_RE.exec(text);
   if (!match) return undefined;
   const yamlText = match[1] ?? '';
@@ -188,7 +248,7 @@ export function parseFrontmatterDocument(
       text,
       yamlText,
       yamlOffset,
-      value: cstDoc.toJS() as unknown,
+      value: cstDoc.toJS(),
     };
   }
   internalTrees.set(doc, cstDoc);
@@ -196,7 +256,7 @@ export function parseFrontmatterDocument(
 }
 
 /** Load the appropriate document parser based on file extension. */
-export function parseDocument(path: string, text: string): Document | undefined {
+export function parseDocument(path: string, text: RepositoryText): Document | undefined {
   if (path.endsWith('.json')) return parseJsonDocument(path, text);
   if (path.endsWith('.yaml') || path.endsWith('.yml')) return parseYamlDocumentFile(path, text);
   if (path.endsWith('.md')) return parseFrontmatterDocument(path, text);
@@ -215,9 +275,8 @@ export function rangeForPath(
   const internal = internalTrees.get(doc);
 
   if (doc.format === 'json') {
-    if (internal === undefined) return undefined;
-    const tree = internal as jsonc.Node;
-    const node = jsonc.findNodeAtLocation(tree, [...issuePath]);
+    if (internal === undefined || 'getIn' in internal) return undefined;
+    const node = jsonc.findNodeAtLocation(internal, [...issuePath]);
     if (node === undefined) return undefined;
     return {
       start: offsetToPosition(doc.text, node.offset),
@@ -227,22 +286,28 @@ export function rangeForPath(
 
   // yaml / frontmatter: resolve against the CST document, then map the (yaml-text-relative)
   // offsets back onto the full file text.
-  if (internal === undefined) return undefined;
-  const cstDoc = internal as YamlCstDocument;
+  if (internal === undefined || !('getIn' in internal)) return undefined;
   let node: unknown;
   try {
-    node = cstDoc.getIn([...issuePath], true);
+    node = internal.getIn([...issuePath], true);
   } catch {
     return undefined;
   }
-  const range = (node as { range?: readonly number[] } | null)?.range;
-  if (range === undefined) return undefined;
+  if (
+    typeof node !== 'object' ||
+    node === null ||
+    !('range' in node) ||
+    !Array.isArray(node.range)
+  ) {
+    return undefined;
+  }
+  const range: unknown[] = node.range;
   const baseOffset = doc.format === 'frontmatter' ? doc.yamlOffset : 0;
   // yaml's Node#range is [start, valueEnd, end] — `end` (index 2) extends past the value to
   // include trailing whitespace/comments consumed while scanning; `valueEnd` (index 1) is the
   // exact end of the value itself, which is what callers expect a "tight" Range to mean here.
   const [startOffset, valueEndOffset] = range;
-  if (startOffset === undefined || valueEndOffset === undefined) return undefined;
+  if (typeof startOffset !== 'number' || typeof valueEndOffset !== 'number') return undefined;
   return {
     start: offsetToPosition(doc.text, baseOffset + startOffset),
     end: offsetToPosition(doc.text, baseOffset + valueEndOffset),

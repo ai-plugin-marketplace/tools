@@ -5,8 +5,8 @@
   "ignore": ["agent-plugins/**", "aipm.repo.ts", "aipm.workspace.ts"],
   "workspaces": {
     "packages/core": {
-      "entry": ["src/**/*.test.ts"],
-      "project": ["src/**/*.ts"]
+      "entry": ["src/**/*.test.ts", "type-tests/*.ts"],
+      "project": ["src/**/*.ts", "type-tests/*.ts"]
     },
     "packages/cli": {
       "entry": ["src/**/*.test.ts"],

@@ -17,10 +17,16 @@
  * `skills` are.
  */
 
-import * as fs from 'node:fs';
+import {
+  requireRepositoryReader,
+  repositoryDirent,
+  repositoryPresence,
+  repositoryListing,
+  type InvocationRepositoryFs,
+} from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
-import type { Diagnostic, Rule, RuleContext } from '../types.js';
-import { rangeForPath } from '../document.js';
+import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
+import { getRepositoryDocument, rangeForPath } from '../document.js';
 import { docsUrlFor } from './docs-url.js';
 
 const RULE_ID = 'correctness/broken-file-ref';
@@ -94,7 +100,8 @@ export function collectTopLevelRefs(
  * must not also be reported as a broken reference.
  * @see https://github.com/agentplugins/agent-plugins-spec/blob/v1.0.0/spec/1.0.0.md
  */
-export function candidateRelPaths(pluginDir: string): string[] {
+export function candidateRelPaths(pluginDir: string, fs: InvocationRepositoryFs): string[] {
+  requireRepositoryReader(fs);
   const rel: string[] = [
     '.claude-plugin/plugin.json',
     '.codex-plugin/plugin.json',
@@ -104,23 +111,25 @@ export function candidateRelPaths(pluginDir: string): string[] {
   ];
 
   const skillsDir = path.join(pluginDir, 'skills');
-  if (fs.existsSync(skillsDir)) {
-    for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
-      if (entry.isDirectory()) rel.push(`skills/${entry.name}/SKILL.md`);
+  if (repositoryPresence(fs.existsSync(skillsDir))) {
+    for (const entry of repositoryListing(fs.readdirSync(skillsDir, { withFileTypes: true }))) {
+      if (repositoryDirent(entry).directory)
+        rel.push(`skills/${repositoryDirent(entry).name}/SKILL.md`);
     }
   }
   for (const sub of ['agents', 'commands'] as const) {
     const dir = path.join(pluginDir, sub);
-    if (!fs.existsSync(dir)) continue;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith('.md')) rel.push(`${sub}/${entry.name}`);
+    if (!repositoryPresence(fs.existsSync(dir))) continue;
+    for (const entry of repositoryListing(fs.readdirSync(dir, { withFileTypes: true }))) {
+      if (repositoryDirent(entry).file && repositoryDirent(entry).name.endsWith('.md'))
+        rel.push(`${sub}/${repositoryDirent(entry).name}`);
     }
   }
 
   return rel;
 }
 
-export const brokenFileRefRule: Rule = {
+export const brokenFileRefRule: InternalRule = {
   meta: {
     id: RULE_ID,
     category: 'correctness',
@@ -129,13 +138,14 @@ export const brokenFileRefRule: Rule = {
     // Content-only (needs just the manifest/frontmatter file) — applies wherever one can appear.
     appliesTo: ['aipm-repo', 'claude-plugin', 'open-plugins', 'skills-dir', 'claude-user-config'],
   },
-  check(ctx: RuleContext): Diagnostic[] {
+  check(ctx: InternalRuleContext): Diagnostic[] {
+    const { fs } = ctx;
     const diagnostics: Diagnostic[] = [];
 
-    for (const rel of candidateRelPaths(ctx.pluginDir)) {
+    for (const rel of candidateRelPaths(ctx.pluginDir, fs)) {
       const absPath = path.join(ctx.pluginDir, rel);
-      if (!fs.existsSync(absPath)) continue;
-      const doc = ctx.getDocument(absPath);
+      if (!repositoryPresence(fs.existsSync(absPath))) continue;
+      const doc = getRepositoryDocument(ctx.fs, absPath, ctx.scannedFiles);
       if (doc?.value === undefined) continue;
 
       const refs: FoundRef[] = [];
@@ -143,7 +153,7 @@ export const brokenFileRefRule: Rule = {
 
       for (const { path: refPath, ref } of refs) {
         const target = path.join(ctx.pluginDir, ref.slice(2));
-        if (fs.existsSync(target)) continue;
+        if (repositoryPresence(fs.existsSync(target))) continue;
         const range = rangeForPath(doc, refPath);
         const diagnostic: Diagnostic = {
           ruleId: RULE_ID,

@@ -1,3 +1,4 @@
+import { readFixtureText } from '../test-support/repository-text.js';
 /**
  * Tests for the scaffolding + compatibility-assist pipeline orchestrators.
  *
@@ -119,7 +120,7 @@ describe('validatePluginName', () => {
 describe('renderAipmConfig + parseDeclaredTargets', () => {
   it('round-trips a target set in canonical order', () => {
     const source = renderAipmConfig(['gemini', 'claude']);
-    expect(parseDeclaredTargets(source)).toStrictEqual(['claude', 'gemini']);
+    expect(parseDeclaredTargets(readFixtureText(source))).toStrictEqual(['claude', 'gemini']);
   });
 
   it('emits version 0.0.1 (INITIAL_PLUGIN_VERSION) and a defineConfig call', () => {
@@ -133,11 +134,11 @@ describe('renderAipmConfig + parseDeclaredTargets', () => {
   it('ignores unknown target IDs when parsing (negative)', () => {
     const source =
       "export default defineConfig({ version: '0.1.0', targets: ['claude', 'bogus'] });";
-    expect(parseDeclaredTargets(source)).toStrictEqual(['claude']);
+    expect(parseDeclaredTargets(readFixtureText(source))).toStrictEqual(['claude']);
   });
 
   it('throws when no targets array literal is present (negative)', () => {
-    expect(() => parseDeclaredTargets('export default {};')).toThrow(/targets/);
+    expect(() => parseDeclaredTargets(readFixtureText('export default {};'))).toThrow(/targets/);
   });
 });
 
@@ -180,7 +181,7 @@ describe('runScaffold', () => {
     const pluginsDir = path.join(tmpDir, 'plugins');
     await runScaffold('my-plugin', pluginsDir, {});
     const pluginDir = path.join(pluginsDir, 'my-plugin');
-    const declared = parseDeclaredTargets(read(pluginDir, 'aipm.config.ts'));
+    const declared = parseDeclaredTargets(readFixtureText(read(pluginDir, 'aipm.config.ts')));
     expect(declared).not.toContain('vercel');
     expect(declared).toStrictEqual([...DEFAULT_SCAFFOLD_TARGETS]);
     expect(fs.existsSync(path.join(pluginDir, 'skills', 'my-plugin', 'SKILL.md'))).toBe(false);
@@ -189,7 +190,7 @@ describe('runScaffold', () => {
   it('writes an aipm.config.ts declaring exactly the requested targets', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['claude', 'gemini'] });
     const pluginDir = path.join(tmpDir, 'my-plugin');
-    expect(parseDeclaredTargets(read(pluginDir, 'aipm.config.ts'))).toStrictEqual([
+    expect(parseDeclaredTargets(readFixtureText(read(pluginDir, 'aipm.config.ts')))).toStrictEqual([
       'claude',
       'gemini',
     ]);
@@ -521,7 +522,7 @@ describe('runAddTarget', () => {
       preserved: [],
     });
     expect(fs.existsSync(path.join(pluginDir, 'gemini-extension.json'))).toBe(true);
-    expect(parseDeclaredTargets(read(pluginDir, 'aipm.config.ts'))).toStrictEqual([
+    expect(parseDeclaredTargets(readFixtureText(read(pluginDir, 'aipm.config.ts')))).toStrictEqual([
       'claude',
       'gemini',
     ]);
@@ -572,7 +573,7 @@ describe('runAddTarget', () => {
     const pluginDir = buildFixture(['claude', 'gemini']);
     await runAddTarget(pluginDir, 'gemini');
     // Envelope unchanged (still claude + gemini), file now created.
-    expect(parseDeclaredTargets(read(pluginDir, 'aipm.config.ts'))).toStrictEqual([
+    expect(parseDeclaredTargets(readFixtureText(read(pluginDir, 'aipm.config.ts')))).toStrictEqual([
       'claude',
       'gemini',
     ]);
@@ -933,7 +934,7 @@ describe('every default-scaffolded target emits a build artifact (issue #94)', (
     // target that emits no build artifact — including one added without updating
     // `DEFAULT_SCAFFOLD_TARGETS`'s own definition.
     const declaredTargets = parseDeclaredTargets(
-      read(path.join(pluginsDir, 'my-plugin'), 'aipm.config.ts'),
+      readFixtureText(read(path.join(pluginsDir, 'my-plugin'), 'aipm.config.ts')),
     );
     expect(declaredTargets.length).toBeGreaterThan(0);
 

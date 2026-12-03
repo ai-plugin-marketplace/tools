@@ -95,6 +95,8 @@ describe('discoverPlugins — repo root, plugin-shaped but config-less (#91)', (
     ['kiro', 'POWER.md'],
     // Agent Plugins 1.0.0 §5.1: the portable manifest is the plugin root's `plugin.json`.
     ['open-plugins', 'plugin.json'],
+    // The pre-1.0 Open Plugins manifest still marks a plugin, so its missing config is reported.
+    ['legacy open-plugins', '.plugin/plugin.json'],
   ])(
     'discovers a config-less %s-shaped directory via its manifest marker',
     async (_target, rel) => {

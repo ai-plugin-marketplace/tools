@@ -74,13 +74,11 @@ export default defineConfig({
 
 Fill in the conventional locations inside the plugin folder — `skills/<name>/SKILL.md`, `commands/`, `agents/`, `hooks/`, MCP configuration, and each target's manifest. Where MCP configuration goes depends on the target:
 
-| Target                | MCP configuration                                                                                                                                           |
-| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Claude, Cursor, Codex | `.mcp.json`                                                                                                                                                 |
-| Open Plugins          | root `mcp.json` with `"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"` and a `type` on each server; the manifest is root `plugin.json` |
-| Kiro                  | root `mcp.json` in Kiro's shape, with no `$schema` and no per-server `type`                                                                                 |
-
-Because Kiro and Open Plugins need different shapes of the same root `mcp.json`, a plugin with MCP servers can't declare both targets yet; choose one of them for that plugin.
+| Target                | MCP configuration                                                                                                                                                                    |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Claude, Cursor, Codex | `.mcp.json`                                                                                                                                                                          |
+| Open Plugins, Kiro    | root `mcp.json` with `"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"` and a `type` on each server; both targets share it and the root `plugin.json` manifest   |
+| Kiro (legacy power)   | a plugin that still ships `POWER.md` instead of `plugin.json` keeps Kiro's older `mcp.json` shape (no `$schema`, no per-server `type`); new Kiro plugins use the shared format above |
 
 These keep their conventional names _inside_ the (relocated) plugin folder, so they read naturally to agents authoring them. See the [`template`](https://github.com/ai-plugin-marketplace/template) repo for a worked plugin.
 

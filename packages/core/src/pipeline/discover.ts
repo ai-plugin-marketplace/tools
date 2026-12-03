@@ -76,6 +76,9 @@ const PLUGIN_SHAPE_MANIFESTS = [
   'gemini-extension.json',
   'POWER.md',
   'plugin.json',
+  // Pre-1.0 Open Plugins manifest. It no longer satisfies validation, but a directory carrying
+  // only it is still a plugin missing its config, which validate and build must report.
+  '.plugin/plugin.json',
 ];
 
 /**

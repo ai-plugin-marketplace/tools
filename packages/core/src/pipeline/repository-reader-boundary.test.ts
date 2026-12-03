@@ -69,7 +69,7 @@ it('unwraps absent and present optional lookups through the repository reader', 
   }
 });
 
-it('wraps Git listings and discards the mkdir result', () => {
+it('wraps Git listings and discards the mkdir result', async () => {
   const repo = synthRegistryRepo([]);
   try {
     const { fs: reader } = observeRepositoryIo();
@@ -77,13 +77,13 @@ it('wraps Git listings and discards the mkdir result', () => {
     expect(callWithUnverifiedArguments(reader.mkdirSync, dir, { recursive: true })).toBeUndefined();
     expect(callWithUnverifiedArguments(reader.mkdirSync, dir, { recursive: true })).toBeUndefined();
 
-    const absent = reader.listGitFiles(path.join(dir, 'missing'), '*.md');
+    const absent = await reader.listGitFiles(path.join(dir, 'missing'), '*.md');
     expect(absent).toBeDefined();
     expect(repositoryOptional(absent)).toBeUndefined();
 
     execFileSync('git', ['init', '--quiet', repo.repoRoot]);
     fs.writeFileSync(path.join(dir, 'SKILL.md'), '# Demo');
-    const files = repositoryOptional(reader.listGitFiles(repo.repoRoot, '*.md'));
+    const files = repositoryOptional(await reader.listGitFiles(repo.repoRoot, '*.md'));
     expect(files && repositoryListing(files)).toEqual(['skills/demo/SKILL.md', '']);
   } finally {
     repo.cleanup();

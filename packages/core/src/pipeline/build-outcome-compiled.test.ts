@@ -946,6 +946,154 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     expect(outcome.validation).toStrictEqual(expected);
   });
 
+  it.skipIf(requiresPermissions).each(['separate', 'shared'])(
+    'reports denied plugin markers with %s parent directories',
+    async (parents) => {
+      if (mainCore === undefined) throw new Error(mainEntryHint);
+      repo = synthRegistryRepo([claude]);
+      const root = repo.repoRoot;
+      const plugin = path.join(root, 'plugins/demo');
+      const config = path.join(plugin, 'aipm.config.ts');
+      const manifest = path.join(plugin, '.claude-plugin/plugin.json');
+      const configDir = path.join(root, 'node_modules/config');
+      const manifestDir =
+        parents === 'separate' ? path.join(root, 'node_modules/manifests') : configDir;
+      const dirs = new Set([configDir, manifestDir]);
+      for (const dir of dirs) fs.mkdirSync(dir, { recursive: true });
+      fs.renameSync(config, path.join(configDir, 'aipm.config.ts'));
+      fs.renameSync(manifest, path.join(manifestDir, 'plugin.json'));
+      fs.symlinkSync(path.join(configDir, 'aipm.config.ts'), config);
+      fs.symlinkSync(path.join(manifestDir, 'plugin.json'), manifest);
+      for (const dir of dirs) fs.chmodSync(dir, 0);
+      try {
+        expect(() => fs.statSync(config)).toThrow(`EACCES: permission denied, stat '${config}'`);
+        expect(() => fs.statSync(manifest)).toThrow(
+          `EACCES: permission denied, stat '${manifest}'`,
+        );
+        const legacy = { build: { results: [] }, validation: { passed: true, findings: [] } };
+        expect(await publicBuildSnapshot(root, mainCore, false)).toStrictEqual(legacy);
+        const result = {
+          results: [],
+          validation: {
+            passed: false,
+            findings: [
+              {
+                severity: 'hard',
+                code: 'freshness-io',
+                message: `EACCES: permission denied, stat '${config}' ('${config}')`,
+              },
+              ...(parents === 'separate'
+                ? [
+                    {
+                      severity: 'hard',
+                      code: 'freshness-io',
+                      message: `EACCES: permission denied, stat '${manifest}' ('${manifest}')`,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        };
+        expect(await publicBuildSnapshot(root, core, true)).toStrictEqual({
+          ...legacy,
+          outcome: { result },
+          failFastOutcome: { result },
+        });
+      } finally {
+        for (const dir of dirs) fs.chmodSync(dir, 0o755);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'keeps ignored skills out of a Git listing with large stderr output',
+    async () => {
+      if (mainCore === undefined) throw new Error(mainEntryHint);
+      repo = synthRegistryRepo([]);
+      const root = repo.repoRoot;
+      await exec('git', ['init', '--quiet', root]);
+      fs.mkdirSync(path.join(root, 'plugins'));
+      fs.writeFileSync(path.join(root, '.gitignore'), 'notes/\n');
+      fs.mkdirSync(path.join(root, 'notes'));
+      fs.writeFileSync(
+        path.join(root, 'notes/SKILL.md'),
+        '---\nname: notes\ndescription: Notes\n---\n',
+      );
+
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin);
+      const warning = "warning: unable to access '.gitignore': Permission denied";
+      fs.writeFileSync(
+        path.join(bin, 'git'),
+        `#!/bin/sh
+PATH="$AIPM_TEST_GIT_PATH"
+if [ "$1" = ls-files ]; then
+  printf '%s\\n' "${warning}" >&2
+  head -c 68157440 /dev/zero >&2
+  printf '\\nwarning: could not open directory notes/\\n' >&2
+fi
+exec git "$@"
+`,
+        { mode: 0o755 },
+      );
+      const gitPath = process.env['PATH'] ?? '/usr/bin:/bin';
+      const env = {
+        ...process.env,
+        AIPM_TEST_GIT_PATH: gitPath,
+        PATH: bin + path.delimiter + gitPath,
+      };
+      const legacy = { validate: { result: { passed: true, findings: [] } } };
+      expect(await commandSnapshot(root, mainCore, 'validate', undefined, true, env)).toStrictEqual(
+        legacy,
+      );
+      expect(await commandSnapshot(root, core, 'validate', undefined, true, env)).toStrictEqual(
+        legacy,
+      );
+      expect(
+        await commandSnapshot(root, core, 'buildWithOutcome', undefined, true, env),
+      ).toStrictEqual({
+        build: { result: [] },
+        validate: {
+          result: {
+            passed: false,
+            findings: [
+              {
+                severity: 'hard',
+                code: 'freshness-io',
+                message: `${warning} ('${root}')`,
+              },
+            ],
+          },
+        },
+      });
+    },
+  );
+
+  it('reports a registry cleanup error when fail-fast is disabled', async () => {
+    if (mainCore === undefined) throw new Error(mainEntryHint);
+    repo = synthRegistryRepo([], { name: 'demo' });
+    const root = repo.repoRoot;
+    fs.mkdirSync(path.join(root, 'plugins'));
+    const orphan = path.join(root, '.claude-plugin/marketplace.json');
+    fs.mkdirSync(orphan, { recursive: true });
+    const message = `Path is a directory: rm returned EISDIR (is a directory) ${orphan}`;
+    const legacy = { build: { rejection: { code: 'ERR_FS_EISDIR', message } } };
+    expect(await commandSnapshot(root, mainCore, 'build')).toStrictEqual(legacy);
+    expect(await commandSnapshot(root, core, 'build')).toStrictEqual(legacy);
+    expect(await commandSnapshot(root, core, 'buildWithOutcome')).toStrictEqual(legacy);
+    expect(await commandSnapshot(root, core, 'buildWithOutcome', undefined, false)).toStrictEqual({
+      build: { result: [] },
+      validate: {
+        result: {
+          passed: false,
+          findings: [
+            { severity: 'hard', code: 'freshness-io', message: `${message} ('${orphan}')` },
+          ],
+        },
+      },
+    });
+  });
+
   it.skipIf(requiresPermissions)('reports a denied config lookup in a Git checkout', async () => {
     if (mainCore === undefined) throw new Error(mainEntryHint);
     repo = synthRegistryRepo([claude]);
@@ -1835,7 +1983,7 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
       expect(JSON.parse(output)).toStrictEqual({
         build: { result: results },
         validate: rejection,
-        failFast: readOnly ? outcome : rejection,
+        failFast: rejection,
         outcome,
       });
     },
@@ -4580,7 +4728,7 @@ it('records the generator version read during the artifact downgrade check', asy
 });
 
 it.each([{ operation: 'open' }, { operation: 'write' }])(
-  'rejects a Claude hooks sidecar $operation failure',
+  'rejects a Claude hooks sidecar $operation failure in fail-fast mode',
   async ({ operation }) => {
     repo = synthRegistryRepo([claude]);
     const output = await runProbe(
@@ -4609,7 +4757,7 @@ it.each([{ operation: 'open' }, { operation: 'write' }])(
     };
     syncBuiltinESMExports();
     try {
-      await buildWithOutcome(root);
+      await buildWithOutcome(root, { failFast: true });
       console.log(JSON.stringify({ resolved: true }));
     } catch (error) {
       const [message, ...findings] = error.message.split('\\n');

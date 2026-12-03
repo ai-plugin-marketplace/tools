@@ -24,9 +24,9 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  * native presence decision.
  *
  * Filesystem findings name the path passed to the reader and have no plugin field.
- * Repeated failures with the same path and error code produce one finding. When a native
- * operation reports a failure at a shared parent path, it is reported at that path.
- * A failed child operation is reported at the child path. Any hard finding sets
+ * Repeated failures with the same path and error code produce one finding. Discovery lookups
+ * blocked by the same directory produce one finding at the first lookup path. A failed operation
+ * on a parent directory is reported at that directory. Any hard finding sets
  * `validation.passed` to false in a returned outcome.
  *
  * The reader checks for the top-level config entries (`aipm.config.ts`, `aipm.repo.ts`,
@@ -44,8 +44,9 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  * `build()`. Exceptions that escape the normalizer during either phase reject with the original
  * error in fail-fast mode and produce a hard finding otherwise. Without fail-fast, if the build
  * stops after the reader records a failure, the outcome includes completed plugin results,
- * observed findings, and a finding for any separate build error. Other failures during
- * standalone validation return the completed results with a hard finding.
+ * observed findings, and a finding for any separate build error. Core output write failures
+ * reject with the original error in fail-fast mode and produce a hard finding otherwise. Other
+ * failures during standalone validation return the completed results with a hard finding.
  *
  * @public
  */
@@ -58,9 +59,10 @@ export async function buildWithOutcome(
   try {
     await runBuildWithReader(targetPath, fs, opts, results);
   } catch (error) {
-    if (opts?.failFast || !hasFailures()) throw error;
+    const writeError = isRepositoryWriteError(fs, error);
+    if (opts?.failFast || (!writeError && !hasFailures())) throw error;
     const findings = ioFindings();
-    if (isRepositoryWriteError(fs, error) || !isRepositoryReadError(fs, error)) {
+    if (writeError || !isRepositoryReadError(fs, error)) {
       findings.push(validationFailure(fs, error, targetPath));
     }
     return { results, validation: { findings, passed: false } };
@@ -73,10 +75,10 @@ export async function buildWithOutcome(
       ci: Boolean(process.env['CI']),
     }));
   } catch (error) {
-    if (opts?.failFast && isNormalizerError(validationReader, error)) throw error;
+    const writeError = isRepositoryWriteError(validationReader, error);
+    if (opts?.failFast && (writeError || isNormalizerError(validationReader, error))) throw error;
     findings =
-      isRepositoryWriteError(validationReader, error) ||
-      !isRepositoryReadError(validationReader, error)
+      writeError || !isRepositoryReadError(validationReader, error)
         ? [validationFailure(validationReader, error, targetPath)]
         : [];
   }

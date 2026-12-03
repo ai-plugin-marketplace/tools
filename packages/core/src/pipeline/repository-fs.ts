@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import * as nodeFs from 'node:fs';
 import * as path from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -134,6 +134,7 @@ interface RepositoryIo {
   failFast?: (() => boolean) | undefined;
   failures: Map<string, string>;
   errors: Set<unknown>;
+  discoveryDeniedParents: Set<string>;
   normalizerErrors: Set<unknown>;
   outputErrors: Map<unknown, string>;
 }
@@ -142,6 +143,7 @@ export function observeRepositoryIo() {
   const io: RepositoryIo = {
     failures: new Map(),
     errors: new Set(),
+    discoveryDeniedParents: new Set(),
     normalizerErrors: new Set(),
     outputErrors: new Map(),
   };
@@ -355,6 +357,90 @@ function continueAfterReadError(io: RepositoryIo | undefined, error: unknown): b
   return isObservedIoError(io, error) && io?.failFast?.() !== true;
 }
 
+// Identify the directory blocking a discovery lookup, following any accessible symlink.
+function deniedLookupParent(file: string, remainingLinks = 40): string | undefined {
+  let prefix = file;
+  for (;;) {
+    try {
+      const stat = nodeFs.lstatSync(prefix);
+      if (stat.isSymbolicLink() && remainingLinks > 0) {
+        const target = nodeFs.readlinkSync(prefix);
+        const targetPath = path.isAbsolute(target)
+          ? target
+          : path.dirname(prefix) + path.sep + target;
+        return deniedLookupParent(targetPath + file.slice(prefix.length), remainingLinks - 1);
+      }
+      if (!stat.isDirectory() || prefix === file) return undefined;
+      try {
+        nodeFs.statSync(prefix + path.sep + '.');
+      } catch (error) {
+        if (repositoryErrorCode(error) === 'EACCES') return nodeFs.realpathSync.native(prefix);
+      }
+      return undefined;
+    } catch (error) {
+      if (repositoryErrorCode(error) !== 'EACCES') return undefined;
+    }
+    const parent = path.dirname(prefix);
+    if (parent === prefix) return undefined;
+    prefix = parent;
+  }
+}
+
+const GIT_LISTING_LIMIT = 64 * 1024 * 1024;
+const GIT_STDERR_LIMIT = 64 * 1024;
+
+function listGitFilesWithWarnings(repoRoot: string, args: string[]) {
+  return new Promise<{
+    stdout: string;
+    stderr: string;
+    warnings: string;
+    status: number | null;
+    error: Error | undefined;
+  }>((resolve) => {
+    const git = spawn('git', args, {
+      cwd: repoRoot,
+      env: { ...process.env, LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const listing: Buffer[] = [];
+    const diagnostic = Buffer.alloc(GIT_STDERR_LIMIT);
+    let listingBytes = 0;
+    let diagnosticBytes = 0;
+    let truncated = false;
+    let error: Error | undefined;
+    git.on('error', (failure) => {
+      error ??= failure;
+    });
+    git.stdout.on('data', (chunk: Buffer) => {
+      if (error !== undefined) return;
+      listingBytes += chunk.length;
+      if (listingBytes > GIT_LISTING_LIMIT) {
+        error = new Error('Git repository file listing exceeded the output limit');
+        git.kill();
+      } else {
+        listing.push(chunk);
+      }
+    });
+    // Keep draining stderr after the diagnostic buffer fills so Git can finish the listing.
+    git.stderr.on('data', (chunk: Buffer) => {
+      if (truncated) return;
+      const copied = chunk.copy(diagnostic, diagnosticBytes);
+      diagnosticBytes += copied;
+      truncated = copied < chunk.length;
+    });
+    git.on('close', (status) => {
+      const stderr = diagnostic.toString('utf8', 0, diagnosticBytes);
+      resolve({
+        stdout: error === undefined ? Buffer.concat(listing, listingBytes).toString('utf8') : '',
+        stderr,
+        warnings: truncated ? stderr.slice(0, stderr.lastIndexOf('\n') + 1) : stderr,
+        status,
+        error,
+      });
+    });
+  });
+}
+
 function createRepositoryFs(io?: RepositoryIo) {
   const observing = io !== undefined;
   let presenceFailures = 0;
@@ -399,15 +485,21 @@ function createRepositoryFs(io?: RepositoryIo) {
     return new RepositoryResult(repositoryRead, 'presence', lookupPresence(file));
   }
 
-  function lookupPresence(file: string, report = true): boolean {
+  function lookupPresence(file: string, discovery = false): boolean {
     const present = observe(file, () => nodeFs.existsSync(file));
-    if (present || io === undefined || !report) return present;
+    if (present || io === undefined) return present;
     try {
       nodeFs.statSync(file, allowMissing);
     } catch (error) {
       const code = repositoryErrorCode(error);
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
         presenceFailures++;
+        const parent = discovery && code === 'EACCES' ? deniedLookupParent(file) : undefined;
+        if (parent !== undefined) {
+          io.errors.add(error);
+          if (io.discoveryDeniedParents.has(parent)) return present;
+          io.discoveryDeniedParents.add(parent);
+        }
         record(error, file);
       }
     }
@@ -557,20 +649,24 @@ function createRepositoryFs(io?: RepositoryIo) {
     return files;
   }
 
-  function listGitFiles(
+  async function listGitFiles(
     repoRoot: string,
     pattern: string,
-  ): RepositoryOptional<RepositoryListing<string>> {
-    const { stdout, stderr, status, error } = spawnSync(
-      'git',
-      ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', pattern],
-      {
+  ): Promise<RepositoryOptional<RepositoryListing<string>>> {
+    const args = ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', pattern];
+    if (!observing) {
+      const { stdout, status, error } = spawnSync('git', args, {
         cwd: repoRoot,
         encoding: 'utf-8',
-        env: { ...process.env, LC_ALL: 'C' },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        maxBuffer: 1 << 26,
-      },
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: GIT_LISTING_LIMIT,
+      });
+      if (error !== undefined || status !== 0) return optionalResult(undefined);
+      return optionalResult(new RepositoryResult(repositoryRead, 'listing', stdout.split('\0')));
+    }
+    const { stdout, stderr, warnings, status, error } = await listGitFilesWithWarnings(
+      repoRoot,
+      args,
     );
     // Git is optional and repositories outside a worktree use the filesystem walk.
     if (
@@ -586,8 +682,7 @@ function createRepositoryFs(io?: RepositoryIo) {
       );
       return optionalResult(undefined);
     }
-    // Git can report a failed repository read and still return a listing.
-    for (const line of stderr.split('\n')) {
+    for (const line of warnings.split('\n')) {
       if (/^warning: (unable to access|could not open directory) /.test(line)) {
         record(new Error(line), repoRoot);
       }
@@ -596,8 +691,8 @@ function createRepositoryFs(io?: RepositoryIo) {
   }
 
   const adapter = {
-    discoveryPresence(file: string, report = true): RepositoryPresence {
-      return new RepositoryResult(repositoryRead, 'presence', lookupPresence(file, report));
+    discoveryPresence(file: string): RepositoryPresence {
+      return new RepositoryResult(repositoryRead, 'presence', lookupPresence(file, true));
     },
     requireDiscoveryTarget(resolved: string, targetPath: string): void {
       const before = presenceFailures;
@@ -605,9 +700,6 @@ function createRepositoryFs(io?: RepositoryIo) {
       const error = new Error(`Path '${targetPath}' does not exist.`);
       if (before !== presenceFailures) io?.errors.add(error);
       throw error;
-    },
-    discoveryFailures(): number {
-      return presenceFailures;
     },
     runNormalizer,
     lstatSync(file: string): RepositoryOptional<RepositoryStat> {
@@ -812,17 +904,14 @@ const PLUGIN_SHAPE_MANIFESTS = [
  * general "this directory has authored plugin content" signal for targets that ship skills
  * alongside a manifest.
  */
-function hasSkills(dir: string, fs: InvocationRepositoryFs, report: boolean): boolean {
+function hasSkills(dir: string, fs: InvocationRepositoryFs): boolean {
   const skillsDir = path.join(dir, 'skills');
-  if (!discoveryDirectoryExists(skillsDir, fs, report)) return false;
+  if (!discoveryDirectoryExists(skillsDir, fs)) return false;
   for (const entry of repositoryListing(fs.readdirSync(skillsDir, { withFileTypes: true }))) {
     if (
       repositoryDirent(entry).directory &&
       repositoryPresence(
-        fs.discoveryPresence(
-          path.join(skillsDir, repositoryDirent(entry).name, 'SKILL.md'),
-          report,
-        ),
+        fs.discoveryPresence(path.join(skillsDir, repositoryDirent(entry).name, 'SKILL.md')),
       )
     ) {
       return true;
@@ -837,18 +926,17 @@ function hasSkills(dir: string, fs: InvocationRepositoryFs, report: boolean): bo
  * discovery so validate/build can report it, #91) from "not a plugin at all" (silently excluded,
  * unchanged non-goal — an empty or unrelated directory under `plugins/` stays ignored).
  */
-function isPluginShaped(dir: string, fs: InvocationRepositoryFs, report: boolean): boolean {
+function isPluginShaped(dir: string, fs: InvocationRepositoryFs): boolean {
   return (
     PLUGIN_SHAPE_MANIFESTS.some((rel) =>
-      repositoryPresence(fs.discoveryPresence(path.join(dir, rel), report)),
-    ) || hasSkills(dir, fs, report)
+      repositoryPresence(fs.discoveryPresence(path.join(dir, rel))),
+    ) || hasSkills(dir, fs)
   );
 }
 
-function discoveryDirectoryExists(dir: string, fs: InvocationRepositoryFs, report = true): boolean {
+function discoveryDirectoryExists(dir: string, fs: InvocationRepositoryFs): boolean {
   return (
-    repositoryPresence(fs.discoveryPresence(dir, report)) &&
-    repositoryStat(fs.statSync(dir)).directory
+    repositoryPresence(fs.discoveryPresence(dir)) && repositoryStat(fs.statSync(dir)).directory
   );
 }
 
@@ -894,13 +982,7 @@ export async function discoverRepositoryPlugins(
           // A config-less candidate is still discovered when it is plugin-shaped (#91) — deferred
           // to the config loader downstream, which reports it as `envelope-invalid`/throws rather
           // than letting it drop silently out of the plugin list.
-          // The config lookup already reports a denied directory. Keep checking
-          // alternative markers with the native presence decision.
-          const failures = fs.discoveryFailures();
-          if (
-            hasConfig(candidate, fs) ||
-            isPluginShaped(candidate, fs, fs.discoveryFailures() === failures)
-          ) {
+          if (hasConfig(candidate, fs) || isPluginShaped(candidate, fs)) {
             pluginDirs.push(candidate);
           }
         }

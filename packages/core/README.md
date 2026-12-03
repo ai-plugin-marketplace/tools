@@ -60,26 +60,28 @@ passing outcome matches the artifact bytes, file modes, entry kinds, symlink tar
 findings from compiled `origin/main`’s `build()` followed by `validate()` when both builds use
 the same generator version. A fail-fast build preserves the error from `build()` when it
 rejects. Without fail-fast, a build that stops after a recorded read failure returns completed
-plugin results and hard findings for the failed reads and any separate build error. An output
-write failure during a build with no recorded read failures rejects the build. Other failures
-during standalone validation, such as a failure to create a temporary freshness directory, return
-the completed results with a hard finding. Artifact drift is hard in CI and soft locally.
+plugin results and hard findings for the failed reads and any separate build error. Core output
+write failures produce hard findings without fail-fast and reject with the original error in
+fail-fast mode. Other failures during standalone validation return the completed results with a
+hard finding. Artifact drift is hard in CI and soft locally.
 
 The invocation’s repository reader covers core’s own reads. It preserves native presence
 decisions and missing optional inputs. When a presence check returns false, the reader checks
 for a lookup error, such as denied access through a symlink. Failed reads produce hard,
 plugin-free `freshness-io` findings at the lookup path and set `validation.passed` to false.
-Repeated failures at the same path with the same error code produce one finding. A failed
-operation at a shared parent is reported there. Per-child and per-plugin attribution for that
-failure is outside the contract. Sibling findings after a read failure are best effort.
+Repeated failures at the same path with the same error code produce one finding. Discovery
+lookups blocked by the same directory produce one finding at the first lookup path. A failed
+operation on a parent directory is reported at that directory. Sibling findings after a read
+failure are best effort.
 
 The reader’s scope excludes the normalizer’s internal reads and error handling, subprocess reads,
 and config-loader reads. As on main, the normalizer may treat failed reads as absence or return
 schema findings. A denied Kiro steering or Cursor rules lookup can be treated as absence.
 An unreadable or oversized Open Plugins `mcp.json` produces a soft schema finding.
 An exception that escapes the normalizer rejects with the original error in fail-fast mode or
-produces a hard finding with the completed results otherwise. Core records read warnings returned
-by its Git listing command.
+produces a hard finding with the completed results otherwise. Core records read warnings from
+the first 64 KiB of stderr from its Git listing command. Stderr does not count toward the listing
+size limit.
 
 The reader checks for `aipm.config.ts`, `aipm.repo.ts`, and `aipm.workspace.ts`. Jiti handles
 resolution, evaluation, transpilation, caching, and reads of config modules and their imports,

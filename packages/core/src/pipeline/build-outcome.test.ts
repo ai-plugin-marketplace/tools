@@ -121,22 +121,21 @@ it.each(['', 'true'])('reports a failed freshness directory creation with CI=%j'
   expect(results.map(({ plugin }) => plugin)).toEqual(['gem']);
   expect(makeTempDir.mock.calls.some(([prefix]) => prefix.endsWith('aipm-freshness-'))).toBe(false);
   await expect(validate(repo.repoRoot)).rejects.toBe(failure);
-  for (const failFast of [false, true]) {
-    const outcome = await buildWithOutcome(repo.repoRoot, { failFast });
-    expect(outcome.results).toMatchObject(
-      results.map(({ plugin, pluginDir, artifacts }) => ({ plugin, pluginDir, artifacts })),
-    );
-    expect(outcome.validation).toStrictEqual({
-      passed: false,
-      findings: [
-        {
-          code: 'freshness-io',
-          severity: 'hard',
-          message: `Cannot create a freshness directory ('${path.join(os.tmpdir(), 'aipm-freshness-')}')`,
-        },
-      ],
-    });
-  }
+  const outcome = await buildWithOutcome(repo.repoRoot, { failFast: false });
+  expect(outcome.results).toMatchObject(
+    results.map(({ plugin, pluginDir, artifacts }) => ({ plugin, pluginDir, artifacts })),
+  );
+  expect(outcome.validation).toStrictEqual({
+    passed: false,
+    findings: [
+      {
+        code: 'freshness-io',
+        severity: 'hard',
+        message: `Cannot create a freshness directory ('${path.join(os.tmpdir(), 'aipm-freshness-')}')`,
+      },
+    ],
+  });
+  await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toBe(failure);
 });
 
 it('reports a standalone validation failure without a filesystem path at the build target', async () => {
@@ -268,7 +267,7 @@ it('reports a failed Kiro freshness directory creation in a multi-target plugin'
   });
   syncBuiltinESMExports();
 
-  const { results, validation } = await buildWithOutcome(repo.repoRoot, { failFast: true });
+  const { results, validation } = await buildWithOutcome(repo.repoRoot, { failFast: false });
   expect(results.map(({ plugin }) => plugin)).toEqual(['dual']);
   expect(validation).toStrictEqual({
     passed: false,
@@ -280,6 +279,8 @@ it('reports a failed Kiro freshness directory creation in a multi-target plugin'
       },
     ],
   });
+  bundleAttempts = 0;
+  await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toBe(failure);
 });
 
 it.each([

@@ -34,7 +34,7 @@ import { decideManagedFile } from '../src/pipeline/scaffold-refresh.js';
 
 type InvalidReaderMethods<Reader> = {
   [Method in keyof Reader]: Reader[Method] extends (...args: never[]) => infer Result
-    ? [Result] extends [RepositoryResult<string, unknown>]
+    ? [Awaited<Result>] extends [RepositoryResult<string, unknown>]
       ? never
       : [Result] extends [void]
         ? [void] extends [Result]
@@ -45,7 +45,7 @@ type InvalidReaderMethods<Reader> = {
 }[keyof Reader];
 
 type AssertNever<T extends never> = T;
-type RepositoryReads<Reader> = Omit<Reader, 'discoveryFailures' | 'runNormalizer'>;
+type RepositoryReads<Reader> = Omit<Reader, 'runNormalizer'>;
 export type ReaderResultsStayBranded = AssertNever<
   | InvalidReaderMethods<RepositoryReads<InvocationRepositoryFs>>
   | InvalidReaderMethods<RepositoryReads<typeof repositoryFs>>
@@ -65,7 +65,7 @@ void workspaceConfigExists;
 
 const createdDirectory: void = repositoryFs.mkdirSync('dist', { recursive: true });
 void createdDirectory;
-const gitFiles = repositoryOptional(repositoryFs.listGitFiles('.', '*.md'));
+const gitFiles = repositoryOptional(await repositoryFs.listGitFiles('.', '*.md'));
 if (gitFiles !== undefined) repositoryListing(gitFiles);
 
 const file = 'hooks/claude.yaml';

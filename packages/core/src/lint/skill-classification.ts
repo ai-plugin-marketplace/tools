@@ -113,8 +113,13 @@ function toRepoRel(repoRoot: string, absPath: string): string {
  * build output, nested checkouts) out of the scan. Returns `undefined` when `repoRoot` is not
  * inside a git work tree or git is unavailable, so the caller can fall back to a filesystem walk.
  */
-function listSkillFilesViaGit(repoRoot: string, fs: InvocationRepositoryFs): string[] | undefined {
-  const files = repositoryOptional(fs.listGitFiles(repoRoot, `:(glob,icase)**/${SKILL_FILENAME}`));
+async function listSkillFilesViaGit(
+  repoRoot: string,
+  fs: InvocationRepositoryFs,
+): Promise<string[] | undefined> {
+  const files = repositoryOptional(
+    await fs.listGitFiles(repoRoot, `:(glob,icase)**/${SKILL_FILENAME}`),
+  );
   if (files === undefined) return undefined;
   const out: string[] = [];
   for (const rel of repositoryListing(files)) {
@@ -254,7 +259,8 @@ export async function classifyRepoSkills(
 
   const generatedRootPaths = new Set(readRootOwnership(repoRoot, fs));
   const installedNames = readInstalledSkillNames(repoRoot, fs);
-  const skillFiles = listSkillFilesViaGit(repoRoot, fs) ?? listSkillFilesViaWalk(repoRoot, fs);
+  const skillFiles =
+    (await listSkillFilesViaGit(repoRoot, fs)) ?? listSkillFilesViaWalk(repoRoot, fs);
 
   // Containment is decided on resolved paths, so a symlinked plugins root, dist root, or skill
   // file is classified by where the content really lives.

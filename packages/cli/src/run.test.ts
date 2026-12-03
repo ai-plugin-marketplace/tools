@@ -8,7 +8,6 @@
  * @see docs/specs/architecture.md §8.2
  */
 
-import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -382,24 +381,16 @@ describe('aipm migrate', () => {
 });
 
 it('reports the updated support envelope after add-target', async () => {
-  const cwd = process.cwd();
   const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cli-support-')));
   const plugin = path.join(repo, 'extensions/demo');
   try {
-    execFileSync('git', ['init', '--quiet', repo]);
     fs.mkdirSync(plugin, { recursive: true });
-    fs.writeFileSync(
-      path.join(repo, 'aipm.repo.ts'),
-      "export default { pluginsRoot: 'extensions' };",
-    );
     fs.writeFileSync(
       path.join(plugin, 'aipm.config.ts'),
       "export default { version: '0.0.1', targets: ['gemini'] };\n",
     );
-    fs.mkdirSync(path.join(repo, 'docs'));
-    process.chdir(path.join(repo, 'docs'));
-    const added = await invoke(['add-target', 'demo', 'claude']);
-    const support = await invoke(['check-support', 'demo']);
+    const added = await invoke(['add-target', plugin, 'claude']);
+    const support = await invoke(['check-support', plugin]);
     expect(added).toEqual({
       code: 0,
       out: "Added 'claude' to " + plugin + ': .claude-plugin/plugin.json.\n',
@@ -421,7 +412,6 @@ it('reports the updated support envelope after add-target', async () => {
       '{\n  "schemaVersion": "0.1.0",\n  "name": "demo",\n  "version": "0.0.1"\n}\n',
     );
   } finally {
-    process.chdir(cwd);
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });

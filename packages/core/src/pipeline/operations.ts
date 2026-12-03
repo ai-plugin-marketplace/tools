@@ -13,8 +13,7 @@
 import * as path from 'node:path';
 
 import { runBuild } from './build.js';
-import './cli.js';
-import { findNamedPlugin } from './find-named-plugin.js';
+import { findPluginForOperation } from './cli.js';
 import { runInit } from './init.js';
 import { loadRepoConfig } from './load-config.js';
 import { runRefreshScaffold } from './scaffold-refresh.js';
@@ -50,8 +49,14 @@ function isCi(): boolean {
  *
  * @public
  */
-export function build(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
-  return runBuild(targetPath, opts, findNamedPlugin);
+export function build(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]>;
+/** @public */
+export function build(
+  this: unknown,
+  targetPath: string,
+  opts?: BuildOptions,
+): Promise<BuildResult[]> {
+  return runBuild(targetPath, opts, (missing) => findPluginForOperation(this, missing));
 }
 
 /**
@@ -60,8 +65,16 @@ export function build(targetPath: string, opts?: BuildOptions): Promise<BuildRes
  *
  * @public
  */
-export function validate(targetPath: string, opts?: ValidateOptions): Promise<ValidationResult> {
-  return runValidate(targetPath, { ...opts, ci: isCi() }, findNamedPlugin);
+export function validate(targetPath: string, opts?: ValidateOptions): Promise<ValidationResult>;
+/** @public */
+export function validate(
+  this: unknown,
+  targetPath: string,
+  opts?: ValidateOptions,
+): Promise<ValidationResult> {
+  return runValidate(targetPath, { ...opts, ci: isCi() }, (missing) =>
+    findPluginForOperation(this, missing),
+  );
 }
 
 /**
@@ -131,8 +144,10 @@ export function migrate(_path: string, _opts?: MigrateOptions): Promise<MigrateR
  *
  * @public
  */
-export function checkSupport(pluginDir: string): Promise<SupportReport> {
-  return runCheckSupport(pluginDir, () => findNamedPlugin(pluginDir));
+export function checkSupport(pluginDir: string): Promise<SupportReport>;
+/** @public */
+export function checkSupport(this: unknown, pluginDir: string): Promise<SupportReport> {
+  return runCheckSupport(pluginDir, () => findPluginForOperation(this, pluginDir));
 }
 
 /**
@@ -143,8 +158,14 @@ export function checkSupport(pluginDir: string): Promise<SupportReport> {
  *
  * @public
  */
-export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
-  return runAddTarget(pluginDir, target, () => findNamedPlugin(pluginDir));
+export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome>;
+/** @public */
+export function addTarget(
+  this: unknown,
+  pluginDir: string,
+  target: TargetId,
+): Promise<AddTargetOutcome> {
+  return runAddTarget(pluginDir, target, () => findPluginForOperation(this, pluginDir));
 }
 
 /**

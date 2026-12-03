@@ -107,35 +107,12 @@ function pluginAt(dir: string, pluginsRoot: string, name: string): string | unde
     : undefined;
 }
 
-function isNodeStartupHook(arg: string): boolean {
-  const option = arg.split('=', 1)[0]?.replaceAll('_', '-');
-  return (
-    option === '--import' ||
-    option === '--require' ||
-    option === '-r' ||
-    option === '--loader' ||
-    option === '--experimental-loader'
-  );
-}
-
-function hasNodeStartupHooks(): boolean {
-  if (process.execArgv.some(isNodeStartupHook)) return true;
-  const options = process.env['NODE_OPTIONS'] ?? '';
-  // NODE_OPTIONS permits spaces and backslash escapes inside double quotes.
-  const args = options.match(/(?:[^ "]|"[^"\\]*(?:\\.[^"\\]*)*")+/g) ?? [];
-  return args.some((arg) =>
-    isNodeStartupHook(
-      arg.replace(/"((?:[^"\\]|\\.)*)"/g, (_match, quoted: string) =>
-        quoted.replace(/\\(.)/g, '$1'),
-      ),
-    ),
-  );
-}
-
 /** Look for a missing bare plugin name under the nearest marketplace in this checkout. */
 export function findNamedPlugin(name: unknown): string | Promise<string | undefined> | undefined {
-  // The lookup process cannot share the caller's preloads or module hooks.
-  if (!isBareName(name) || hasNodeStartupHooks()) return undefined;
+  // The lookup process uses Node's default configuration.
+  if (!isBareName(name) || process.execArgv.length > 0 || process.env['NODE_OPTIONS']) {
+    return undefined;
+  }
   try {
     const dir = nearestLayout();
     if (dir === undefined) return undefined;
@@ -155,35 +132,6 @@ export function findNamedPlugin(name: unknown): string | Promise<string | undefi
 function readPluginsRoot(dir: string): Promise<string | undefined> {
   // Config imports during lookup belong to a separate Node process so neither
   // CommonJS nor ESM imports populate the operation's module cache.
-  const resolutionFlags: string[] = [];
-  const args = process.execArgv;
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index] ?? '';
-    const [flag = '', value] = arg.split('=', 2);
-    const option = flag.replaceAll('_', '-');
-    const takesValue = [
-      '--conditions',
-      '-C',
-      '--experimental-default-type',
-      '--experimental-specifier-resolution',
-    ].includes(option);
-    if (takesValue) {
-      resolutionFlags.push(arg);
-      if (value === undefined) {
-        resolutionFlags.push(...args.slice(index + 1, index + 2));
-        index++;
-      }
-    } else if (value === undefined && ['--eval', '-e', '--print', '-p'].includes(option)) {
-      index++;
-    } else if (
-      /^-C./.test(option) ||
-      /^(?:--addons|--global-search-paths|--preserve-symlinks(?:-main)?|--(?:experimental-)?require-module|--experimental-(?:detect-module|strip-types|transform-types|addon-modules|wasm-modules|import-meta-resolve|network-imports))$/.test(
-        option.replace(/^--no-/, '--'),
-      )
-    ) {
-      resolutionFlags.push(arg);
-    }
-  }
   const loader = new URL('./load-config.js', import.meta.url);
   const script = `
     import { writeFileSync } from 'node:fs';
@@ -195,13 +143,9 @@ function readPluginsRoot(dir: string): Promise<string | undefined> {
     }
   `;
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      [...resolutionFlags, '--input-type=module', '--eval', script, '--', dir],
-      {
-        stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
-      },
-    );
+    const child = spawn(process.execPath, ['--input-type=module', '--eval', script, '--', dir], {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+    });
     let pluginsRoot = '';
     // The fourth descriptor is the pipe written by the config loader.
     const result = child.stdio[3] as Readable;

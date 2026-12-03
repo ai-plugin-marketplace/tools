@@ -17,12 +17,14 @@
  */
 
 import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  addTarget,
   applyRuleSeverityOverrides,
+  build,
+  checkSupport,
   init,
   lint,
   listTargets,
@@ -43,17 +45,17 @@ import type {
   TargetId,
   ValidationResult,
 } from '@ai-plugin-marketplace/core';
+import type { CliPluginLookup } from '../../core/dist/pipeline/cli.js';
 import { buildLintJson, buildLintSarif, formatLintText, lintExitCode } from './lint-format.js';
 import type { LintFormat } from './lint-format.js';
 
-// Load the CLI integration beside the installed core entry point.
-const require = createRequire(import.meta.url);
-const coreRoot = path.dirname(require.resolve('@ai-plugin-marketplace/core/package.json'));
-const bridge = require(
-  path.join(coreRoot, 'dist', 'pipeline', 'cli-bridge.cjs'),
-) as typeof import('../../core/dist/pipeline/cli-bridge.cjs');
-const { addTargetForCli, buildForCli, checkSupportForCli, validateBuiltPath } =
-  bridge.getCliOperations();
+const cliPluginLookup = Symbol.for('@ai-plugin-marketplace/core/cli-plugin-lookup');
+
+function pluginLookup(context: CliPluginLookup) {
+  // Use the usual call receiver when the Node invocation disables name lookup.
+  if (process.execArgv.length > 0 || process.env['NODE_OPTIONS']) return undefined;
+  return { [cliPluginLookup]: context };
+}
 
 interface RunOptions {
   stdout?: NodeJS.WritableStream;
@@ -309,9 +311,16 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         // does not mistake the flag for a path.
         const target = rest.find((a) => !a.startsWith('-')) ?? process.cwd();
         let builtPath = target;
-        const results = await buildForCli(target, { forceDowngrade }, (selected) => {
-          builtPath = selected;
-        });
+        const results = await build.call(
+          pluginLookup({
+            argument: target,
+            select: (selected) => {
+              builtPath = selected;
+            },
+          }),
+          target,
+          { forceDowngrade },
+        );
         const artifactCount = results.reduce((n, r) => n + r.artifacts.length, 0);
         // §5.4: build runs validate before reporting success. The success summary is written
         // only when validate passes — printing it unconditionally would put a "Built N
@@ -319,7 +328,10 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         // thinking the run succeeded (issue #97).
         // The published-surface boundary check is left to `aipm validate`: an unmarked contributor
         // skill elsewhere in the repo is not a reason for a build to fail.
-        const result = await validateBuiltPath(builtPath);
+        // Validate the same path checked by build, even if a build step removed it.
+        const result = await validate.call(pluginLookup({}), builtPath, {
+          skipPublishedSurfaceBoundary: true,
+        });
         if (result.passed) {
           out.write(
             `Built ${String(results.length)} plugin(s), ${String(artifactCount)} artifact(s).\n`,
@@ -457,7 +469,10 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           err.write("aipm: 'check-support' requires a <plugin> argument.\n");
           return 2;
         }
-        const report = await checkSupportForCli(resolvePluginDir(plugin), plugin);
+        const report = await checkSupport.call(
+          pluginLookup({ argument: plugin }),
+          resolvePluginDir(plugin),
+        );
         reportSupport(report, out);
         return 0;
       }
@@ -475,13 +490,15 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           return 2;
         }
         let display = plugin;
-        const outcome = await addTargetForCli(
+        const outcome = await addTarget.call(
+          pluginLookup({
+            argument: plugin,
+            select: (selected) => {
+              display = selected;
+            },
+          }),
           resolvePluginDir(plugin),
           target as TargetId,
-          plugin,
-          (selected) => {
-            display = selected;
-          },
         );
         reportAddTarget(outcome, display, out);
         return 0;

@@ -447,31 +447,42 @@ it.skipIf(process.platform !== 'linux')(
       await runPnpm(['pack', '--pack-destination', consumer], dir);
     }
     const tarballs = fs.readdirSync(consumer).filter((name) => name.endsWith('.tgz'));
+    const coreTarball = 'ai-plugin-marketplace-core-' + coreVersion + '.tgz';
+    expect(tarballs).toContain(coreTarball);
     expect(tarballs).toHaveLength(2);
-    const coreTarball = tarballs.find((name) => name.startsWith('ai-plugin-marketplace-core-'));
-    expect(coreTarball).toBeDefined();
     fs.writeFileSync(
       path.join(consumer, 'package.json'),
-      JSON.stringify({
-        name: 'packed-cli-fixture',
-        private: true,
-        pnpm: {
-          overrides: {
-            '@ai-plugin-marketplace/core': 'file:./' + String(coreTarball),
-            '@ai-plugin-marketplace/normalizer': '0.3.0',
-          },
-        },
-      }),
+      JSON.stringify({ name: 'packed-cli-fixture', private: true }),
+    );
+    fs.writeFileSync(
+      path.join(consumer, 'pnpm-workspace.yaml'),
+      'overrides:\n' +
+        "  '@ai-plugin-marketplace/core': 'file:./" +
+        coreTarball +
+        "'\n" +
+        "  '@ai-plugin-marketplace/normalizer': '0.3.0'\n",
     );
     await runPnpm(['add', '--ignore-scripts', ...tarballs.map((name) => './' + name)], consumer);
     const installed = createRequire(path.join(consumer, 'package.json'));
-    const core = installed.resolve('@ai-plugin-marketplace/core/package.json');
+    const cli = installed.resolve('@ai-plugin-marketplace/cli/package.json');
+    const cliRequire = createRequire(cli);
+    const core = cliRequire.resolve('@ai-plugin-marketplace/core/package.json');
+    expect(core).toBe(installed.resolve('@ai-plugin-marketplace/core/package.json'));
+    expect(path.relative(consumer, core)).toMatch(
+      /^node_modules\/\.pnpm\/@ai-plugin-marketplace\+core@file\+ai-plugin-marketplace-core-[^/]+\/node_modules\/@ai-plugin-marketplace\/core\/package\.json$/,
+    );
+    const packed = await command('tar', ['-xOf', coreTarball, 'package/package.json'], {
+      cwd: consumer,
+    });
+    expect(packed.status, packed.stderr).toBe(0);
+    expect(fs.readFileSync(core, 'utf-8')).toBe(packed.stdout);
+    expect(cliRequire('@ai-plugin-marketplace/core/package.json')).toMatchObject({
+      version: coreVersion,
+    });
     const normalizer = createRequire(core)('@ai-plugin-marketplace/normalizer/package.json') as {
       version: string;
     };
     expect(normalizer.version).toBe('0.3.0');
-    const cli = installed.resolve('@ai-plugin-marketplace/cli/package.json');
-    expect(createRequire(cli).resolve('@ai-plugin-marketplace/core/package.json')).toBe(core);
     const bin = path.join(path.dirname(cli), 'dist/bin.js');
 
     const plugin = gemini();
@@ -894,6 +905,43 @@ syncBuiltinESMExports();
       ]);
       expect(fs.existsSync(trace + '.cross-device')).toBe(false);
       await expectClean(entry);
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
+  it.skipIf(process.platform !== 'linux' || process.getuid?.() === 0).each([0o755, 0o555])(
+    'updates the Claude hook marker under a read-only repository root (hooks mode: %i)',
+    async (mode) => {
+      const plugin = 'plugins/gem';
+      const hooks = plugin + '/hooks';
+      const marker = hooks + '/hooks.json.generated';
+      claude(plugin);
+      write(hooks + '/claude.yaml', HOOK_SOURCE);
+      write(hooks + '/hooks.json', '{\n  "hooks": {}\n}\n');
+      write(marker, HOOK_MARKER.replace('# version: ' + coreVersion, '# version: 0.0.0'));
+      fs.chmodSync(path.join(root, hooks), mode);
+      fs.chmodSync(root, 0o555);
+      try {
+        const result = await invoke(entry, 'build', root, { listArtifacts: true });
+        expectPass(result);
+        expect(result.output).toBe(
+          entry === 'CLI'
+            ? 'Built 1 plugin(s), 2 artifact(s).\nOK — no findings.\n'
+            : '2 artifact(s)\nplugins/gem/hooks/hooks.json.generated claude gem/hooks/claude.yaml\nplugins/gem/hooks/hooks.json claude gem/hooks/claude.yaml\n',
+        );
+        expect(read(marker)).toBe(HOOK_MARKER);
+        expect(read(hooks + '/hooks.json')).toBe('{\n  "hooks": {}\n}\n');
+        expect(read(hooks + '/claude.yaml')).toBe('schemaVersion: "0.1.0"\nhooks: {}\n');
+        expect(fs.readdirSync(path.join(root, hooks)).sort()).toEqual([
+          'claude.yaml',
+          'hooks.json',
+          'hooks.json.generated',
+        ]);
+        await expectClean(entry);
+      } finally {
+        fs.chmodSync(root, 0o755);
+        fs.chmodSync(path.join(root, hooks), 0o755);
+      }
     },
     ACCEPTANCE_TIMEOUT,
   );

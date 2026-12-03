@@ -54,6 +54,12 @@ vi.mock('node:fs', async (importOriginal) => {
   // Model canonical-equivalent lookups, on Linux.
   const fold = (name: string): string => name.toLowerCase().replaceAll('ς', 'σ');
   const spelling = (file: unknown): unknown => {
+    if (Buffer.isBuffer(file) && filesystem.caseInsensitiveRoot !== '') {
+      const name = file.toString();
+      if (name.startsWith(filesystem.caseInsensitiveRoot + path.sep)) {
+        return Buffer.from(String(spelling(name)));
+      }
+    }
     if (
       typeof file === 'string' &&
       filesystem.insensitiveScratch !== '' &&
@@ -1489,6 +1495,59 @@ describe('runBuild — staged bundle destinations and inputs', () => {
   );
 
   it.skipIf(process.platform !== 'linux').each([false, true])(
+    'compares bundles whose destinations alias (equal: %s)',
+    async (equal) => {
+      const first = { ...geminiPlugin('gem'), name: 'Gem' };
+      const second = geminiPlugin('gem');
+      if (!equal) second.files = { ...second.files, 'GEMINI.md': '# Other context\n' };
+      repo = synthRegistryRepo([first, second]);
+      const root = repo.repoRoot;
+      const host = path.join(root, 'dist', 'gemini');
+      const bundle = path.join(host, 'gem');
+      fs.mkdirSync(bundle, { recursive: true });
+      fs.writeFileSync(path.join(bundle, 'gemini.md'), 'Previous context\n');
+      filesystem.caseInsensitiveRoot = host;
+      const authored = tree(path.join(root, 'plugins'));
+      const mutations = repositoryMutations(root);
+
+      if (!equal) {
+        await expect(build(root)).rejects.toThrow(
+          "Build output collision at '" +
+            bundle +
+            "': gemini bundle from plugin 'Gem' and gemini bundle from plugin 'gem'.",
+        );
+        expect(mutations()).toEqual([]);
+        expect(fs.readFileSync(path.join(bundle, 'GEMINI.md'), 'utf-8')).toBe('Previous context\n');
+      } else {
+        const results = await build(root, { failFast: true });
+        expect(results.map(({ artifacts }) => artifacts)).toEqual([
+          [
+            { path: path.join(host, 'Gem/GEMINI.md'), source: 'Gem', target: 'gemini' },
+            { path: path.join(host, 'Gem/commands/hello.toml'), source: 'Gem', target: 'gemini' },
+            { path: path.join(host, 'Gem/gemini-extension.json'), source: 'Gem', target: 'gemini' },
+          ],
+          [
+            { path: path.join(host, 'gem/GEMINI.md'), source: 'gem', target: 'gemini' },
+            { path: path.join(host, 'gem/commands/hello.toml'), source: 'gem', target: 'gemini' },
+            { path: path.join(host, 'gem/gemini-extension.json'), source: 'gem', target: 'gemini' },
+          ],
+        ]);
+        expect(fs.readdirSync(host)).toEqual(['gem']);
+        expect(fs.readFileSync(path.join(bundle, 'GEMINI.md'), 'utf-8')).toBe('# gem\n');
+        expect(fs.readFileSync(path.join(bundle, 'commands/hello.toml'), 'utf-8')).toBe(
+          'description = "hi"\n',
+        );
+        expect(fs.readFileSync(path.join(bundle, 'gemini-extension.json'), 'utf-8')).toBe(
+          '{\n  "name": "gem",\n  "version": "0.0.1"\n}\n',
+        );
+        expect(mutations().filter((file) => /\/gem\/gemini\.md$/i.test(file))).toHaveLength(1);
+        expect((await runValidate(root, { ci: true })).findings).toEqual([]);
+      }
+      expect(tree(path.join(root, 'plugins'))).toEqual(authored);
+    },
+  );
+
+  it.skipIf(process.platform !== 'linux').each([false, true])(
     'looks up both bundle spellings during output staging (aliased: %s)',
     async (aliased) => {
       const gem = geminiPlugin('gem');
@@ -1505,7 +1564,14 @@ describe('runBuild — staged bundle destinations and inputs', () => {
       if (aliased) filesystem.normalizedRoot = path.dirname(bundle);
       repositoryMutations(root);
 
-      await build(root, { failFast: true });
+      const [result] = await build(root, { failFast: true });
+      expect(result?.artifacts).toEqual([
+        { path: path.join(bundle, 'GEMINI.md'), source: 'gem', target: 'gemini' },
+        { path: path.join(bundle, 'commands/hello.toml'), source: 'gem', target: 'gemini' },
+        { path: path.join(bundle, 'gemini-extension.json'), source: 'gem', target: 'gemini' },
+        { path: path.join(bundle, 'skills/demo/café.txt'), source: 'gem', target: 'gemini' },
+        { path: path.join(bundle, 'skills/demo/café.txt'), source: 'gem', target: 'gemini' },
+      ]);
 
       const destinations = [first, second].map((file) => path.join(bundle, file));
       expect(destinations.map(writeCount)).toEqual(aliased ? [0, 1] : [1, 1]);

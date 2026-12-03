@@ -1051,8 +1051,13 @@ function assertHookArtifactsInsidePlugin(
 }
 
 /** Publish the ownership marker before the hook body. */
-function writeHookMarker(absPath: string, content: string, repoRoot: string): void {
-  const existing = fs.statSync(absPath, { throwIfNoEntry: false });
+function writeHookMarker(
+  absPath: string,
+  content: string,
+  guard: SourceIdentityGuard,
+  hookPaths: readonly string[],
+): void {
+  const existing = fs.lstatSync(absPath, { bigint: true, throwIfNoEntry: false });
   if (existing === undefined) {
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     const fd = fs.openSync(absPath, 'wx');
@@ -1068,11 +1073,28 @@ function writeHookMarker(absPath: string, content: string, repoRoot: string): vo
   }
 
   // Keep the previous marker usable if the replacement cannot be written.
-  const staging = createOutputStage(repoRoot);
+  let staging: string;
+  try {
+    staging = createOutputStage(path.dirname(absPath));
+  } catch (error) {
+    if (!hasErrorCode(error, 'EACCES', 'EPERM', 'EROFS') || !existing.isFile()) throw error;
+    for (const file of hookPaths) {
+      const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (file !== absPath && entry?.dev === existing.dev && entry.ino === existing.ino) {
+        throw new Error(
+          `Build output collision at '${absPath}': both '${absPath}' and '${file}' name the same entry.`,
+        );
+      }
+    }
+    guard.check(absPath, absPath);
+    writeFileEnsuringDir(absPath, content);
+    return;
+  }
   try {
     const file = path.join(staging, 'marker');
-    fs.writeFileSync(file, content, { flag: 'wx', mode: existing.mode });
-    fs.chmodSync(file, existing.mode);
+    const mode = Number(existing.mode);
+    fs.writeFileSync(file, content, { flag: 'wx', mode });
+    fs.chmodSync(file, mode);
     fs.renameSync(file, absPath);
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
@@ -1152,7 +1174,7 @@ function differentOutput(first: FileWriter, second: FileWriter): boolean {
 interface StagedBundle {
   output: string | undefined;
   location: OutputPath;
-  contributor: string;
+  writer: BundleWriter;
 }
 
 interface StagedHook {
@@ -1314,7 +1336,9 @@ function planOutputCleanup(
           );
         }
         for (const tree of trees) {
-          if (pathsOverlap(tree.entry, entry)) conflict(tree.writer, writer, entry.path);
+          if (tree.writer !== writer && pathsOverlap(tree.entry, entry)) {
+            conflict(tree.writer, writer, entry.path);
+          }
         }
         trees.push({ entry, writer });
       } else {
@@ -1451,14 +1475,14 @@ function stageBundle(
   destination: string,
   location: OutputPath,
   contributor: string,
-): void {
+): string[] {
   const contributors = new Map<bigint, string>();
+  const files: string[] = [];
   const copy = (directory: string, parent: string): void => {
     for (const member of fs.readdirSync(directory, { withFileTypes: true })) {
-      const logical = path.join(directory, member.name);
-      const source = logical;
+      const source = path.join(directory, member.name);
       const into = path.join(parent, member.name);
-      const relative = path.relative(output, logical);
+      const relative = path.relative(output, source);
       try {
         if (member.isDirectory()) fs.mkdirSync(into);
         else fs.copyFileSync(source, into, fs.constants.COPYFILE_EXCL);
@@ -1475,13 +1499,30 @@ function stageBundle(
         if (member.isDirectory() !== existing.isDirectory()) throw conflict();
         if (!member.isDirectory()) {
           if (!fs.readFileSync(into).equals(fs.readFileSync(source))) throw conflict();
-          continue;
         }
       }
-      if (member.isDirectory()) copy(logical, into);
+      if (member.isDirectory()) copy(source, into);
+      else files.push(relative);
     }
   };
   copy(output, destination);
+  return files;
+}
+
+/** Compare staged entries using native lookups in both trees. */
+function equalBundleTrees(first: string, second: string): boolean {
+  const names = fs.readdirSync(first, { withFileTypes: true });
+  return (
+    names.length === fs.readdirSync(second).length &&
+    names.every((member) => {
+      const left = path.join(first, member.name);
+      const right = path.join(second, member.name);
+      const entry = fs.lstatSync(right, { throwIfNoEntry: false });
+      if (member.isDirectory())
+        return entry?.isDirectory() === true && equalBundleTrees(left, right);
+      return entry?.isFile() === true && fs.readFileSync(left).equals(fs.readFileSync(right));
+    })
+  );
 }
 
 /** Describe a bundle using its staged directory entries and native lookups. */
@@ -1542,7 +1583,7 @@ function copyBundle(
 }
 
 function emitBundle(
-  { output, location, contributor }: StagedBundle,
+  { output, location, writer: { contributor } }: StagedBundle,
   guard: SourceIdentityGuard,
 ): void {
   if (fs.lstatSync(location.path, { throwIfNoEntry: false }) !== undefined) {
@@ -1558,7 +1599,7 @@ function emitBundle(
 /** Record the installed hook artifacts and bundles in build order. */
 function buildOnePlugin(
   { pluginDir, bundles, hooks, durationMs }: PlannedPlugin,
-  stagedBundles: ReadonlyMap<DistBundle, StagedBundle>,
+  bundleMembers: ReadonlyMap<DistBundle, readonly string[]>,
 ): BuildResult {
   const start = performance.now();
   const pluginName = path.basename(pluginDir);
@@ -1574,9 +1615,7 @@ function buildOnePlugin(
 
   // ── dist/** bundle trees (sentinel-less, byte-parity with oracle) ──────────
   for (const bundle of bundles) {
-    const staged = stagedBundles.get(bundle);
-    if (staged === undefined) continue;
-    for (const rel of collectFilesRelative(bundle.destDir)) {
+    for (const rel of bundleMembers.get(bundle) ?? []) {
       artifacts.push({
         path: path.join(bundle.destDir, rel),
         source: pluginName,
@@ -2048,8 +2087,10 @@ async function buildWithPreflight(
     (file) => bundlesOnDisk.isStage(file),
   );
 
-  const bundleClaims = new Map<string, string>();
+  const hookPaths: string[] = [];
+  const bundleClaims = new Map<string, StagedBundle>();
   const stagedBundles = new Map<DistBundle, StagedBundle>();
+  const bundleMembers = new Map<DistBundle, string[]>();
   const stamped: StampedArtifact[] = [];
   const version = getGeneratorVersion();
   for (const plan of pluginBuilds) {
@@ -2062,6 +2103,7 @@ async function buildWithPreflight(
     stamped.push(...collectStampedArtifacts(repoRoot, pluginDir, hooks));
     plan.hooks = hooks;
     for (const hook of hooks) {
+      hookPaths.push(hook.absPath);
       const location = paths.locate(hook.absPath);
       const { destination } = location;
       stageName(destination.path);
@@ -2089,7 +2131,7 @@ async function buildWithPreflight(
         emit: () => {
           if (unchanged) return;
           if (replacement) {
-            writeHookMarker(hook.absPath, hook.expectedContent, repoRoot);
+            writeHookMarker(hook.absPath, hook.expectedContent, guard, hookPaths);
           } else {
             writeFileEnsuringDir(hook.absPath, hook.expectedContent);
           }
@@ -2114,9 +2156,10 @@ async function buildWithPreflight(
           `Cannot emit ${contributor} at '${location.path}': '${location.blockedBy}' is not a directory.`,
         );
       }
-      writers.push(writer);
       const name = path.basename(location.entry.path);
-      staged.bundles.set(location.entry.identity, null);
+      if (!staged.bundles.has(location.entry.identity)) {
+        staged.bundles.set(location.entry.identity, null);
+      }
       const transform = transformBundle(repoRoot, 'aipm-build-', (into) => {
         currentBundle = { location, output: into };
         try {
@@ -2128,7 +2171,8 @@ async function buildWithPreflight(
           currentBundle = undefined;
         }
       });
-      let installed: string | undefined;
+      const publication: StagedBundle = { output: undefined, location, writer };
+      let owner = publication;
       try {
         if (fs.existsSync(transform.output)) {
           const parent = path.dirname(location.entry.path);
@@ -2136,30 +2180,49 @@ async function buildWithPreflight(
             guard.checkCreateParent(parent);
             fs.mkdirSync(parent, { recursive: true });
           }
-          // The parent may have been created while staging an earlier bundle.
-          const local = bundlesOnDisk.file(paths.locate(bundle.destDir, false).entry);
+          // Use the destination identity after its parent exists.
+          const entry = paths.locate(bundle.destDir, false).entry;
+          const local = bundlesOnDisk.file(entry);
           try {
             fs.mkdirSync(local);
-            bundleClaims.set(paths.locate(local).entry.identity, contributor);
           } catch (error) {
             if (!hasErrorCode(error, 'EEXIST')) throw error;
             const first = bundleClaims.get(paths.locate(local).entry.identity);
-            if (first === undefined) throw error;
-            throw new Error(
-              `Build output collision at '${location.path}': ${first} and ${contributor}.`,
-            );
+            if (first?.output === undefined) throw error;
+            const comparison = createOutputStage(path.dirname(local));
+            try {
+              bundleMembers.set(
+                bundle,
+                stageBundle(transform.output, comparison, location, contributor),
+              );
+              if (!equalBundleTrees(first.output, comparison)) {
+                throw new Error(
+                  `Build output collision at '${location.path}': ${first.writer.contributor} and ${contributor}.`,
+                );
+              }
+              owner = first;
+              owner.writer.locations = [...owner.writer.locations, location];
+            } finally {
+              fs.rmSync(comparison, { recursive: true, force: true });
+            }
           }
-          stageBundle(transform.output, local, location, contributor);
-          installed = local;
+          if (owner === publication) {
+            bundleMembers.set(bundle, stageBundle(transform.output, local, location, contributor));
+            publication.output = local;
+            bundleClaims.set(paths.locate(local).entry.identity, publication);
+          }
           const members = installedBundle(local, name);
           staged.bundles.set(location.entry.identity, members);
-          staged.bundles.set(paths.locate(bundle.destDir, false).entry.identity, members);
+          staged.bundles.set(entry.identity, members);
           stageName(location.entry.path);
         }
       } finally {
         fs.rmSync(transform.directory, { recursive: true, force: true });
       }
-      stagedBundles.set(bundle, { output: installed, location, contributor });
+      if (owner === publication) {
+        writers.push(writer);
+        stagedBundles.set(bundle, publication);
+      }
     }
     plan.durationMs += performance.now() - start;
   }
@@ -2244,7 +2307,7 @@ async function buildWithPreflight(
       emitted.set(resolver.locate(location.path).destination.identity, writer);
     }
   };
-  const plannedBundles = [...stagedBundles.values()].map(({ location }) => location);
+  const plannedBundles = [...stagedBundles.values()].flatMap(({ writer }) => writer.locations);
   let stagedRoot: RootArtifacts | undefined;
   let workspaceDirs: string[] = [];
   if (workspaceCandidate) {
@@ -2283,9 +2346,10 @@ async function buildWithPreflight(
       })
     : { native: new Set<string>(), registries: new Set<string>() };
   const deferred = new Set(
-    [...stagedBundles.values()].filter(
-      ({ location }) =>
-        deferredPaths.native.has(location.path) || deferredPaths.registries.has(location.path),
+    [...stagedBundles.values()].filter(({ writer }) =>
+      writer.locations.some(
+        ({ path: file }) => deferredPaths.native.has(file) || deferredPaths.registries.has(file),
+      ),
     ),
   );
   const nativeRoot = deferredPaths.native.size > 0 ? stagedRoot : undefined;
@@ -2294,7 +2358,9 @@ async function buildWithPreflight(
     const native = planRootArtifacts(repoRoot, nativeRoot, [], priorTracked, paths);
     if (native.conflicts.length === 0) {
       for (const bundle of deferred) {
-        if (deferredPaths.registries.has(bundle.location.path)) continue;
+        if (bundle.writer.locations.some(({ path: file }) => deferredPaths.registries.has(file))) {
+          continue;
+        }
         const entry = bundle.location.entry;
         const compatible = native.files.every((file) =>
           file.locations.every(
@@ -2318,7 +2384,7 @@ async function buildWithPreflight(
       const stagedBundle = stagedBundles.get(bundle);
       if (stagedBundle === undefined || deferred.has(stagedBundle)) continue;
       emitBundle(stagedBundle, guard);
-      staged.bundles.delete(stagedBundle.location.entry.identity);
+      for (const { entry } of stagedBundle.writer.locations) staged.bundles.delete(entry.identity);
     }
     plan.durationMs += performance.now() - start;
   }
@@ -2491,7 +2557,7 @@ async function buildWithPreflight(
   } else {
     for (const bundle of deferred) emitBundle(bundle, guard);
   }
-  const results = pluginBuilds.map((plugin) => buildOnePlugin(plugin, stagedBundles));
+  const results = pluginBuilds.map((plugin) => buildOnePlugin(plugin, bundleMembers));
   for (const result of results) result.artifacts.push(...workspaceArtifacts);
   const validation = await runValidate(
     targetPath,

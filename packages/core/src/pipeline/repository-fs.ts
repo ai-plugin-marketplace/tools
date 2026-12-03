@@ -134,6 +134,7 @@ interface RepositoryIo {
   failFast?: (() => boolean) | undefined;
   failures: Map<string, string>;
   errors: Set<unknown>;
+  normalizerErrors: Set<unknown>;
   outputErrors: Map<unknown, string>;
 }
 
@@ -141,6 +142,7 @@ export function observeRepositoryIo() {
   const io: RepositoryIo = {
     failures: new Map(),
     errors: new Set(),
+    normalizerErrors: new Set(),
     outputErrors: new Map(),
   };
   const fs = createObservingReader(io);
@@ -299,6 +301,10 @@ export function isRepositoryReadError(reader: InvocationRepositoryFs, error: unk
   return isObservedIoError(RepositoryReader.scope(readerProducer, reader).io, error);
 }
 
+export function isNormalizerError(reader: InvocationRepositoryFs, error: unknown): boolean {
+  return RepositoryReader.scope(readerProducer, reader).io?.normalizerErrors.has(error) === true;
+}
+
 export function isRepositoryWriteError(reader: InvocationRepositoryFs, error: unknown): boolean {
   return RepositoryReader.scope(readerProducer, reader).io?.outputErrors.has(error) === true;
 }
@@ -408,145 +414,35 @@ function createRepositoryFs(io?: RepositoryIo) {
     return present;
   }
 
-  function checkNormalizerSource(source: string): readonly (readonly [unknown, string])[] {
-    const failures: (readonly [unknown, string])[] = [];
-    function check<T>(file: string, read: () => T): T | undefined {
-      try {
-        return read();
-      } catch (error) {
-        if (!isMissing(error)) failures.push([error, file]);
-        return undefined;
-      }
-    }
-
-    const ancestors = new Set<string>();
-    function visit(file: string, selected?: ReadonlySet<string>): void {
-      const entry = check(file, () => nodeFs.lstatSync(file, { bigint: true }));
-      const stat = entry?.isSymbolicLink()
-        ? check(file, () => nodeFs.statSync(file, { bigint: true }))
-        : entry;
-      if (stat?.isFile()) {
-        check(file, () => {
-          nodeFs.closeSync(nodeFs.openSync(file, 'r'));
-        });
-      }
-      if (!stat?.isDirectory()) return;
-
-      const identity = `${String(stat.dev)}:${String(stat.ino)}`;
-      if (ancestors.has(identity)) return;
-      ancestors.add(identity);
-      const names = check(file, () => nodeFs.readdirSync(file));
-      if (names?.length === 0) {
-        // Listing an empty directory can succeed without search permission.
-        check(file, () => nodeFs.statSync(file + path.sep + '.'));
-      }
-      // Git lists the symlink itself. Its target supplies the entries below that path.
-      const children = entry?.isSymbolicLink() ? undefined : selected;
-      for (const name of names ?? []) {
-        const child = path.join(file, name);
-        if (children === undefined || children.has(child)) visit(child, children);
-      }
-      ancestors.delete(identity);
-    }
-
-    const selected = listNormalizerSource(source, (error, file) => failures.push([error, file]));
-    if (selected === undefined || selected.has(source)) visit(source, selected);
-    return failures;
-  }
-
-  function listNormalizerSource(
-    source: string,
-    onFailure: (error: unknown, file: string) => void,
-  ): ReadonlySet<string> | undefined {
-    let cwd = path.dirname(source);
-    const selected = new Set<string>();
-    function add(file: string): void {
-      const relative = path.relative(source, file);
-      if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
-        return;
-      }
-      // Git reports files. Include their parent directories up to the plugin source.
-      let entry = source;
-      selected.add(entry);
-      for (const segment of relative.split(path.sep)) {
-        entry = path.join(entry, segment);
-        selected.add(entry);
-      }
-    }
-    const onWarning = (line: string) => {
-      const unreadableDir = /^warning: could not open directory '(.*)\/': /.exec(line)?.[1];
-      if (unreadableDir === undefined) return;
-      const root = spawnSync('git', ['rev-parse', '--show-cdup'], { cwd, encoding: 'utf8' });
-      if (root.status !== 0) {
-        onFailure(new Error(line), source);
-        return;
-      }
-      add(path.resolve(cwd, root.stdout.trimEnd(), unreadableDir));
-    };
-    let listing = repositoryOptional(
-      listGitFiles(cwd, `:(literal)${path.basename(source)}`, onWarning, onFailure),
-    );
-    if (listing === undefined) {
-      // The plugin directory may itself be the worktree root.
-      cwd = source;
-      listing = repositoryOptional(listGitFiles(cwd, '.', onWarning, onFailure));
-    }
-    if (listing === undefined) return undefined;
-    for (const file of repositoryListing(listing)) {
-      if (file !== '') add(path.resolve(cwd, file));
-    }
-    return selected;
-  }
-
-  function runNormalizer<T>(operation: () => T, source: string, destination?: string): T {
+  function runNormalizer<T>(source: string, operation: () => T): T {
     if (io === undefined) return operation();
-
-    const failures = checkNormalizerSource(source);
     try {
       return operation();
     } catch (error) {
-      // Use the native exception from the normalizer. It may also return schema findings directly.
-      const code = repositoryErrorCode(error);
-      if (code === undefined || !(error instanceof Error) || io.errors.has(error)) throw error;
-
-      const file = 'path' in error && typeof error.path === 'string' ? error.path : undefined;
-      const syscall = 'syscall' in error ? error.syscall : undefined;
-      if (
-        code === 'ERR_ACCESS_DENIED' &&
-        'resource' in error &&
-        typeof error.resource === 'string'
-      ) {
-        if ('permission' in error && error.permission === 'FileSystemWrite') {
-          io.outputErrors.set(error, error.resource);
-        } else if ('permission' in error && error.permission === 'FileSystemRead') {
-          record(error, error.resource);
-        }
-      } else if (syscall === 'copyfile' && file !== undefined) {
-        if (copyFailedReadingSource(file, code)) {
-          record(error, file);
-        } else if ('dest' in error && typeof error.dest === 'string') {
-          io.outputErrors.set(error, error.dest);
-        }
-      } else if (typeof syscall === 'string') {
-        if (
-          destination !== undefined &&
-          file !== undefined &&
-          (file === destination || file.startsWith(destination + path.sep)) &&
-          syscall !== 'scandir' &&
-          syscall !== 'stat' &&
-          syscall !== 'lstat' &&
-          syscall !== 'realpath'
-        ) {
-          io.outputErrors.set(error, file);
-        } else {
-          record(error, file ?? source);
-        }
-      }
+      io.normalizerErrors.add(error);
+      if (!io.errors.has(error)) record(error, normalizerErrorPath(error, source));
       throw error;
-    } finally {
-      // Keep the native diagnostic when the normalizer reports the same path and error code.
-      for (const [error, file] of failures) record(error, file);
     }
+  }
+
+  function normalizerErrorPath(error: unknown, source: string): string {
+    if (!(error instanceof Error)) return source;
+    const code = repositoryErrorCode(error);
+    if (code === 'ERR_ACCESS_DENIED' && 'resource' in error && typeof error.resource === 'string') {
+      return error.resource;
+    }
+    const file = 'path' in error && typeof error.path === 'string' ? error.path : source;
+    if (
+      code !== undefined &&
+      'syscall' in error &&
+      error.syscall === 'copyfile' &&
+      'dest' in error &&
+      typeof error.dest === 'string' &&
+      !copyFailedReadingSource(file, code)
+    ) {
+      return error.dest;
+    }
+    return file;
   }
 
   function statResult(stat: nodeFs.Stats): RepositoryStat {
@@ -664,10 +560,6 @@ function createRepositoryFs(io?: RepositoryIo) {
   function listGitFiles(
     repoRoot: string,
     pattern: string,
-    onWarning = (line: string) => {
-      record(new Error(line), repoRoot);
-    },
-    onFailure?: (error: unknown, file: string) => void,
   ): RepositoryOptional<RepositoryListing<string>> {
     const { stdout, stderr, status, error } = spawnSync(
       'git',
@@ -688,19 +580,16 @@ function createRepositoryFs(io?: RepositoryIo) {
       return optionalResult(undefined);
     }
     if (error !== undefined || status !== 0) {
-      const failure =
-        error ?? new Error(stderr.trim() || 'Could not list repository files with Git');
-      if (onFailure === undefined) {
-        record(failure, repoRoot);
-        return optionalResult(undefined);
-      }
-      onFailure(failure, repoRoot);
-      return optionalResult(new RepositoryResult(repositoryRead, 'listing', []));
+      record(
+        error ?? new Error(stderr.trim() || 'Could not list repository files with Git'),
+        repoRoot,
+      );
+      return optionalResult(undefined);
     }
     // Git can report a failed repository read and still return a listing.
     for (const line of stderr.split('\n')) {
       if (/^warning: (unable to access|could not open directory) /.test(line)) {
-        onWarning(line);
+        record(new Error(line), repoRoot);
       }
     }
     return optionalResult(new RepositoryResult(repositoryRead, 'listing', stdout.split('\0')));
@@ -720,16 +609,7 @@ function createRepositoryFs(io?: RepositoryIo) {
     discoveryFailures(): number {
       return presenceFailures;
     },
-    runNormalizerBundle(
-      source: string,
-      destination: string,
-      bundle: (source: string, destination: string) => unknown,
-    ): void {
-      runNormalizer(() => bundle(source, destination), source, destination);
-    },
-    runNormalizerValidation<T>(pluginDir: string, validate: () => T): T {
-      return runNormalizer(validate, pluginDir);
-    },
+    runNormalizer,
     lstatSync(file: string): RepositoryOptional<RepositoryStat> {
       const stat = observe(file, () => nodeFs.lstatSync(file, allowMissing));
       return optionalResult(stat === undefined ? undefined : statResult(stat));
@@ -756,7 +636,7 @@ function createRepositoryFs(io?: RepositoryIo) {
         nodeFs.cpSync(source, destination, options);
       });
     },
-    listGitFiles: (repoRoot: string, pattern: string) => listGitFiles(repoRoot, pattern),
+    listGitFiles,
     isFileEntry,
     directoryExists,
     recordConfigError(file: string, error: unknown): void {

@@ -11,7 +11,7 @@ import * as path from 'node:path';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { build, buildWithOutcome, validate, type BuildOutcome } from '../index.js';
+import { build, buildWithOutcome, validate } from '../index.js';
 import {
   synthRegistryRepo,
   type SynthRegistryPlugin,
@@ -756,29 +756,15 @@ it
     expect(validation.findings.find(({ code }) => code === 'freshness-io')?.message).toContain(
       'ELOOP',
     );
-  } else if (relative === 'plugins/loop') {
-    expect(validation).toEqual({ passed: true, findings: [] });
   } else {
-    expect(validation).toStrictEqual({
-      passed: false,
-      findings: [
-        {
-          severity: 'hard',
-          code: 'freshness-io',
-          message: `ELOOP: too many symbolic links encountered, stat '${file}' ('${file}')`,
-        },
-      ],
-    });
+    expect(validation).toEqual({ passed: true, findings: [] });
   }
   expect((await buildWithOutcome(repo.repoRoot, { failFast: true })).validation).toEqual(
     validation,
   );
 });
 
-async function expectBuildArtifacts(
-  root: string,
-  expectedValidation: BuildOutcome['validation'] = { passed: true, findings: [] },
-) {
+async function expectBuildArtifacts(root: string) {
   const legacy = await build(root, { failFast: true });
   expect(await validate(root)).toEqual({ passed: true, findings: [] });
   const snapshot = (results: typeof legacy) =>
@@ -790,7 +776,7 @@ async function expectBuildArtifacts(
 
   const { results, validation } = await buildWithOutcome(root, { failFast: true });
   expect(snapshot(results)).toEqual(artifacts);
-  expect(validation).toStrictEqual(expectedValidation);
+  expect(validation).toEqual({ passed: true, findings: [] });
 }
 
 it
@@ -815,17 +801,7 @@ it
 
     fs.chmodSync(source, 0o111);
     try {
-      const directory = path.resolve(target);
-      await expectBuildArtifacts(target, {
-        passed: false,
-        findings: [
-          {
-            severity: 'hard',
-            code: 'freshness-io',
-            message: `EACCES: permission denied, scandir '${directory}' ('${directory}')`,
-          },
-        ],
-      });
+      await expectBuildArtifacts(target);
       expect(fs.readFileSync(path.join(source, 'hooks/hooks.json'), 'utf-8')).toBe(
         '{\n  "hooks": {}\n}\n',
       );
@@ -938,16 +914,7 @@ it
     } else {
       fs.writeFileSync(input, '{}', { mode: 0 });
     }
-    await expectBuildArtifacts(root, {
-      passed: false,
-      findings: [
-        {
-          code: 'freshness-io',
-          severity: 'hard',
-          message: `EACCES: permission denied, open '${input}' ('${input}')`,
-        },
-      ],
-    });
+    await expectBuildArtifacts(root);
   },
 );
 
@@ -1066,17 +1033,6 @@ it.each([
   );
 });
 
-it('documents source checks and sibling findings in the changeset', () => {
-  const changeset = fs.readFileSync(
-    new URL('../../../../.changeset/build-validation-outcome.md', import.meta.url),
-    'utf-8',
-  );
-  expect(changeset).toContain('Sibling findings are best effort after a read failure.');
-  expect(changeset).toContain(
-    'The reader skips Git-ignored entries, follows symlinks with cycle protection, lists directories, and opens and closes regular files for reading without parsing them.',
-  );
-});
-
 it('keeps caller-owned options out of public validation state', async () => {
   repo = claudeRepo();
   const outcomeFindings = [
@@ -1098,7 +1054,7 @@ it('keeps caller-owned options out of public validation state', async () => {
 it
   .skipIf(process.platform === 'win32' || process.getuid?.() === 0)
   .each(['custom/agent.md', '.claude-plugin/plugin.json'])(
-  'keeps the native schema finding and reports unreadable Claude input %s',
+  'keeps the native validation for an unreadable Claude %s',
   async (relative) => {
     repo = synthRegistryRepo([
       {
@@ -1113,35 +1069,26 @@ it
     const input = path.join(repo.repoRoot, 'plugins', 'test', relative);
     fs.chmodSync(input, 0o000);
     try {
-      const legacyFindings =
-        relative === 'custom/agent.md'
-          ? []
-          : [
-              {
-                code: 'schema-invalid',
-                severity: 'hard',
-                plugin: 'test',
-                message: '.claude-plugin/plugin.json is not valid JSON',
-                hint: `fix the JSON syntax in ${input}`,
-              },
-            ];
-      expect((await validate(repo.repoRoot)).findings).toStrictEqual(legacyFindings);
-      expect((await buildWithOutcome(repo.repoRoot)).validation).toStrictEqual({
+      const { validation } = await buildWithOutcome(repo.repoRoot);
+      if (relative === 'custom/agent.md') {
+        expect(validation).toEqual({ passed: true, findings: [] });
+        return;
+      }
+      expect(validation).toStrictEqual({
         passed: false,
         findings: [
-          ...legacyFindings,
           {
-            code: 'freshness-io',
+            code: 'schema-invalid',
             severity: 'hard',
-            message: `EACCES: permission denied, open '${input}' ('${input}')`,
+            plugin: 'test',
+            message: '.claude-plugin/plugin.json is not valid JSON',
+            hint: `fix the JSON syntax in ${input}`,
           },
         ],
       });
-      if (legacyFindings.length > 0) {
-        await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toThrow(
-          'schema-invalid',
-        );
-      }
+      await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toThrow(
+        'schema-invalid',
+      );
     } finally {
       fs.chmodSync(input, 0o644);
     }
@@ -1151,7 +1098,7 @@ it
 it.skipIf(process.platform === 'win32').each([
   ['loop', 'broken.mdc'],
   ['dangling link', 'missing.mdc'],
-])('checks a Cursor rule %s before directory entry selection', async (kind, target) => {
+])('skips a Cursor rule %s during directory entry selection', async (_kind, target) => {
   repo = synthRegistryRepo([
     {
       name: 'test',
@@ -1165,17 +1112,7 @@ it.skipIf(process.platform === 'win32').each([
   fs.symlinkSync(target, link);
   expect(await validate(repo.repoRoot)).toEqual({ findings: [], passed: true });
   const { validation } = await buildWithOutcome(repo.repoRoot);
-  const findings =
-    kind === 'loop'
-      ? [
-          {
-            severity: 'hard',
-            code: 'freshness-io',
-            message: `ELOOP: too many symbolic links encountered, stat '${link}' ('${link}')`,
-          },
-        ]
-      : [];
-  expect(validation).toStrictEqual({ passed: kind === 'dangling link', findings });
+  expect(validation).toEqual({ passed: true, findings: [] });
 });
 
 it.skipIf(process.platform === 'win32').each(['name: false\ndescription: false', 'name: ['])(

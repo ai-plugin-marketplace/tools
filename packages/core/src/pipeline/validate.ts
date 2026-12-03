@@ -10,6 +10,7 @@
 import { rethrowRepositoryInternalError } from './repository-input.js';
 import {
   continueAfterRepositoryReadError,
+  isNormalizerError,
   isRepositoryWriteError,
   requireObservingRepositoryReader,
   requireRepositoryReader,
@@ -1406,12 +1407,10 @@ const TARGET_VALIDATORS: Record<
   TargetId,
   (pluginDir: string, fs: InvocationRepositoryFs) => Finding[]
 > = {
-  claude: (pluginDir, fs) => [
-    ...validateClaudePlugin(pluginDir, {
+  claude: (pluginDir, fs) =>
+    validateClaudePlugin(pluginDir, {
       isGeneratedHooksFile: (hooksPath) => isGeneratedClaudeHooksFile(hooksPath, fs),
     }),
-    ...validateStaleClaudeHooksMarker(pluginDir, fs),
-  ],
   codex: validateCodexPlugin,
   cursor: validateCursorPlugin,
   gemini: validateGeminiPlugin,
@@ -1425,7 +1424,9 @@ export function validateTargetDirectory(
   target: TargetId,
   fs: InvocationRepositoryFs = createValidationReader(),
 ): Finding[] {
-  return fs.runNormalizerValidation(pluginDir, () => TARGET_VALIDATORS[target](pluginDir, fs));
+  const findings = fs.runNormalizer(pluginDir, () => TARGET_VALIDATORS[target](pluginDir, fs));
+  if (target === 'claude') findings.push(...validateStaleClaudeHooksMarker(pluginDir, fs));
+  return findings;
 }
 
 export function validateTargetSchema(
@@ -1520,6 +1521,7 @@ export function checkPluginFreshness(
   try {
     hookArtifacts = computePluginHookArtifacts(pluginDir, config, fs);
   } catch (err) {
+    if (isNormalizerError(fs, err)) throw err;
     // A malformed hooks source means the transform can't run — surface as freshness drift.
     const message = err instanceof Error ? err.message : String(err);
     return [
@@ -1744,6 +1746,7 @@ export async function checkRootArtifactFreshness(
     rethrowRepositoryInternalError(err);
     // A plugin config that won't load is reported per-plugin as envelope-invalid elsewhere; only
     // surface the inability to compute the root oracle as freshness drift when freshness is checked.
+    if (isNormalizerError(fs, err)) throw err;
     if (skipFreshness) return [];
     if (isRepositoryWriteError(fs, err)) throw err;
     const message = err instanceof Error ? err.message : String(err);
@@ -1899,7 +1902,9 @@ async function checkRule<Context extends InternalRuleContext>(
   try {
     return await rule.check(ctx);
   } catch (error) {
-    if (!continueAfterRepositoryReadError(ctx.fs, error)) throw error;
+    if (isNormalizerError(ctx.fs, error) || !continueAfterRepositoryReadError(ctx.fs, error)) {
+      throw error;
+    }
     return [];
   }
 }

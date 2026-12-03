@@ -474,7 +474,7 @@ async function publicBuildSnapshot(
   root: string,
   coreEntry: string,
   includeOutcome: boolean,
-  removeFirstTarget = false,
+  { removeFirstTarget = false, withoutGit = false } = {},
 ): Promise<PublicBuildSnapshot> {
   const output = await runProbe(
     root,
@@ -482,6 +482,7 @@ async function publicBuildSnapshot(
       import * as api from ${JSON.stringify(coreEntry)};
       const root = process.argv[1];
       if (${String(removeFirstTarget)}) api.listTargets().shift();
+      if (${String(withoutGit)}) process.env.PATH = '';
       const summarize = (results) => results.map(({ plugin, pluginDir, artifacts }) => ({
         plugin, pluginDir, artifacts,
       }));
@@ -594,7 +595,7 @@ it('preserves Kiro agent bytes without freezing Object.prototype', async () => {
 });
 
 it.each(['undefined', 'null'])(
-  'matches the build rejection for a repo config whose default resolves to %s',
+  'matches main for a repo config whose default resolves to %s',
   async (value) => {
     repo = synthRegistryRepo([claude]);
     const root = repo.repoRoot;
@@ -628,11 +629,7 @@ it.each(['undefined', 'null'])(
     const baseline = await probe(mainCore ?? core, 'build');
     if (value === 'undefined') {
       expect(baseline).toEqual({ plugins: ['demo'] });
-      const message = `aipm.repo.ts at ${config} has no default export. Export the result of the matching \`define*({...})\` call as default.`;
-      expect(await probe(core, 'buildWithOutcome')).toEqual({
-        passed: false,
-        findings: [{ code: 'freshness-io', severity: 'hard', message: `${message} ('${config}')` }],
-      });
+      expect(await probe(core, 'buildWithOutcome')).toStrictEqual({ passed: true, findings: [] });
     } else {
       const issues = [
         {
@@ -805,9 +802,10 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
   });
 
   it.for([
-    { description: 'readable malformed', mode: 0o644 },
-    { description: 'unreadable', mode: 0o000 },
-  ])('validates $description Open Plugins mcp.json', async ({ mode }, { skip }) => {
+    { description: 'readable malformed', mode: 0o644, oversized: false },
+    { description: 'unreadable', mode: 0o000, oversized: false },
+    { description: 'oversized', mode: 0o644, oversized: true },
+  ])('validates $description Open Plugins mcp.json', async ({ mode, oversized }, { skip }) => {
     if (mainCore === undefined) throw new Error(mainEntryHint);
     skip(mode === 0 && requiresPermissions);
     repo = synthRegistryRepo([
@@ -827,6 +825,7 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     await exec('git', ['init', '--quiet', root]);
     await exec('git', ['-C', root, 'add', 'plugins/demo/mcp.json']);
     fs.writeFileSync(path.join(root, '.gitignore'), '/plugins/demo/mcp.json\n');
+    if (oversized) fs.truncateSync(mcp, 2 ** 31);
     fs.chmodSync(mcp, mode);
     try {
       const results = [{ plugin: 'demo', pluginDir, artifacts: [] }];
@@ -838,21 +837,8 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
       } as const;
       const legacy = { build: { results }, validation: { passed: true, findings: [finding] } };
       expect(await publicBuildSnapshot(root, mainCore, false)).toStrictEqual(legacy);
-      const validation =
-        mode === 0
-          ? {
-              passed: false,
-              findings: [
-                finding,
-                {
-                  severity: 'hard',
-                  code: 'freshness-io',
-                  message: `EACCES: permission denied, open '${mcp}' ('${mcp}')`,
-                },
-              ],
-            }
-          : legacy.validation;
-      const outcome = { result: { results, validation } };
+      // The Open Plugins validator reports its mcp.json read errors as a soft schema finding.
+      const outcome = { result: { results, validation: legacy.validation } };
       expect(await publicBuildSnapshot(root, core, true)).toStrictEqual({
         ...legacy,
         outcome,
@@ -863,7 +849,15 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     }
   });
 
-  it.skipIf(requiresPermissions)('skips a Git-ignored symlink in the plugin source', async () => {
+  it.skipIf(requiresPermissions).each([
+    { entry: 'unused file', checkout: 'Git worktree' },
+    { entry: 'empty directory', checkout: 'Git worktree' },
+    { entry: 'ignored cache symlink', checkout: 'Git worktree' },
+    { entry: 'unused file', checkout: 'source archive' },
+    { entry: 'empty directory', checkout: 'source archive' },
+    { entry: 'empty directory visited by skill discovery', checkout: 'source archive' },
+    { entry: 'unused file', checkout: 'worktree without Git on PATH' },
+  ] as const)('preserves a Cursor $entry in a $checkout', async ({ entry, checkout }) => {
     if (mainCore === undefined) throw new Error(mainEntryHint);
     repo = synthRegistryRepo([
       {
@@ -874,25 +868,53 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     ]);
     const root = repo.repoRoot;
     const pluginDir = path.join(root, 'plugins/demo');
+    const input = path.join(
+      pluginDir,
+      entry === 'empty directory' && checkout === 'source archive' ? 'node_modules' : 'unused',
+    );
     const cache = path.join(root, 'cache');
-    await exec('git', ['init', '--quiet', root]);
-    fs.writeFileSync(path.join(root, '.gitignore'), '/plugins/demo/ignored-cache\n/cache/\n');
-    fs.mkdirSync(cache);
-    fs.symlinkSync(cache, path.join(pluginDir, 'ignored-cache'), 'dir');
-    fs.chmodSync(cache, 0o000);
+    if (checkout !== 'source archive') await exec('git', ['init', '--quiet', root]);
+    if (entry === 'unused file') {
+      fs.writeFileSync(input, 'unused', { mode: 0o000 });
+    } else if (entry.startsWith('empty directory')) {
+      fs.mkdirSync(input, { mode: 0o444 });
+    } else {
+      fs.writeFileSync(path.join(root, '.gitignore'), '/plugins/demo/unused\n/cache/\n');
+      fs.mkdirSync(cache, { mode: 0o000 });
+      fs.symlinkSync(cache, input, 'dir');
+    }
     try {
       const results = [{ plugin: 'demo', pluginDir, artifacts: [] }];
       const validation = { passed: true, findings: [] };
       const legacy = { build: { results }, validation };
-      const outcome = { result: { results, validation } };
-      expect(await publicBuildSnapshot(root, mainCore, false)).toStrictEqual(legacy);
-      expect(await publicBuildSnapshot(root, core, true)).toStrictEqual({
+      const marker = path.join(input, '.git');
+      const outcome = {
+        result: {
+          results,
+          validation:
+            entry === 'empty directory visited by skill discovery'
+              ? {
+                  passed: false,
+                  findings: [
+                    {
+                      severity: 'hard',
+                      code: 'freshness-io',
+                      message: `EACCES: permission denied, stat '${marker}' ('${marker}')`,
+                    },
+                  ],
+                }
+              : validation,
+        },
+      };
+      const options = { withoutGit: checkout === 'worktree without Git on PATH' };
+      expect(await publicBuildSnapshot(root, mainCore, false, options)).toStrictEqual(legacy);
+      expect(await publicBuildSnapshot(root, core, true, options)).toStrictEqual({
         ...legacy,
         outcome,
         failFastOutcome: outcome,
       });
     } finally {
-      fs.chmodSync(cache, 0o755);
+      fs.chmodSync(entry === 'ignored cache symlink' ? cache : input, 0o700);
     }
   });
 
@@ -1421,33 +1443,240 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
             ...(target === 'open-plugins' ? {} : { hint }),
           });
         }
-        if (kind === 'unreadable' || kind === 'write-only') {
-          findings.push({
-            severity: 'hard',
-            code: 'freshness-io',
-            message: `EACCES: permission denied, open '${input}' ('${input}')`,
-          });
-        }
         expect(outcome.validate).toStrictEqual({ result: { findings, passed: false } });
       },
     );
   });
 
-  it.skipIf(requiresPermissions)('rejects a copy into a non-writable Gemini bundle', async () => {
-    repo = synthRegistryRepo([
-      {
-        name: 'demo',
-        targets: ['gemini'],
-        files: { 'gemini-extension.json': '{"name":"demo","version":"0.0.1"}' },
-      },
-    ]);
+  it.each(['build', 'freshness'] as const)(
+    'reports an escaped Gemini bundler exception during %s',
+    async (phase) => {
+      if (mainCore === undefined) throw new Error(mainEntryHint);
+      repo = synthRegistryRepo([
+        {
+          name: 'demo',
+          targets: ['gemini'],
+          files: { 'gemini-extension.json': '{"name":"demo","version":"0.0.1"}' },
+        },
+      ]);
+      const root = repo.repoRoot;
+      const pluginDir = path.join(root, 'plugins/demo');
+      const destination = path.join(root, 'dist/gemini/demo/gemini-extension.json');
+      const output = await runProbe(
+        root,
+        `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import * as main from ${JSON.stringify(mainCore)};
+        import { buildWithOutcome } from ${JSON.stringify(core)};
+        const root = process.argv[1];
+        const phase = ${JSON.stringify(phase)};
+        const copy = fs.copyFileSync;
+        const failure = new Error('Gemini copy interrupted');
+        fs.copyFileSync = (source, dest, ...args) => {
+          const matches = phase === 'build'
+            ? dest === ${JSON.stringify(destination)}
+            : dest.includes('aipm-freshness-');
+          if (matches) throw failure;
+          return copy(source, dest, ...args);
+        };
+        syncBuiltinESMExports();
+        async function settle(operation) {
+          try {
+            return { result: await operation() };
+          } catch (error) {
+            return { message: error.message, original: error === failure };
+          }
+        }
+        console.log(JSON.stringify({
+          main: await settle(async () => {
+            await main.build(root, { failFast: true });
+            return main.validate(root);
+          }),
+          failFast: await settle(() => buildWithOutcome(root, { failFast: true })),
+          outcome: await settle(() => buildWithOutcome(root)),
+        }, (key, value) => key === 'durationMs' ? undefined : value));
+      `,
+      );
+      const rejection = { message: 'Gemini copy interrupted', original: true };
+      const results =
+        phase === 'build'
+          ? []
+          : [
+              {
+                plugin: 'demo',
+                pluginDir,
+                artifacts: [{ path: destination, source: 'demo', target: 'gemini' }],
+              },
+            ];
+      expect(JSON.parse(output)).toStrictEqual({
+        main: rejection,
+        failFast: rejection,
+        outcome: {
+          result: {
+            results,
+            validation: {
+              passed: false,
+              findings: [
+                {
+                  severity: 'hard',
+                  code: 'freshness-io',
+                  message: `Gemini copy interrupted ('${pluginDir}')`,
+                },
+              ],
+            },
+          },
+        },
+      });
+    },
+  );
+
+  it.each(['build', 'freshness'] as const)(
+    'reports an escaped Claude hook parser exception during %s',
+    async (phase) => {
+      if (mainCore === undefined) throw new Error(mainEntryHint);
+      repo = synthRegistryRepo([claude]);
+      const root = repo.repoRoot;
+      const hooks = path.join(root, 'plugins/demo/hooks/claude.yaml');
+      const output = await runProbe(
+        root,
+        `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        import * as main from ${JSON.stringify(mainCore)};
+        import { buildWithOutcome } from ${JSON.stringify(core)};
+        const root = process.argv[1];
+        const read = fs.readFileSync;
+        let hookReads = 0;
+        fs.readFileSync = (file, ...args) => {
+          if (file === ${JSON.stringify(hooks)} &&
+              ++hookReads ${phase === 'build' ? '<= 2' : '=== 3'}) return 'hooks: false';
+          return read(file, ...args);
+        };
+        syncBuiltinESMExports();
+        async function settle(operation) {
+          hookReads = 0;
+          try {
+            const { results, validation } = await operation();
+            return { reads: hookReads, plugins: results.map(({ plugin }) => plugin), validation };
+          } catch (error) {
+            return { reads: hookReads, name: error.name, message: error.message };
+          }
+        }
+        console.log(JSON.stringify({
+          main: await settle(() => main.build(root, { failFast: true }).then(results => ({ results }))),
+          failFast: await settle(() => buildWithOutcome(root, { failFast: true })),
+          outcome: await settle(() => buildWithOutcome(root)),
+        }));
+        `,
+      );
+      const message = JSON.stringify(
+        [
+          {
+            expected: 'record',
+            code: 'invalid_type',
+            path: ['hooks'],
+            message: 'Invalid input: expected record, received boolean',
+          },
+        ],
+        null,
+        2,
+      );
+      const rejection = { name: 'ZodError', message };
+      expect(JSON.parse(output)).toStrictEqual({
+        main: phase === 'build' ? { ...rejection, reads: 2 } : { plugins: ['demo'], reads: 2 },
+        failFast: { ...rejection, reads: phase === 'build' ? 1 : 3 },
+        outcome: {
+          reads: phase === 'build' ? 1 : 3,
+          plugins: phase === 'build' ? [] : ['demo'],
+          validation: {
+            passed: false,
+            findings: [
+              { severity: 'hard', code: 'freshness-io', message: `${message} ('${hooks}')` },
+            ],
+          },
+        },
+      });
+    },
+  );
+
+  it('reports an escaped Gemini bundler exception during root artifact validation', async () => {
+    repo = synthRegistryRepo(
+      [
+        {
+          name: 'demo',
+          targets: ['gemini'],
+          files: { 'gemini-extension.json': '{"name":"demo","version":"0.0.1"}' },
+        },
+      ],
+      { name: 'workspace' },
+    );
     const root = repo.repoRoot;
-    const bundle = path.join(root, 'dist/gemini/demo');
-    const source = path.join(root, 'plugins/demo/gemini-extension.json');
-    const destination = path.join(bundle, 'gemini-extension.json');
     const output = await runProbe(
       root,
       `
+      import fs from 'node:fs';
+      import path from 'node:path';
+      import { syncBuiltinESMExports } from 'node:module';
+      import { buildWithOutcome } from ${JSON.stringify(core)};
+      const root = process.argv[1];
+      const failure = new Error('Gemini root bundle interrupted');
+      const copy = fs.copyFileSync;
+      let rootBundles = 0;
+      fs.copyFileSync = (source, dest, ...args) => {
+        if (path.basename(path.dirname(dest)).startsWith('aipm-root-gemini-') && ++rootBundles === 3) {
+          throw failure;
+        }
+        return copy(source, dest, ...args);
+      };
+      syncBuiltinESMExports();
+      async function run(failFast) {
+        rootBundles = 0;
+        try {
+          const { results, validation } = await buildWithOutcome(root, { failFast });
+          return { plugins: results.map(({ plugin }) => plugin), validation };
+        } catch (error) {
+          return { message: error.message, original: error === failure };
+        }
+      }
+      console.log(JSON.stringify({ failFast: await run(true), outcome: await run(false) }));
+      `,
+    );
+    expect(JSON.parse(output)).toStrictEqual({
+      failFast: { message: 'Gemini root bundle interrupted', original: true },
+      outcome: {
+        plugins: ['demo'],
+        validation: {
+          passed: false,
+          findings: [
+            {
+              severity: 'hard',
+              code: 'freshness-io',
+              message: `Gemini root bundle interrupted ('${path.join(root, 'plugins/demo')}')`,
+            },
+          ],
+        },
+      },
+    });
+  });
+
+  it.skipIf(requiresPermissions)(
+    'reports an escaped copy error for a non-writable Gemini bundle',
+    async () => {
+      repo = synthRegistryRepo([
+        {
+          name: 'demo',
+          targets: ['gemini'],
+          files: { 'gemini-extension.json': '{"name":"demo","version":"0.0.1"}' },
+        },
+      ]);
+      const root = repo.repoRoot;
+      const bundle = path.join(root, 'dist/gemini/demo');
+      const source = path.join(root, 'plugins/demo/gemini-extension.json');
+      const destination = path.join(bundle, 'gemini-extension.json');
+      const output = await runProbe(
+        root,
+        `
       import fs from 'node:fs';
       import { syncBuiltinESMExports } from 'node:module';
       import * as main from ${JSON.stringify(mainCore)};
@@ -1476,19 +1705,37 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
       }
       console.log(JSON.stringify({
         main: await run(main.build),
-        outcome: await run(buildWithOutcome),
+        failFast: await run((root) => buildWithOutcome(root, { failFast: true })),
+        outcome: await buildWithOutcome(root),
       }));
     `,
-    );
-    const rejection = {
-      code: 'EACCES',
-      message: `EACCES: permission denied, copyfile '${source}' -> '${destination}'`,
-    };
-    expect(JSON.parse(output)).toEqual({ main: rejection, outcome: rejection });
-  });
+      );
+      const rejection = {
+        code: 'EACCES',
+        message: `EACCES: permission denied, copyfile '${source}' -> '${destination}'`,
+      };
+      expect(JSON.parse(output)).toStrictEqual({
+        main: rejection,
+        failFast: rejection,
+        outcome: {
+          results: [],
+          validation: {
+            passed: false,
+            findings: [
+              {
+                severity: 'hard',
+                code: 'freshness-io',
+                message: `${rejection.message} ('${destination}')`,
+              },
+            ],
+          },
+        },
+      });
+    },
+  );
 
   it.skipIf(process.platform !== 'linux').each(['read-only temp directory', 'long bundle path'])(
-    'returns a hard freshness finding for a %s after a successful build',
+    'reports a freshness failure for a %s after a successful build',
     async (fixture) => {
       if (fixture === 'read-only temp directory' && requiresPermissions) return;
       const readOnly = fixture === 'read-only temp directory';
@@ -1531,7 +1778,8 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
         console.log(JSON.stringify({
           build: await settle(() => main.build(root, options)),
           validate: await settle(() => main.validate(root)),
-          outcome: await settle(() => buildWithOutcome(root, options)),
+          failFast: await settle(() => buildWithOutcome(root, options)),
+          outcome: await settle(() => buildWithOutcome(root)),
         }, (key, value) =>
           key === 'durationMs' ? undefined :
           typeof value === 'string' ? value.replace(/aipm-freshness-(?!XXXXXX)[a-zA-Z0-9]{6}/g, 'aipm-freshness-TEMP') : value,
@@ -1561,24 +1809,26 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
           })),
         },
       ];
+      const outcome = {
+        result: {
+          results,
+          validation: {
+            passed: false,
+            findings: [
+              {
+                code: 'freshness-io',
+                severity: 'hard',
+                message: `${rejection.message} ('${readOnly ? prefix : destination}')`,
+              },
+            ],
+          },
+        },
+      };
       expect(JSON.parse(output)).toStrictEqual({
         build: { result: results },
         validate: rejection,
-        outcome: {
-          result: {
-            results,
-            validation: {
-              passed: false,
-              findings: [
-                {
-                  code: 'freshness-io',
-                  severity: 'hard',
-                  message: `${rejection.message} ('${readOnly ? prefix : destination}')`,
-                },
-              ],
-            },
-          },
-        },
+        failFast: readOnly ? outcome : rejection,
+        outcome,
       });
     },
   );
@@ -1870,8 +2120,11 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     const build = {
       rejection: `Build produced 2 hard validation finding(s):\n  [demo] envelope-adherence: ${manifest}\n  [demo] envelope-adherence: ${directory}`,
     };
-    expect(await publicBuildSnapshot(root, mainCore, false, true)).toEqual({ validation, build });
-    expect(await publicBuildSnapshot(root, core, true, true)).toEqual({
+    expect(await publicBuildSnapshot(root, mainCore, false, { removeFirstTarget: true })).toEqual({
+      validation,
+      build,
+    });
+    expect(await publicBuildSnapshot(root, core, true, { removeFirstTarget: true })).toEqual({
       validation,
       build,
       outcome: {
@@ -2678,17 +2931,7 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
       );
       const message = `EACCES: permission denied, open '${file}'`;
       const rejection = { code: 'EACCES', message };
-      const source = path.join(repo.repoRoot, 'plugins/alpha/marketplace.json');
       const findings = [
-        ...(linked
-          ? [
-              {
-                severity: 'hard',
-                code: 'freshness-io',
-                message: `EACCES: permission denied, open '${source}' ('${source}')`,
-              },
-            ]
-          : []),
         { severity: 'hard', code: 'freshness-io', message: `${message} ('${file}')` },
       ];
       expect(JSON.parse(output)).toEqual({
@@ -2703,7 +2946,7 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
   );
 
   it.skipIf(requiresPermissions)(
-    'reports an unreadable hand-authored registry at its source and alias',
+    'reports an unreadable hand-authored registry at its alias',
     async () => {
       repo = synthRegistryRepo([
         {
@@ -2728,11 +2971,6 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
       expect(outcome.validation).toEqual({
         passed: false,
         findings: [
-          {
-            severity: 'hard',
-            code: 'freshness-io',
-            message: `EACCES: permission denied, open '${source}' ('${source}')`,
-          },
           {
             severity: 'hard',
             code: 'freshness-io',
@@ -2827,7 +3065,7 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
   );
 
   it.skipIf(requiresPermissions)(
-    'reports a blocked rule symlink and skips its ignored sibling directory',
+    'preserves validation with a blocked Cursor rule symlink',
     async () => {
       repo = synthRegistryRepo(cursorPlugins);
       const root = repo.repoRoot;
@@ -2849,16 +3087,8 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
     `,
       );
       expect(legacy.validation).toEqual({ findings: [], passed: true });
-      expect(outcome.validation).toStrictEqual({
-        passed: false,
-        findings: [
-          {
-            severity: 'hard',
-            code: 'freshness-io',
-            message: `EACCES: permission denied, stat '${alias}' ('${alias}')`,
-          },
-        ],
-      });
+      // Cursor skips symlinked rule entries during directory validation.
+      expect(outcome.validation).toStrictEqual({ passed: true, findings: [] });
     },
   );
 
@@ -2965,7 +3195,7 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
       expect(legacy.validation).toEqual({ passed: true, findings: [] });
       expect(outcome.validation).toEqual({
         passed: false,
-        findings: enumerated ? [finding(source)] : [finding(source), finding(alias)],
+        findings: enumerated ? [finding(source)] : [finding(alias)],
       });
     },
   );
@@ -3094,16 +3324,9 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
       ${prepare}
     `,
     );
-    const input = path.join(repo.repoRoot, 'plugins/demo', relative);
-    expect(legacy.validation).toEqual({ passed: true, findings: [] });
-    expect(outcome.validation.passed).toBe(false);
-    expect(io).toEqual([
-      {
-        severity: 'hard',
-        code: 'freshness-io',
-        message: `EACCES: permission denied, open '${input}' ('${input}')`,
-      },
-    ]);
+    expect(legacy.validation).toStrictEqual({ passed: true, findings: [] });
+    expect(outcome.validation).toStrictEqual({ passed: true, findings: [] });
+    expect(io).toStrictEqual([]);
   });
 
   it.each(['directory', 'file', 'invalid'])(
@@ -3879,7 +4102,7 @@ it.skipIf(requiresPermissions).each([
     files: { '.cursor-plugin/plugin.json': '{"name":"demo","version":"0.0.1"}' },
   },
 ] as const)(
-  'reports a denied $target $directory lookup before normalization',
+  'preserves validation when the $target $directory lookup is denied',
   async ({ target, directory, files }) => {
     repo = synthRegistryRepo([{ name: 'demo', targets: [target], files }], {
       name: 'workspace',
@@ -3903,20 +4126,10 @@ it.skipIf(requiresPermissions).each([
       for (const failFast of [false, true]) {
         outcomes.push(await commandSnapshot(root, core, 'buildWithOutcome', undefined, failFast));
       }
+      // The normalizer treats the failed directory lookup as absence.
       const expected = {
         build: legacy.build,
-        validate: {
-          result: {
-            passed: false,
-            findings: [
-              {
-                severity: 'hard',
-                code: 'freshness-io',
-                message: `EACCES: permission denied, stat '${input}' ('${input}')`,
-              },
-            ],
-          },
-        },
+        validate: { result: { passed: true, findings: [] } },
       };
       expect(outcomes).toStrictEqual([expected, expected]);
     } finally {
@@ -4144,7 +4357,6 @@ it.skipIf(requiresPermissions)(
     fs.renameSync(path.join(root, 'plugins'), path.join(root, 'storage'));
     fs.symlinkSync('storage', path.join(root, 'plugins'), 'dir');
     const skill = path.join(root, 'storage/demo/docs/project/SKILL.md');
-    const alias = path.join(root, 'plugins/demo/docs/project/SKILL.md');
     fs.mkdirSync(path.dirname(skill), { recursive: true });
     fs.writeFileSync(skill, '---\nname: project\n---\n', { mode: 0 });
 
@@ -4159,11 +4371,6 @@ it.skipIf(requiresPermissions)(
     expect(JSON.parse(output)).toEqual({
       passed: false,
       findings: [
-        {
-          severity: 'hard',
-          code: 'freshness-io',
-          message: `EACCES: permission denied, open '${alias}' ('${alias}')`,
-        },
         {
           severity: 'hard',
           code: 'freshness-io',

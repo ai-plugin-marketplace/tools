@@ -32,26 +32,21 @@ Then ask your agent to _"add AI plugin marketplace support to this repo"_ and th
 | [`@ai-plugin-marketplace/cli`](./packages/cli)   | `aipm` binary. Thin wrapper around `core`.                 |
 
 For programmatic builds that need both per-plugin results and standalone validation findings, use
-`buildWithOutcome()`. The invocation’s reader covers core’s own repository reads and checks
-negative presence results for lookup errors. Failed reads produce hard, plugin-free
-`freshness-io` findings and set `validation.passed` to false. The normalizer, subprocesses,
-and the config loader perform their own reads. Read failures surfaced by these calls produce
-a rejection during a fail-fast build or a hard finding in a returned outcome.
+`buildWithOutcome()`. The invocation’s reader covers core’s own repository reads, including
+top-level config lookups. It checks negative presence results for lookup errors and reports failed
+reads as hard, plugin-free `freshness-io` findings.
 
-Before each normalizer validator or bundler call, core checks the plugin source entries selected by
-Git for freshness (tracked and untracked entries that Git includes), or all entries outside a Git
-checkout. It skips ignored entries, follows symlinks with cycle protection, lists directories, and
-opens and closes regular files for reading. Errors other than `ENOENT` add a hard, plugin-free
-`freshness-io` finding at the failed path. Compared with main, an unreadable entry in that selection
-now fails validation even when no target uses that entry.
-
-The config module, its imports, and other config-loader reads are outside reader provenance.
-A config load failure still prevents a passing outcome.
+The normalizer’s internal reads and error handling, subprocess reads, and config-loader reads are
+outside the reader’s scope. As on main, the normalizer may treat a failed read as absence or
+return a schema finding, such as the soft finding for an unreadable Open Plugins `mcp.json`.
+A config load failure or an exception that escapes the normalizer prevents a passing outcome.
+With `failFast` enabled, an escaped normalizer exception rejects with the original error. Otherwise
+it produces a hard finding.
 
 Compiled parity covers main’s Open Plugins root `plugin.json` requirement and Kiro’s migration
 advisory for a legacy `POWER.md`. Legacy `validate()` now removes its temporary bundle
-directory when freshness regeneration throws. See [core operations](./packages/core/README.md#operations)
-for the other parity guarantees, reader scope, and exclusions.
+directory when freshness regeneration throws. Main leaves the partial directory. See
+[core operations](./packages/core/README.md#operations) for the full contract.
 
 Plugin authors depend only on `@ai-plugin-marketplace/cli`. The consumer flow:
 

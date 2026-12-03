@@ -23,7 +23,6 @@ import {
   repositoryPresence,
   type RepositoryPresence,
   repositoryInvocation,
-  isObservingRepositoryReader,
   type InvocationRepositoryFs,
 } from './repository-fs.js';
 import * as path from 'node:path';
@@ -179,20 +178,14 @@ async function loadConfig<Config>(
     throw error;
   }
 
-  let config: Config;
   try {
-    config = validate(defaultExport);
+    return validate(defaultExport);
   } catch (cause) {
     return fs.throwConfigError(configPath, cause, () => {
       const message = cause instanceof Error ? cause.message : String(cause);
       return new ConfigLoadError(`Invalid ${filename}: ${message}`, { cause });
     });
   }
-  // The repo schema applies defaults to undefined, including a promise that resolves to it.
-  if (defaultExport === undefined && isObservingRepositoryReader(fs)) {
-    fs.recordConfigError(configPath, missingConfigDefault(configPath, filename));
-  }
-  return config;
 }
 
 /** Plugin configs are evaluated once per build or validation phase. */

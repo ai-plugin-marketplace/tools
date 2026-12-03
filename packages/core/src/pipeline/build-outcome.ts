@@ -1,5 +1,6 @@
 import { runBuildWithReader } from './build.js';
 import {
+  isNormalizerError,
   isRepositoryReadError,
   isRepositoryWriteError,
   observeRepositoryIo,
@@ -20,11 +21,7 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  * as hard `freshness-io` findings. Native presence checks can report absence, and optional
  * reads can return no entry. Both retain their usual fallback. Other findings after a read
  * failure are best effort. The reader checks absent lookups for I/O errors and preserves the
- * native presence decision. Before each normalizer validator or bundler call, the reader checks
- * tracked and unignored untracked plugin source entries, or all entries outside a Git checkout.
- * It follows symlinks with cycle protection, lists directories, and opens and closes regular
- * files for reading. Errors other than `ENOENT` produce hard findings. An unreadable source
- * entry in this selection fails validation even when no target uses that entry.
+ * native presence decision.
  *
  * Filesystem findings name the path passed to the reader and have no plugin field.
  * Repeated failures with the same path and error code produce one finding. When a native
@@ -36,18 +33,18 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  * and `aipm.workspace.ts`). Jiti handles the config module and its imports, including
  * resolution, evaluation, transpilation, and its own reads. The config module, its imports,
  * and other config-loader reads are outside reader provenance. A config load failure still
- * prevents a pass. Aipm checks the resolved default export of a present config. Config load and schema failures produce hard `freshness-io` findings naming
- * the config path. The reader covers core's own reads. The normalizer, subprocesses, and
- * config loader perform their own reads. Read failures surfaced by those calls reject a
- * fail-fast build or produce a hard finding in a returned outcome. Special filesystem entries
- * such as FIFOs and device files are outside the filesystem guarantees. Validation assumes source inputs stay
- * unchanged by other processes during the call.
+ * prevents a pass. Config load and schema failures produce hard `freshness-io` findings naming
+ * the config path. The reader covers core's own reads. The normalizer's internal reads and error
+ * handling, subprocess reads, and config-loader reads are outside its scope. The normalizer may
+ * treat failed reads as absence or return schema findings. Special filesystem entries such as
+ * FIFOs and device files are outside the filesystem guarantees. Validation assumes source inputs
+ * stay unchanged by other processes during the call.
  *
- * With {@link BuildOptions.failFast}, the build phase rejects with the same unmodified error as
- * `build()`. When `failFast` is disabled and a read failure interrupts the build, the outcome
- * includes the completed plugin results and the observed I/O findings. Findings are available
- * only in a returned outcome. Once the build succeeds, a failure in standalone validation
- * returns the completed results with a hard finding, even with `failFast` enabled.
+ * With {@link BuildOptions.failFast}, the build phase preserves the original rejection from
+ * `build()`. Exceptions that escape the normalizer during either phase reject with the original
+ * error in fail-fast mode and produce a hard finding otherwise. Without fail-fast, a read failure
+ * that interrupts the build returns completed plugin results and the observed findings. Other
+ * failures during standalone validation return the completed results with a hard finding.
  *
  * @public
  */
@@ -73,6 +70,7 @@ export async function buildWithOutcome(
       ci: Boolean(process.env['CI']),
     }));
   } catch (error) {
+    if (opts?.failFast && isNormalizerError(validationReader, error)) throw error;
     findings =
       isRepositoryWriteError(validationReader, error) ||
       !isRepositoryReadError(validationReader, error)

@@ -58,12 +58,11 @@ build results with standalone validation, including artifact freshness and the
 published-surface check. For regular files, directories, and symlinks to them, a
 passing outcome matches the artifact bytes, file modes, entry kinds, symlink targets, and
 findings from compiled `origin/main`’s `build()` followed by `validate()` when both builds use
-the same generator version. With `failFast: true`, the build phase preserves the error from
-`build()` when it rejects. Without fail-fast, a read failure that interrupts the build returns
-the completed plugin results and hard findings. An exception during standalone validation
-returns the completed results with a hard finding, including when a temporary freshness
-directory cannot be created. Output write failures during the build reject it.
-Artifact drift is hard in CI and soft locally.
+the same generator version. A fail-fast build preserves the error from `build()` when it
+rejects. Without fail-fast, a read failure that interrupts the build returns the completed plugin
+results and hard findings. A core output write failure during the build rejects it. Other failures
+during standalone validation, such as a failure to create a temporary freshness directory, return
+the completed results with a hard finding. Artifact drift is hard in CI and soft locally.
 
 The invocation’s repository reader covers core’s own reads. It preserves native presence
 decisions and missing optional inputs. When a presence check returns false, the reader checks
@@ -73,28 +72,22 @@ Repeated failures at the same path with the same error code produce one finding.
 operation at a shared parent is reported there. Per-child and per-plugin attribution for that
 failure is outside the contract. Sibling findings after a read failure are best effort.
 
-The normalizer supplies target rules, hook transforms, scaffolds, and bundles. Before each validator
-or bundler call, core checks the plugin source using Git’s freshness selection of tracked files and
-untracked files that Git does not ignore. Outside a Git checkout the check includes every source
-entry. The reader skips Git-ignored entries, follows symlinks with cycle protection, lists directories,
-and opens and closes regular files for reading without parsing them. An error other than `ENOENT`
-produces a hard, plugin-free `freshness-io` finding at the exact path. Compared with main, an
-unreadable entry in that selection now fails validation even when no target uses that entry.
-
-The normalizer uses Node’s filesystem exports directly. Read failures surfaced by the normalizer,
-subprocesses such as Git, or the config loader make the build reject or produce a hard finding. The
-reader can use a native copy exception and a separate source read to distinguish a bundle input
-error from an output write error. Compiled parity covers main’s Open Plugins root `plugin.json` requirement and
-Kiro’s migration advisory for a legacy `POWER.md`. It compares generated bundle trees,
-including empty directories, separately from reported artifacts.
+The reader’s scope excludes the normalizer’s internal reads and error handling, subprocess reads,
+and config-loader reads. As on main, the normalizer may treat failed reads as absence or return
+schema findings. A denied Kiro steering or Cursor rules lookup can be treated as absence.
+An unreadable or oversized Open Plugins `mcp.json` produces a soft schema finding.
+An exception that escapes the normalizer rejects with the original error in fail-fast mode or
+produces a hard finding with the completed results otherwise. Core records read warnings returned
+by its Git listing command.
 
 The reader checks for `aipm.config.ts`, `aipm.repo.ts`, and `aipm.workspace.ts`. Jiti handles
-resolution, evaluation, transpilation, caching, and its own reads, including imported
-modules and `tsconfig.json`. The config module, its imports, and other config-loader reads are
-outside reader provenance. Aipm checks the resolved default export. Config load and schema failures
-prevent a pass and produce hard `freshness-io` findings naming the config path when an outcome is
-returned. A repo config that resolves to `undefined` uses the repo defaults and adds a hard
-finding.
+resolution, evaluation, transpilation, caching, and reads of config modules and their imports,
+including `tsconfig.json`. Config load and schema failures prevent a pass and produce hard
+findings naming the config path when an outcome is returned.
+
+Compiled parity covers main’s Open Plugins root `plugin.json` requirement and Kiro’s migration
+advisory for a legacy `POWER.md`. It compares generated bundle trees separately from reported
+artifacts, including empty directories.
 
 This release also changes legacy `validate()` cleanup. When freshness regeneration throws,
 it removes its temporary bundle directory. Compiled `origin/main` leaves the partial directory.

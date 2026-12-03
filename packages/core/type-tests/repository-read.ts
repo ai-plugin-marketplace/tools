@@ -45,7 +45,7 @@ type InvalidReaderMethods<Reader> = {
 }[keyof Reader];
 
 type AssertNever<T extends never> = T;
-type RepositoryReads<Reader> = Omit<Reader, 'discoveryFailures' | 'runNormalizerValidation'>;
+type RepositoryReads<Reader> = Omit<Reader, 'discoveryFailures' | 'runNormalizer'>;
 export type ReaderResultsStayBranded = AssertNever<
   | InvalidReaderMethods<RepositoryReads<InvocationRepositoryFs>>
   | InvalidReaderMethods<RepositoryReads<typeof repositoryFs>>

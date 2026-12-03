@@ -90,7 +90,8 @@ export interface BuildOptions {
   /**
    * Throw an error summarizing hard structural findings after artifact generation and validation.
    * {@link buildWithOutcome} uses the same post-build checks as {@link build}. Findings from
-   * standalone validation and observed filesystem failures are included in the outcome.
+   * standalone validation and observed filesystem failures are included in the outcome. An
+   * exception that escapes the normalizer rejects even during standalone validation.
    * Default: false.
    */
   failFast?: boolean;

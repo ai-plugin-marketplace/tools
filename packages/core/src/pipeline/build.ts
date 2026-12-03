@@ -18,6 +18,7 @@ import { rethrowRepositoryInternalError } from './repository-input.js';
  */
 
 import {
+  isNormalizerError,
   nextRepositoryReadPhase,
   requireRepositoryReader,
   requireObservingRepositoryReader,
@@ -182,7 +183,7 @@ export function computePluginHookArtifacts(
   // authored in the Claude Code dialect (this module's own doc), so this is the single source of
   // truth both for gating payload-adapter emission below (issue #58 nit 1) and, when 'claude' is
   // declared, for `hooks/hooks.json` — the YAML is never parsed twice.
-  const parsed = parseClaudeHooksYaml(yamlContent);
+  const parsed = fs.runNormalizer(yaml.absPath, () => parseClaudeHooksYaml(yamlContent));
   const hasHooks = Object.keys(parsed.hooks).length > 0;
 
   // Payload adapter (docs/specs/payload-adapter.md §11, D10): emitted whenever a plugin authors a
@@ -234,12 +235,17 @@ export function computePluginHookArtifacts(
       target: 'claude',
       // Only `hooks` is written: `schemaVersion` is a source-only key, and Claude hosts reject any
       // top-level key in this file beyond $schema, description and hooks.
-      expectedContent: serializeClaudeHooksJson({ hooks: parsed.hooks }),
+      expectedContent: fs.runNormalizer(yaml.absPath, () =>
+        serializeClaudeHooksJson({ hooks: parsed.hooks }),
+      ),
     });
   }
 
   if (envelopeSet.has('cursor')) {
-    const cursorDoc: unknown = JSON.parse(convertClaudeHooksYamlToCursorJson(yamlContent));
+    const cursorJson = fs.runNormalizer(yaml.absPath, () =>
+      convertClaudeHooksYamlToCursorJson(yamlContent),
+    );
+    const cursorDoc: unknown = JSON.parse(cursorJson);
     artifacts.push({
       absPath: path.join(pluginDir, 'hooks', 'cursor.json'),
       source: yaml.source,
@@ -253,7 +259,7 @@ export function computePluginHookArtifacts(
     // runner plus its `.generated` sidecar sentinel (the .mjs is pure executable JS — the strict
     // format can't host an inline sentinel, so the sidecar carrier holds it). Both are compared
     // byte-for-byte by the freshness check. No shim files when no gating-event hook exists.
-    if (cursorDocHasGatingHook(cursorDoc)) {
+    if (fs.runNormalizer(yaml.absPath, () => cursorDocHasGatingHook(cursorDoc))) {
       const shimAbsPath = path.join(pluginDir, 'hooks', CURSOR_SHIM_FILENAME);
       artifacts.push({
         absPath: shimAbsPath,
@@ -284,7 +290,7 @@ export interface DistBundle {
 
 function regenerateBundle(bundle: DistBundle, into: string, fs: InvocationRepositoryFs): void {
   const generate = bundle.target === 'gemini' ? bundleGeminiPlugin : bundleKiroPlugin;
-  fs.runNormalizerBundle(bundle.pluginDir, into, generate);
+  fs.runNormalizer(bundle.pluginDir, () => generate(bundle.pluginDir, into));
 }
 
 /** Describe the plugin's bundles without writing them. */
@@ -547,9 +553,9 @@ function bundleHostToTemp(
 ): string {
   const tempDir = repositoryPath(fs.mkdtempSync(path.join(os.tmpdir(), `aipm-root-${host}-`)));
   if (host === 'gemini') {
-    fs.runNormalizerBundle(pluginDir, tempDir, bundleGeminiPlugin);
+    fs.runNormalizer(pluginDir, () => bundleGeminiPlugin(pluginDir, tempDir));
   } else {
-    fs.runNormalizerBundle(pluginDir, tempDir, bundleKiroPlugin);
+    fs.runNormalizer(pluginDir, () => bundleKiroPlugin(pluginDir, tempDir));
   }
   return tempDir;
 }
@@ -1050,8 +1056,9 @@ async function collectStampedArtifacts(
     let artifacts: readonly PluginHookArtifact[];
     try {
       artifacts = computePluginHookArtifacts(pluginDir, config, fs);
-    } catch {
-      // A malformed hooks source can't be enumerated; the build itself will surface the error.
+    } catch (error) {
+      if (isNormalizerError(fs, error)) throw error;
+      // Legacy build surfaces a malformed hooks source when it emits plugin artifacts.
       continue;
     }
     for (const artifact of artifacts) {

@@ -6,6 +6,7 @@
 import * as fs from 'node:fs';
 import type { AipmWorkspace } from '../config.js';
 import type { ConfigCache } from '../pipeline/load-config.js';
+import type { SourceIdentityGuard } from '../pipeline/source-identity.js';
 import type { TargetId } from '../pipeline/types.js';
 import { parseDocument, type Document } from './document.js';
 import type { InternalRuleContext } from './types.js';
@@ -26,6 +27,7 @@ export function createRuleContext(params: {
   ci: boolean;
   skipFreshness?: boolean;
   configCache?: ConfigCache;
+  sourceGuard?: SourceIdentityGuard | undefined;
   /**
    * Shared across every `RuleContext` built for one `lint()` invocation. Every absolute path
    * successfully read via `getDocument()` (a real, readable file — L-D3's document layer) is
@@ -46,6 +48,7 @@ export function createRuleContext(params: {
     workspace: params.workspace,
     ci: params.ci,
     skipFreshness: params.skipFreshness ?? false,
+    ...(params.sourceGuard !== undefined ? { sourceGuard: params.sourceGuard } : {}),
     ...(params.configCache !== undefined ? { configCache: params.configCache } : {}),
     getDocument(absPath: string): Document | undefined {
       if (cache.has(absPath)) return cache.get(absPath);

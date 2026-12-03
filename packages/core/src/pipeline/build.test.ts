@@ -29,7 +29,7 @@ import {
   convertClaudeHooksYamlToCursorJson,
   convertClaudeHooksYamlToJson,
 } from '@ai-plugin-marketplace/normalizer';
-import { computePluginHookArtifacts, detectRootCollisions, runBuild } from './build.js';
+import { computePluginHookArtifacts, planRootArtifacts, runBuild } from './build.js';
 import { GeneratorDowngradeError, getGeneratorVersion } from './generator-version.js';
 import {
   applyJsonSentinel,
@@ -1039,23 +1039,55 @@ describe('runBuild — Claude hooks/hooks.json migration', () => {
   });
 });
 
-describe('detectRootCollisions — shadowing root files', () => {
+describe('runBuild — bundle destination ownership', () => {
+  let repoRoot: string | undefined;
+
+  afterEach(() => {
+    if (repoRoot !== undefined) fs.rmSync(repoRoot, { recursive: true });
+  });
+
+  it.each(['gemini', 'kiro'])('rejects a %s bundle that would replace its source', async (host) => {
+    repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-bundle-ownership-'));
+    const pluginDir = path.join(repoRoot, 'bundles', host, 'demo');
+    fs.mkdirSync(path.join(pluginDir, 'hooks'), { recursive: true });
+    const config = `export default { version: '0.1.0', targets: ['claude', '${host}'] };\n`;
+    const configPath = path.join(pluginDir, 'aipm.config.ts');
+    fs.writeFileSync(configPath, config);
+    fs.writeFileSync(
+      path.join(pluginDir, 'hooks', 'claude.yaml'),
+      'schemaVersion: "0.1.0"\nhooks: {}\n',
+    );
+    fs.writeFileSync(
+      path.join(repoRoot, 'aipm.repo.ts'),
+      `export default { pluginsRoot: 'bundles/${host}', distDir: 'bundles' };\n`,
+    );
+
+    await expect(runBuild(repoRoot)).rejects.toThrow(
+      `Bundle destination '${pluginDir}' overlaps plugin source directory '${pluginDir}'`,
+    );
+    expect(fs.readFileSync(configPath, 'utf-8')).toBe(config);
+    expect(fs.existsSync(path.join(pluginDir, 'hooks', 'hooks.json'))).toBe(false);
+  });
+});
+
+describe('planRootArtifacts — shadowing root files', () => {
   it('refuses a root POWER.md when a foreign root plugin.json would shadow it', () => {
     const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-shadow-'));
     try {
       fs.writeFileSync(path.join(repoRoot, 'plugin.json'), '{"name":"unrelated"}\n');
       const artifacts = {
         files: [{ relPath: 'POWER.md', owner: 'kiro' as const, content: Buffer.from('# p\n') }],
-        trackedPaths: ['POWER.md'],
         findings: [],
       };
 
-      const shadowed = detectRootCollisions(repoRoot, artifacts, []);
-      expect(shadowed.collidedOwners.has('kiro')).toBe(true);
+      const shadowed = planRootArtifacts(repoRoot, artifacts, [], []);
+      expect(shadowed.files).toStrictEqual([]);
       expect(shadowed.findings[0]?.message).toContain("'plugin.json'");
 
       // A plugin.json the toolkit generated earlier is its own, so it does not block.
-      expect(detectRootCollisions(repoRoot, artifacts, ['plugin.json']).findings).toStrictEqual([]);
+      expect(planRootArtifacts(repoRoot, artifacts, [], ['plugin.json']).findings).toStrictEqual(
+        [],
+      );
     } finally {
       fs.rmSync(repoRoot, { recursive: true, force: true });
     }

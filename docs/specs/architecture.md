@@ -298,8 +298,19 @@ The freshness check (§10.5) rejects any generated file whose content doesn't ma
 To prevent this, every sentinel-carrying artifact is **stamped** with the generation-engine version (`@ai-plugin-marketplace/core`'s own `package.json#version`, read at runtime — never hardcoded), and each build enforces a **downgrade guard** before writing anything:
 
 1. **Stamp.** Both sentinel carriers record the version: JSON artifacts as `_generated.version`, inline/sidecar artifacts as a `# version:` line. The version is the core package version because core is the engine that actually produces the bytes (the human-facing `by` field remains the CLI id).
-2. **Guard.** At the start of `aipm build`, the toolkit reads the stamped version of every existing (committed) sentinel-carrying artifact. If the installed core version is **older** (by semver precedence, not string comparison) than any stamped version, the build **refuses** with a non-zero exit and a message naming both versions and suggesting `pnpm install`. Equal-or-newer installs, unstamped/first-time trees, and an empty artifact set all proceed and (re)stamp with the installed version. The `--force-downgrade` flag overrides the guard, proceeding and restamping with the older version.
-3. **All-or-nothing.** The guard runs before any write, so a refusal leaves the whole tree untouched — including the **sentinel-less** artifacts (`dist/**` bundles, marketplace registries, single-artifact-host root files), which carry no stamp of their own but are protected transitively: as long as at least one stamped artifact reveals the downgrade, the build aborts and rewrites nothing. A repo whose hooks-authoring plugins all emit at least one stamped hook artifact is fully covered; the guard's coverage is the union of stamped artifacts across the repo.
+2. **Guard.** Build reads the version stamps from the existing hook artifacts it plans to replace. If any stamp is newer than the installed core version by semver precedence, build exits nonzero, names both versions, and suggests running `pnpm install`. The `--force-downgrade` flag overrides the guard and restamps artifacts with the installed version.
+
+#### Output ownership
+
+Build stages repo-root artifacts and Gemini and Kiro bundle members using their output names in private directories on the destination filesystem. Each file is created exclusively. If the filesystem reports an existing entry, build compares the staged bytes and rejects a mismatch before publication. Identical contributions share one installed file and retain their artifact records. When bundle destinations resolve to the same entry, build compares the staged trees using destination lookups and publishes one tree if all members agree. Bundle records use the member paths contributed during staging, including spellings that share an installed entry. Build checks existing entries against the output inventory before replacing them, including the generated-root manifest's tracked paths.
+
+For workspace files and bundle destinations, build resolves the output parent chain, including the configured dist directory. A parent symlink can redirect publication and cleanup to a different output directory. If the resolved entry is within a plugin source or is an entry used to reach one, build reports the output path and the symlinked parent. The generated-root manifest tracks the repository-relative names used to look up prior outputs. Build stages in a private directory on the destination filesystem after checking that location against the source inventory. Bundle cleanup can replace a symlink at the bundle destination itself. A workspace file symlink can still share an identical bundle member under the existing collision and source checks.
+
+Build records device and inode identities for plugin sources and their access paths before emission. Source symlinks include the entries they expose. Build tracks visited directories by identity to stop cycles. Named builds include siblings from the configured plugin container. Before replacement, in-place writing, or cleanup, build checks the existing entry's identity. Recursive cleanup checks each entry without following links. The hook generator may publish its own generated hook files, including Claude's ownership marker. Build creates a new marker exclusively at its final path. On rebuild, it stages a replacement in system temporary storage and publishes it by rename. If the filesystem or directory permissions prevent the rename, build checks the other hook output names and verifies the open marker's device and inode before updating it in place. The hooks directory contains only authored and published hook files throughout the build. Core prepares the current plugin resources in a private temporary directory and calls the published normalizer’s Gemini and Kiro bundlers. Core then stages the result with exclusive creation on the destination filesystem. Kiro uses the same pipeline for Agent Plugins (root `plugin.json`) and legacy powers (`POWER.md`).
+
+Builds without ownership conflicts retain the same bytes, diagnostics, CLI output, and public API. A source symlink into a generated bundle protects the linked entry and its access path from replacement on rebuild. When a directory denies staging, build looks up each existing output name and compares device and inode before writing in place. It reports both names when they reach the same entry and checks each existing entry against the source inventory. If access prevents classifying a possible output or source alias, build reports the inaccessible path and refuses the operation. A refusal can leave partial output or change timestamps. The identity checks also refuse writes through hard links to inventoried plugin source files.
+
+The ownership guarantee excludes access times, hard links to files outside the source inventory, leaf-symlink handling, and mount points inside a repository, plugin source, or bundle destination, including bind mounts on the same device. Staging and final directories must use the same filename equivalence rules. A repository can itself be the root of a mounted filesystem.
 
 ### 4.4 Marketplace registry
 
@@ -335,9 +346,9 @@ Invoked by `aipm validate` (or as a subphase of `aipm build`). Inspects on-disk 
 
 ### 5.4 Phase invariants
 
-- Author produces inputs; Build produces outputs; Validate inspects both.
-- `aipm build` always runs `aipm validate` before returning success in CI; locally it emits warnings and continues.
-- No phase calls another's internals; they communicate through on-disk state.
+- Author produces inputs, Build produces outputs, and Validate inspects both.
+- `aipm build` checks output ownership before emission and runs validation against the installed artifacts. Hard findings fail the CLI build. Soft findings are reported after emission succeeds.
+- Plugin transforms can read staged output from earlier transforms. Workspace generation and validation read installed files.
 
 ---
 
@@ -499,7 +510,7 @@ export type FindingCode =
   | 'marketplace-registration' // plugin-to-registry projection is wrong
   | 'freshness' // generated file drifted from what `aipm build` would produce
   | 'single-artifact-host' // a single-artifact host (gemini/kiro) is declared by >1 plugin
-  | 'root-artifact-collision' // a generated repo-root path is occupied by a non-toolkit file
+  | 'root-artifact-collision' // a repo-root path has competing bytes or is occupied by a non-toolkit file
   | 'default-marketplace-name' // marketplace name/owner is still a template placeholder (always soft)
   | 'frontmatter-invalid' // a skill/agent/command/POWER.md frontmatter is not strict YAML
   | 'metadata-dir-isolation' // reserved, no longer emitted: Agent Plugins 1.0.0 has no `.plugin/` metadata dir

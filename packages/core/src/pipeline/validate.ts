@@ -32,11 +32,10 @@ import {
   computePluginHookArtifacts,
   computeRegistryArtifacts,
   computeRootArtifacts,
-  detectRootCollisions,
   isRootRegistryTarget,
   managedRegistryPaths,
   managedVendorRegistryPaths,
-  mergeRootArtifacts,
+  planRootArtifacts,
   readRootManifestPaths,
   regenerateBundleToTemp,
   rootManifestPath,
@@ -44,7 +43,11 @@ import {
   serializeRootManifest,
 } from './build.js';
 import type { RegistryArtifact } from './build.js';
+import { OutputPathResolver, withBuildTemp } from './output-path.js';
 import { discoverPlugins } from './discover.js';
+import { inventoryOutputPaths } from './output-inventory.js';
+import { SourceIdentityGuard } from './source-identity.js';
+import type { Discovery } from './discover.js';
 import {
   ConfigLoadError,
   createConfigCache,
@@ -1404,6 +1407,8 @@ export function checkFreshness(
   distDir: string,
   envelope: readonly TargetId[],
   ci: boolean,
+  repoRoot: string,
+  pluginDirs: readonly string[] = [pluginDir],
 ): Finding[] {
   const findings: Finding[] = [];
   const pluginName = path.basename(pluginDir);
@@ -1459,11 +1464,13 @@ export function checkFreshness(
   }
 
   // ── dist/** bundle trees (byte-parity via regeneration) ───────────────────
+  let guard: SourceIdentityGuard | undefined;
   for (const bundle of computeDistBundles(pluginDir, distDir, envelope)) {
-    let tempDir: string | undefined;
+    guard ??= new SourceIdentityGuard(pluginDirs);
+    const staged = regenerateBundleToTemp(bundle, pluginDir, repoRoot, guard);
     try {
-      tempDir = regenerateBundleToTemp(bundle);
-      const drift = compareTrees(bundle.destDir, tempDir);
+      const paths = new OutputPathResolver();
+      const drift = compareTrees(bundle.destDir, staged.output, paths);
       for (const rel of drift) {
         const distRel = path.relative(distDir, path.join(bundle.destDir, rel));
         // A drifted path that isn't on disk at all was never built (e.g. first build hasn't run
@@ -1490,9 +1497,7 @@ export function checkFreshness(
         );
       }
     } finally {
-      if (tempDir !== undefined && fs.existsSync(tempDir)) {
-        fs.rmSync(tempDir, { recursive: true });
-      }
+      staged.remove();
     }
   }
 
@@ -1607,7 +1612,7 @@ export async function checkRegistryFreshness(
  *    no longer expected but still on disk: orphaned/stale; and the sidecar manifest itself must
  *    match what `aipm build` would write.
  *
- * Generation logic is shared with `runBuild` via `computeRootArtifacts`/`detectRootCollisions`/
+ * Generation logic is shared with `runBuild` via `computeRootArtifacts`/`planRootArtifacts`/
  * `serializeRootManifest`, so the build output and the freshness oracle cannot drift. Findings are
  * repo-scoped (no `plugin`).
  */
@@ -1618,8 +1623,10 @@ export async function checkRootArtifactFreshness(
   ci: boolean,
   skipFreshness: boolean,
   cache?: ConfigCache,
+  sourceGuard?: SourceIdentityGuard,
 ): Promise<Finding[]> {
-  let root: ReturnType<typeof computeRootArtifacts>;
+  const priorTracked = readRootManifestPaths(repoRoot);
+  let root: ReturnType<typeof planRootArtifacts>;
   try {
     const plugins = await collectRegistryPlugins(repoRoot, pluginDirs, cache);
     // Merge the repo-root registries (open-plugins) into the root-artifact set so ONE collision
@@ -1629,9 +1636,11 @@ export async function checkRootArtifactFreshness(
     const rootRegistries = computeRegistryArtifacts(repoRoot, plugins, workspace).filter((r) =>
       isRootRegistryTarget(r.target),
     );
-    root = mergeRootArtifacts(
-      computeRootArtifacts(repoRoot, plugins, workspace),
+    root = planRootArtifacts(
+      repoRoot,
+      computeRootArtifacts(repoRoot, plugins, undefined, false, sourceGuard),
       rootRegistryArtifactFiles(repoRoot, rootRegistries),
+      priorTracked,
     );
   } catch (err) {
     // A plugin config that won't load is reported per-plugin as envelope-invalid elsewhere; only
@@ -1648,51 +1657,39 @@ export async function checkRootArtifactFreshness(
     ];
   }
 
-  const findings: Finding[] = [];
-
-  // 1. N=1 gate findings (always hard, own code). Surfaced regardless of `skipFreshness` so the
-  // post-build validate (which skips freshness) still fails fast on an ambiguous host declaration.
-  findings.push(...root.findings);
-
-  // 2. Collision findings against the committed sidecar's tracked set (build's safety guard 3).
-  // Also surfaced regardless of `skipFreshness` — a collision is a structural refusal, not drift.
-  const priorTracked = readRootManifestPaths(repoRoot);
-  const collisions = detectRootCollisions(repoRoot, root, priorTracked);
-  const { collidedOwners } = collisions;
-  findings.push(...collisions.findings);
-
-  // The freshness-coded checks (missing/stale/orphan/sidecar) are skipped after a fresh build.
-  if (skipFreshness) return findings;
+  // Host ambiguity, planned byte conflicts and on-disk ownership also apply without freshness.
+  const findings = [...root.findings, ...root.conflicts];
+  if (skipFreshness || root.conflicts.length > 0) return findings;
 
   // 3a. The set of paths build WOULD write this run (excluding suppressed/collided hosts) — this is
   // the canonical expected tracked set the sidecar must match.
   const expectedTracked: string[] = [];
   for (const file of root.files) {
-    if (collidedOwners.has(file.owner)) continue;
-    const rel = file.relPath;
-    expectedTracked.push(rel);
-    const abs = path.join(repoRoot, ...rel.split('/'));
-    if (!fs.existsSync(abs)) {
-      findings.push(
-        freshnessFinding(
-          ci,
-          undefined,
-          `Generated repo-root artifact '${rel}' is missing.`,
-          'run `aipm build` to generate it.',
-        ),
-      );
-      continue;
-    }
-    const onDisk = fs.readFileSync(abs);
-    if (!onDisk.equals(file.content)) {
-      findings.push(
-        freshnessFinding(
-          ci,
-          undefined,
-          `Generated repo-root artifact '${rel}' is stale — it differs from what \`aipm build\` would produce (hand-edited or out of date).`,
-          "run `aipm build` to regenerate it; edit the owning plugin's source, not the generated repo-root file.",
-        ),
-      );
+    for (const rel of file.trackedPaths) {
+      expectedTracked.push(rel);
+      const abs = path.join(repoRoot, ...rel.split('/'));
+      if (!fs.existsSync(abs)) {
+        findings.push(
+          freshnessFinding(
+            ci,
+            undefined,
+            `Generated repo-root artifact '${rel}' is missing.`,
+            'run `aipm build` to generate it.',
+          ),
+        );
+        continue;
+      }
+      const onDisk = fs.readFileSync(abs);
+      if (!onDisk.equals(file.content)) {
+        findings.push(
+          freshnessFinding(
+            ci,
+            undefined,
+            `Generated repo-root artifact '${rel}' is stale — it differs from what \`aipm build\` would produce (hand-edited or out of date).`,
+            "run `aipm build` to regenerate it; edit the owning plugin's source, not the generated repo-root file.",
+          ),
+        );
+      }
     }
   }
 
@@ -1750,24 +1747,29 @@ export async function checkRootArtifactFreshness(
  * Compare two directory trees and return the relative paths that differ (present in only one
  * side, or present in both with differing bytes). An empty result means the trees are identical.
  */
-function compareTrees(actualDir: string, expectedDir: string): string[] {
-  const actual = new Set(collectFilesRelative(actualDir));
-  const expected = new Set(collectFilesRelative(expectedDir));
+function compareTrees(actualDir: string, expected: string, paths: OutputPathResolver): string[] {
+  const locate = (file: string) => paths.locate(file, false).entry;
+  const actualFiles = new Map(
+    collectFilesRelative(actualDir).map((rel) => [locate(path.join(actualDir, rel)).identity, rel]),
+  );
+  const matched = new Set<string>();
   const drift = new Set<string>();
-
-  for (const rel of actual) {
-    if (!expected.has(rel)) {
+  for (const rel of collectFilesRelative(expected)) {
+    const { identity, stat } = locate(path.join(actualDir, rel));
+    const actual = stat !== undefined ? actualFiles.get(identity) : undefined;
+    if (actual === undefined) {
       drift.add(rel);
       continue;
     }
-    const a = fs.readFileSync(path.join(actualDir, rel));
-    const b = fs.readFileSync(path.join(expectedDir, rel));
-    if (!a.equals(b)) drift.add(rel);
+    matched.add(identity);
+    const source = path.join(expected, rel);
+    if (!fs.readFileSync(path.join(actualDir, actual)).equals(fs.readFileSync(source))) {
+      drift.add(actual);
+    }
   }
-  for (const rel of expected) {
-    if (!actual.has(rel)) drift.add(rel);
+  for (const [identity, rel] of actualFiles) {
+    if (!matched.has(identity)) drift.add(rel);
   }
-
   return [...drift].sort();
 }
 
@@ -1798,6 +1800,19 @@ function compareTrees(actualDir: string, expectedDir: string): string[] {
 export async function runValidate(
   targetPath: string,
   opts?: ValidateOptions & { ci?: boolean },
+  discovery?: Discovery,
+  sourceGuard?: SourceIdentityGuard,
+): Promise<ValidationResult> {
+  if (discovery !== undefined)
+    return validateWithInventory(targetPath, opts, discovery, sourceGuard);
+  return withBuildTemp(() => validateWithInventory(targetPath, opts));
+}
+
+async function validateWithInventory(
+  targetPath: string,
+  opts: (ValidateOptions & { ci?: boolean }) | undefined,
+  discovery?: Discovery,
+  sourceGuard?: SourceIdentityGuard,
 ): Promise<ValidationResult> {
   const ci = opts?.ci ?? false;
   const skipFreshness = opts?.skipFreshness ?? false;
@@ -1806,9 +1821,11 @@ export async function runValidate(
   // topology unresolvable, so surface it as a single repo-scoped `repo-config-invalid` finding
   // (parallel to how an unloadable plugin envelope becomes `envelope-invalid`) rather than letting
   // the thrown error escape the validator.
-  let discovery;
   try {
-    discovery = await discoverPlugins(targetPath);
+    if (discovery === undefined) {
+      discovery = await discoverPlugins(targetPath);
+      inventoryOutputPaths(discovery);
+    }
   } catch (err) {
     if (err instanceof ConfigLoadError) {
       return {
@@ -1975,6 +1992,7 @@ export async function runValidate(
       ci,
       skipFreshness,
       configCache,
+      sourceGuard,
     });
     if (!skipFreshness) {
       findings.push(

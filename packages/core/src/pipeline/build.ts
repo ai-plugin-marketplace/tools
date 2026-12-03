@@ -84,6 +84,7 @@ import type {
   GeneratedFile,
   GeneratedFileTarget,
   TargetId,
+  ValidationResult,
 } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -1241,8 +1242,16 @@ async function generateAndValidateBuild(
  * @throws {Error} If `targetPath` is neither a plugin nor a repo root, a config fails to load,
  *   a transform fails, or (when `failFast`) post-build validation reports hard findings.
  */
-export function runBuild(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
-  return buildWithReader(targetPath, createValidationReader(), opts);
+export async function runBuild(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
+  const results: BuildResult[] = [];
+  const validation = await generateAndValidateBuild(
+    targetPath,
+    opts,
+    createValidationReader(),
+    results,
+  );
+  enforceBuildValidation(validation, opts);
+  return results;
 }
 
 export function runBuildWithReader(
@@ -1250,20 +1259,14 @@ export function runBuildWithReader(
   fs: ObservingRepositoryFs,
   opts: BuildOptions | undefined,
   results: BuildResult[],
-): Promise<BuildResult[]> {
+): Promise<ValidationResult> {
   requireObservingRepositoryReader(fs);
-  return buildWithReader(targetPath, fs, opts, results);
+  return generateAndValidateBuild(targetPath, opts, fs, results);
 }
 
-async function buildWithReader(
-  targetPath: string,
-  fs: InvocationRepositoryFs,
-  opts?: BuildOptions,
-  results: BuildResult[] = [],
-): Promise<BuildResult[]> {
-  requireRepositoryReader(fs);
-  const validation = await generateAndValidateBuild(targetPath, opts, fs, results);
-  if (opts?.failFast && !validation.passed) {
+export function enforceBuildValidation(validation: ValidationResult, opts?: BuildOptions): boolean {
+  const failFast = Boolean(opts?.failFast);
+  if (failFast && !validation.passed) {
     const hardFindings = validation.findings.filter((f) => f.severity === 'hard');
     const summary = hardFindings
       .map((f) => `  [${f.plugin ?? '?'}] ${f.code}: ${f.message}`)
@@ -1273,7 +1276,7 @@ async function buildWithReader(
     );
   }
 
-  return results;
+  return failFast;
 }
 
 /**

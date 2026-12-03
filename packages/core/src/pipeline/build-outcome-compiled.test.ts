@@ -1429,6 +1429,82 @@ exec git "$@"
     },
   );
 
+  it('preserves a build rejection from the failFast getter', async () => {
+    if (mainCore === undefined) throw new Error(mainEntryHint);
+    repo = synthRegistryRepo([claude]);
+    const manifest = path.join(repo.repoRoot, 'plugins/demo/.claude-plugin/plugin.json');
+    const output = await runProbe(
+      repo.repoRoot,
+      `
+      import { writeFileSync } from 'node:fs';
+      import { build } from ${JSON.stringify(mainCore)};
+      import { buildWithOutcome } from ${JSON.stringify(core)};
+      async function settle(operation, getterThrows) {
+        const reads = [];
+        const cause = new Error('Options unavailable');
+        const failure = new TypeError('Cannot read failFast', { cause });
+        const options = {
+          get forceDowngrade() {
+            reads.push('forceDowngrade');
+            return false;
+          },
+          get failFast() {
+            if (reads.at(-1) === 'failFast') throw new RangeError('failFast was read twice');
+            reads.push('failFast');
+            if (getterThrows) throw failure;
+            return true;
+          },
+        };
+        try {
+          await operation(process.argv[1], options);
+        } catch (error) {
+          return {
+            reads,
+            original: error === failure,
+            expectedPrototype: Object.getPrototypeOf(error) === (getterThrows ? TypeError : Error).prototype,
+            message: error.message,
+            sameCause: error.cause === cause,
+            cause: error.cause?.message ?? null,
+          };
+        }
+        throw new Error('Expected build to reject');
+      }
+      const getter = {
+        main: await settle(build, true),
+        outcome: await settle(buildWithOutcome, true),
+      };
+      writeFileSync(${JSON.stringify(manifest)}, '{');
+      const summary = {
+        main: await settle(build, false),
+        outcome: await settle(buildWithOutcome, false),
+      };
+      console.log(JSON.stringify({ getter, summary }));
+    `,
+    );
+    const getter = {
+      reads: ['forceDowngrade', 'failFast'],
+      original: true,
+      expectedPrototype: true,
+      message: 'Cannot read failFast',
+      sameCause: true,
+      cause: 'Options unavailable',
+    };
+    const summary = {
+      reads: ['forceDowngrade', 'failFast'],
+      original: false,
+      expectedPrototype: true,
+      message:
+        'Build produced 1 hard validation finding(s):\n' +
+        '  [demo] schema-invalid: .claude-plugin/plugin.json is not valid JSON',
+      sameCause: false,
+      cause: null,
+    };
+    expect(JSON.parse(output)).toStrictEqual({
+      getter: { main: getter, outcome: getter },
+      summary: { main: summary, outcome: summary },
+    });
+  });
+
   it.skipIf(Number(process.versions.node.split('.')[0]) < 24).each(targetInputs)(
     'preserves the native rejection when the repo config lookup is denied for %s',
     async (target, file, contents) => {
@@ -1523,7 +1599,14 @@ exec git "$@"
           expect(legacy.build?.rejection).toBeDefined();
           const plugin = path.join(repo.repoRoot, 'plugins/demo');
           const bundle = path.join(repo.repoRoot, 'dist', target, 'demo');
-          const lookup = kind === 'missing' ? bundle : kind === 'directory' ? plugin : input;
+          const lookup =
+            kind === 'missing'
+              ? `'${bundle}'`
+              : kind === 'directory'
+                ? `'${plugin}'`
+                : target === 'vercel'
+                  ? `'${input}'`
+                  : `'${input}' -> '${path.join(bundle, file)}'`;
           const message =
             kind === 'missing'
               ? `ENOENT: no such file or directory, scandir '${bundle}'`
@@ -1544,7 +1627,7 @@ exec git "$@"
             result: {
               passed: false,
               findings: [
-                { code: 'freshness-io', severity: 'hard', message: `${message} ('${lookup}')` },
+                { code: 'freshness-io', severity: 'hard', message: `${message} (${lookup})` },
               ],
             },
           });
@@ -1841,37 +1924,52 @@ exec git "$@"
       const bundle = ${JSON.stringify(bundle)};
       const destination = ${JSON.stringify(destination)};
       const copy = fs.copyFileSync;
+      const open = fs.openSync;
+      let failedSource;
+      let reopens = 0;
+      fs.openSync = (file, ...args) => {
+        if (file === failedSource) reopens++;
+        return open(file, ...args);
+      };
       fs.copyFileSync = (source, dest, ...args) => {
         if (dest !== destination) return copy(source, dest, ...args);
         fs.chmodSync(bundle, 0o555);
         try {
           return copy(source, dest, ...args);
+        } catch (error) {
+          failedSource = source;
+          throw error;
         } finally {
           fs.chmodSync(bundle, 0o755);
         }
       };
       syncBuiltinESMExports();
       async function run(build) {
+        failedSource = undefined;
+        reopens = 0;
         try {
           await build(root);
           return { resolved: true };
         } catch ({ code, message }) {
-          return { code, message };
+          return { code, message, reopens };
         }
       }
       console.log(JSON.stringify({
         main: await run(main.build),
         failFast: await run((root) => buildWithOutcome(root, { failFast: true })),
         outcome: await buildWithOutcome(root),
+        reopens,
       }));
     `,
       );
       const rejection = {
         code: 'EACCES',
+        reopens: 0,
         message: `EACCES: permission denied, copyfile '${source}' -> '${destination}'`,
       };
       expect(JSON.parse(output)).toStrictEqual({
         main: rejection,
+        reopens: 0,
         failFast: rejection,
         outcome: {
           results: [],
@@ -1881,7 +1979,7 @@ exec git "$@"
               {
                 severity: 'hard',
                 code: 'freshness-io',
-                message: `${rejection.message} ('${destination}')`,
+                message: `${rejection.message} ('${source}' -> '${destination}')`,
               },
             ],
           },
@@ -1974,7 +2072,7 @@ exec git "$@"
               {
                 code: 'freshness-io',
                 severity: 'hard',
-                message: `${rejection.message} ('${readOnly ? prefix : destination}')`,
+                message: `${rejection.message} (${readOnly ? `'${prefix}'` : `'${source}' -> '${destination}'`})`,
               },
             ],
           },
@@ -1983,7 +2081,7 @@ exec git "$@"
       expect(JSON.parse(output)).toStrictEqual({
         build: { result: results },
         validate: rejection,
-        failFast: rejection,
+        failFast: readOnly ? outcome : rejection,
         outcome,
       });
     },
@@ -4388,7 +4486,11 @@ it.skipIf(requiresPermissions)(
         result: {
           passed: false,
           findings: [
-            { severity: 'hard', code: 'freshness-io', message: `${message} ('${source}')` },
+            {
+              severity: 'hard',
+              code: 'freshness-io',
+              message: `${message} ('${source}' -> '${destination}')`,
+            },
           ],
         },
       },

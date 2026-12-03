@@ -60,10 +60,12 @@ passing outcome matches the artifact bytes, file modes, entry kinds, symlink tar
 findings from compiled `origin/main`’s `build()` followed by `validate()` when both builds use
 the same generator version. A fail-fast build preserves the error from `build()` when it
 rejects. Without fail-fast, a build that stops after a recorded read failure returns completed
-plugin results and hard findings for the failed reads and any separate build error. Core output
-write failures produce hard findings without fail-fast and reject with the original error in
-fail-fast mode. Other failures during standalone validation return the completed results with a
-hard finding. Artifact drift is hard in CI and soft locally.
+plugin results and hard findings for the failed reads and any separate build error. This recovery
+applies when fail-fast can be determined without invoking an accessor or proxy. Core writes
+during the build phase produce hard findings without fail-fast and reject with the original
+error in fail-fast mode. Standalone validation failures such as creating or removing a
+temporary bundle directory return the completed results with a hard, plugin-free finding naming
+the path in either mode. Artifact drift is hard in CI and soft locally.
 
 The invocation’s repository reader covers core’s own reads. It preserves native presence
 decisions and missing optional inputs. When a presence check returns false, the reader checks

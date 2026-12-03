@@ -135,8 +135,60 @@ it.each(['', 'true'])('reports a failed freshness directory creation with CI=%j'
       },
     ],
   });
-  await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toBe(failure);
+  const failFast = await buildWithOutcome(repo.repoRoot, { failFast: true });
+  expect(failFast.results).toMatchObject(
+    results.map(({ plugin, pluginDir, artifacts }) => ({ plugin, pluginDir, artifacts })),
+  );
+  expect(failFast.validation).toStrictEqual(outcome.validation);
 });
+
+it.each([false, true])(
+  'reports a failed freshness directory cleanup with failFast=%j',
+  async (failFast) => {
+    repo = geminiRepo();
+    const { repoRoot } = repo;
+    const tempDir = path.join(repoRoot, 'aipm-freshness-demo');
+    const { mkdtempSync, rmSync } = fs;
+    vi.spyOn(fs, 'mkdtempSync').mockImplementation((prefix, options) => {
+      if (!prefix.endsWith('aipm-freshness-')) return mkdtempSync(prefix, options);
+      fs.mkdirSync(tempDir);
+      return tempDir;
+    });
+    const failure = Object.assign(new Error('Cannot remove a freshness directory'), {
+      code: 'EACCES',
+      syscall: 'rm',
+    });
+    vi.spyOn(fs, 'rmSync').mockImplementation((file, options) => {
+      if (file === tempDir && fs.existsSync(path.join(tempDir, 'gemini-extension.json'))) {
+        throw failure;
+      }
+      rmSync(file, options);
+    });
+    syncBuiltinESMExports();
+
+    const { results, validation } = await buildWithOutcome(repoRoot, { failFast });
+    expect(results.map(({ plugin, artifacts }) => ({ plugin, artifacts }))).toStrictEqual([
+      {
+        plugin: 'gem',
+        artifacts: ['GEMINI.md', 'commands/check.toml', 'gemini-extension.json'].map((file) => ({
+          target: 'gemini',
+          source: 'gem',
+          path: path.join(repoRoot, 'dist/gemini/gem', file),
+        })),
+      },
+    ]);
+    expect(validation).toStrictEqual({
+      passed: false,
+      findings: [
+        {
+          code: 'freshness-io',
+          severity: 'hard',
+          message: `Cannot remove a freshness directory ('${tempDir}')`,
+        },
+      ],
+    });
+  },
+);
 
 it('reports a standalone validation failure without a filesystem path at the build target', async () => {
   repo = synthRegistryRepo([
@@ -280,7 +332,11 @@ it('reports a failed Kiro freshness directory creation in a multi-target plugin'
     ],
   });
   bundleAttempts = 0;
-  await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toBe(failure);
+  const failFast = await buildWithOutcome(repo.repoRoot, { failFast: true });
+  expect(failFast.results).toMatchObject(
+    results.map(({ plugin, pluginDir, artifacts }) => ({ plugin, pluginDir, artifacts })),
+  );
+  expect(failFast.validation).toStrictEqual(validation);
 });
 
 it.each([

@@ -322,29 +322,6 @@ export function validationFailure(
   return { severity: 'hard', code: 'freshness-io', message: `${reason} ('${file}')` };
 }
 
-function copyFailedReadingSource(source: string, code: string): boolean {
-  // A copyfile error can name both endpoints. Check the input before treating it as a write error.
-  let fd: number | undefined;
-  try {
-    fd = nodeFs.openSync(source, nodeFs.constants.O_RDONLY | nodeFs.constants.O_NONBLOCK);
-    const buffer = Buffer.alloc(64 * 1024);
-    while (nodeFs.readSync(fd, buffer) !== 0) {
-      // Check for read errors through EOF.
-    }
-  } catch (error) {
-    return repositoryErrorCode(error) === code;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        nodeFs.closeSync(fd);
-      } catch {
-        // Preserve the copyfile error.
-      }
-    }
-  }
-  return false;
-}
-
 export function continueAfterRepositoryReadError(
   reader: InvocationRepositoryFs,
   error: unknown,
@@ -445,13 +422,19 @@ function createRepositoryFs(io?: RepositoryIo) {
   const observing = io !== undefined;
   let presenceFailures = 0;
 
-  function record(error: unknown, failedPath: string): void {
+  function record(error: unknown, failedPath: string, destination?: string): void {
     if (io === undefined) return;
     io.errors.add(error);
     const reason = describeRepositoryError(error, 'Could not read repository input');
-    const key = failedPath + '\0' + (repositoryErrorCode(error) ?? reason);
+    const key =
+      failedPath +
+      '\0' +
+      (repositoryErrorCode(error) ?? reason) +
+      (destination === undefined ? '' : '\0' + destination);
+    const location =
+      destination === undefined ? `'${failedPath}'` : `'${failedPath}' -> '${destination}'`;
     if (!io.failures.has(key)) {
-      io.failures.set(key, `${reason} ('${failedPath}')`);
+      io.failures.set(key, `${reason} (${location})`);
     }
   }
 
@@ -512,29 +495,33 @@ function createRepositoryFs(io?: RepositoryIo) {
       return operation();
     } catch (error) {
       io.normalizerErrors.add(error);
-      if (!io.errors.has(error)) record(error, normalizerErrorPath(error, source));
+      if (!io.errors.has(error)) recordNormalizerError(error, source);
       throw error;
     }
   }
 
-  function normalizerErrorPath(error: unknown, source: string): string {
-    if (!(error instanceof Error)) return source;
-    const code = repositoryErrorCode(error);
-    if (code === 'ERR_ACCESS_DENIED' && 'resource' in error && typeof error.resource === 'string') {
-      return error.resource;
+  function recordNormalizerError(error: unknown, source: string): void {
+    if (!(error instanceof Error)) {
+      record(error, source);
+      return;
+    }
+    if (
+      repositoryErrorCode(error) === 'ERR_ACCESS_DENIED' &&
+      'resource' in error &&
+      typeof error.resource === 'string'
+    ) {
+      record(error, error.resource);
+      return;
     }
     const file = 'path' in error && typeof error.path === 'string' ? error.path : source;
-    if (
-      code !== undefined &&
+    const destination =
       'syscall' in error &&
       error.syscall === 'copyfile' &&
       'dest' in error &&
-      typeof error.dest === 'string' &&
-      !copyFailedReadingSource(file, code)
-    ) {
-      return error.dest;
-    }
-    return file;
+      typeof error.dest === 'string'
+        ? error.dest
+        : undefined;
+    record(error, file, destination);
   }
 
   function statResult(stat: nodeFs.Stats): RepositoryStat {

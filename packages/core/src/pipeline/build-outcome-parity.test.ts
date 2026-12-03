@@ -135,7 +135,7 @@ it('keeps manifest and agent schema findings when the manifest is a directory', 
   expect(schemaMessages.some((message) => message.includes('agents/demo.md'))).toBe(true);
   const outcome = await buildWithOutcome(repo.repoRoot);
   expectLegacyFindings(outcome, legacy);
-  expectReadFailure(outcome, file, 'EISDIR');
+  expect(outcome.validation).toStrictEqual({ passed: false, findings: legacy.findings });
 });
 
 it.skipIf(process.platform === 'win32')(

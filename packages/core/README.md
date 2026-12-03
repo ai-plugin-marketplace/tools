@@ -58,51 +58,43 @@ build results with standalone validation, including artifact freshness and the
 published-surface check. For regular files, directories, and symlinks to them, a
 passing outcome matches the artifact bytes, file modes, entry kinds, symlink targets, and
 findings from compiled `origin/main`’s `build()` followed by `validate()` when both builds use
-the same generator version. With `failFast: true`, `buildWithOutcome()` propagates the build
-error unchanged wherever compiled `origin/main`’s `build()` rejects. When `failFast` is disabled, a read failure that
-interrupts the build returns the completed plugin results and the observed I/O findings.
-Findings are available only in a returned outcome. Once the build succeeds, any failure in
-standalone validation returns the completed results with a hard `freshness-io` finding
-naming the path, including when a temporary freshness directory cannot be created.
-Legacy `validate()` also removes its own temporary bundle
-directory when freshness regeneration fails. Aipm leaves Node’s filesystem exports
-and the config loader untouched.
-
-Every repository read used by the build or its validation goes through core’s
-repository reader. The reader uses the same filesystem operations as build and
-validation. An exception from a read produces a hard `freshness-io` finding naming
-the lookup path, with no `plugin` field. Each finding sets `validation.passed` to
-false in a returned outcome. The reader preserves the native result of presence
-checks and the absence of optional inputs. Node can report absence for an
-inaccessible or dangling entry during a presence check. After a failed copy, any failure
-from the reader’s diagnostic source read is reported at the source path. Output
-failures during the build reject it. Sibling findings after a read failure are best effort.
+the same generator version. With `failFast: true`, the build phase preserves the error from
+`build()` when it rejects. Without fail-fast, a read failure that interrupts the build returns
+the completed plugin results and hard findings. An exception during standalone validation
+returns the completed results with a hard finding, including when a temporary freshness
+directory cannot be created. Output write failures during the build reject it.
 Artifact drift is hard in CI and soft locally.
 
-Repeated failures with the same lookup path and error code produce one finding.
-An operation that fails at a shared parent path reports that path. A failed child
-operation reports its own lookup path.
+The invocation’s repository reader covers core’s own reads. It preserves native presence
+decisions and missing optional inputs. When a presence check returns false, the reader checks
+for a lookup error, such as denied access through a symlink. Failed reads produce hard,
+plugin-free `freshness-io` findings at the lookup path and set `validation.passed` to false.
+Repeated failures at the same path with the same error code produce one finding. A failed
+operation at a shared parent is reported there. Per-child and per-plugin attribution for that
+failure is outside the contract. Sibling findings after a read failure are best effort.
 
-During discovery, when a presence check returns false, the reader records a failed stat
-lookup at that path while preserving the presence decision. Alternative plugin markers still
-use the native presence checks after a denied config lookup.
+The normalizer supplies target rules, hook transforms, scaffolds, and bundles. It uses Node’s
+filesystem exports directly. Its internal reads, subprocess reads such as Git reading
+`.gitignore`, and config-loader reads are outside the reader’s scope. Read failures surfaced
+by these calls make the build reject or produce a hard finding. The reader can use a native
+copy exception and a separate source read to distinguish a bundle input error from an output
+write error. Compiled parity covers main’s Open Plugins root `plugin.json` requirement and
+Kiro’s migration advisory for a legacy `POWER.md`. It compares generated bundle trees,
+including empty directories, separately from reported artifacts.
 
-The normalizer supplies target schemas, hook transforms, scaffolds, and bundle generation.
-During synchronous target validation and bundling, the observing reader records filesystem
-failures and restores Node's filesystem exports before returning. Open Plugins requires root
-`plugin.json`. A legacy Kiro `POWER.md` contributes the normalizer's migration advisory.
-Compiled parity compares reported artifacts and generated bundle directories, including empty
-directories.
+The reader checks for `aipm.config.ts`, `aipm.repo.ts`, and `aipm.workspace.ts`. Jiti handles
+resolution, evaluation, transpilation, caching, and its own reads, including imported
+modules and `tsconfig.json`. Aipm checks the resolved default export. Config load and schema
+failures produce hard `freshness-io` findings naming the config path when an outcome is
+returned. A repo config that resolves to `undefined` uses the repo defaults and adds a hard
+finding.
 
-The reader checks for `aipm.config.ts`, `aipm.repo.ts`, and `aipm.workspace.ts`.
-Aipm checks the resolved default export of a present config. Config load and schema failures
-produce hard `freshness-io` findings naming the config path when an outcome is returned. When
-a repo config resolves to `undefined`, the build uses the repo defaults and the outcome
-includes a hard finding for the missing config value. Jiti handles the config module and its imports, including resolution, evaluation,
-transpilation, and its own reads. These reads and reads by subprocesses such as
-Git are outside the reader’s scope. Special filesystem entries such as FIFOs
-and devices are out of scope. Validation assumes source inputs stay unchanged by
-other processes during the call.
+This release also changes legacy `validate()` cleanup. When freshness regeneration throws,
+it removes its temporary bundle directory. Compiled `origin/main` leaves the partial directory.
+
+Special entries such as FIFOs, devices, and entries on virtual filesystems are outside the
+filesystem guarantees, including when reached through a symlink or from a dependency.
+Validation assumes source inputs stay unchanged by other processes during the call.
 
 Functions that receive repository contents, listings, presence, or stats
 directly from the reader take its branded types, including when an optional lookup

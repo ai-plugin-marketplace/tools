@@ -91,6 +91,7 @@ it.skipIf(process.platform !== 'linux')(
     fs.mkdirSync(path.join(root, 'plugins/demo/commands/bad.toml'), { recursive: true });
     const buildModule = new URL('pipeline/build.js', core).href;
     const readerModule = new URL('pipeline/repository-fs.js', core).href;
+    const mainBuildModule = mainCore && new URL('pipeline/build.js', mainCore).href;
     const output = await runProbe(
       root,
       `
@@ -137,7 +138,13 @@ it.skipIf(process.platform !== 'linux')(
         { marketplace: { name: 'demo-marketplace' } },
         createValidationReader(),
       ));
-      console.log(JSON.stringify({ freshness, rootBundle }));
+      const mainBuildModule = ${JSON.stringify(mainBuildModule)};
+      const main = mainBuildModule && await import(mainBuildModule);
+      const legacyBundle = main?.computeDistBundles(bundle.pluginDir, path.join(root, 'dist'), ['gemini'])[0];
+      const legacyFreshness = main && await settle('legacy-freshness', () =>
+        main.regenerateBundleToTemp(legacyBundle),
+      );
+      console.log(JSON.stringify({ freshness, rootBundle, legacyFreshness }));
       `,
     );
     expect(JSON.parse(output)).toStrictEqual({
@@ -148,6 +155,17 @@ it.skipIf(process.platform !== 'linux')(
         created: true,
         remaining: [],
       },
+      ...(mainBuildModule === undefined
+        ? {}
+        : {
+            legacyFreshness: {
+              code: 'EISDIR',
+              directory: 'aipm-freshness-TEMP',
+              file: 'commands/bad.toml',
+              created: true,
+              remaining: ['aipm-freshness-TEMP'],
+            },
+          }),
       rootBundle: {
         code: 'EISDIR',
         directory: 'aipm-root-gemini-TEMP',
@@ -278,6 +296,7 @@ async function commandSnapshot(
   command: 'build' | 'buildWithOutcome' | 'validate',
   permissions?: 'repo-config' | 'registry',
   failFast = true,
+  env = process.env,
 ): Promise<CommandSnapshot> {
   const staging = root + '-staging';
   const restricted = permissions !== undefined;
@@ -360,7 +379,7 @@ async function commandSnapshot(
         restricted ? staging : '',
         command,
       ],
-      { env: { ...process.env, JITI_FS_CACHE: '0' }, timeout: 10_000 },
+      { env: { ...env, JITI_FS_CACHE: '0' }, timeout: 10_000 },
     );
     return JSON.parse(stdout) as CommandSnapshot;
   } finally {
@@ -838,6 +857,11 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
               code: 'freshness-io',
               message: `EACCES: permission denied, stat '${config}' ('${config}')`,
             },
+            {
+              severity: 'hard',
+              code: 'freshness-io',
+              message: `warning: could not open directory 'plugins/demo/': Permission denied ('${root}')`,
+            },
           ],
         },
       };
@@ -1227,13 +1251,17 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
             : (target === 'kiro' || target === 'vercel') && kind !== 'missing';
         if (buildReadFails) {
           expect(legacy.build?.rejection).toBeDefined();
-          const lookup = kind === 'missing' ? path.join(repo.repoRoot, 'dist/gemini/demo') : input;
+          const plugin = path.join(repo.repoRoot, 'plugins/demo');
+          const bundle = path.join(repo.repoRoot, 'dist', target, 'demo');
+          const lookup = kind === 'missing' ? bundle : kind === 'directory' ? plugin : input;
           const message =
             kind === 'missing'
-              ? `ENOENT: no such file or directory, scandir '${lookup}'`
+              ? `ENOENT: no such file or directory, scandir '${bundle}'`
               : kind === 'directory'
                 ? 'EISDIR: illegal operation on a directory, read'
-                : `EACCES: permission denied, open '${lookup}'`;
+                : target === 'vercel'
+                  ? `EACCES: permission denied, open '${input}'`
+                  : `EACCES: permission denied, copyfile '${input}' -> '${path.join(bundle, file)}'`;
           const completed = {
             plugin: 'demo',
             pluginDir: path.join(repo.repoRoot, 'plugins/demo'),
@@ -1290,23 +1318,16 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
               : target === 'gemini'
                 ? 'Ensure gemini-extension.json is valid JSON.'
                 : 'Ensure the file is well-formed JSON.';
-          findings.push(
-            {
-              severity: 'hard',
-              code: 'schema-invalid',
-              plugin: 'demo',
-              message:
-                target === 'open-plugins'
-                  ? 'plugin.json is not valid JSON or could not be read'
-                  : `${file} is not valid JSON${target === 'gemini' ? ': ' + readError : ''}`,
-              ...(target === 'open-plugins' ? {} : { hint }),
-            },
-            {
-              severity: 'hard',
-              code: 'freshness-io',
-              message: `${readError} ('${input}')`,
-            },
-          );
+          findings.push({
+            severity: 'hard',
+            code: 'schema-invalid',
+            plugin: 'demo',
+            message:
+              target === 'open-plugins'
+                ? 'plugin.json is not valid JSON or could not be read'
+                : `${file} is not valid JSON${target === 'gemini' ? ': ' + readError : ''}`,
+            ...(target === 'open-plugins' ? {} : { hint }),
+          });
         }
         expect(outcome.validate).toStrictEqual({ result: { findings, passed: false } });
       },
@@ -1879,6 +1900,7 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
         const build = { results: [] };
         expect(await publicBuildSnapshot(root, mainCore, false)).toEqual({ validation, build });
         const config = path.join(plugin, 'aipm.config.ts');
+        const gitMarker = path.join(plugin, '.git');
         const outcome = {
           result: {
             results: [],
@@ -1889,6 +1911,11 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
                   severity: 'hard',
                   code: 'freshness-io',
                   message: `EACCES: permission denied, stat '${config}' ('${config}')`,
+                },
+                {
+                  severity: 'hard',
+                  code: 'freshness-io',
+                  message: `EACCES: permission denied, stat '${gitMarker}' ('${gitMarker}')`,
                 },
               ],
             },
@@ -3238,7 +3265,13 @@ it.skipIf(process.platform === 'win32')(
     expect(legacy.bytes[path.join(root, 'plugins/demo/hooks/hooks.json')]).toBe(
       Buffer.from('{\n  "hooks": {}\n}\n').toString('base64'),
     );
-    expect(io).toEqual([]);
+    expect(io).toStrictEqual([
+      {
+        severity: 'hard',
+        code: 'freshness-io',
+        message: `ELOOP: too many symbolic links encountered, stat '${dest}' ('${dest}')`,
+      },
+    ]);
   },
 );
 
@@ -3254,8 +3287,7 @@ it('preserves ordinary findings for a directory at the Gemini manifest path', as
   const schema = legacy.validation.findings.find(({ code }) => code === 'schema-invalid');
   expect(schema).toMatchObject({ plugin: 'demo' });
   expect(schema?.message).toContain('gemini-extension.json is not valid JSON:');
-  const finding = io.find(({ message }) => message.includes(manifest));
-  expect(finding).toMatchObject({ severity: 'hard' });
+  expect(io).toStrictEqual([]);
 });
 
 it.skipIf(process.platform === 'win32').each([
@@ -3665,7 +3697,176 @@ it.skipIf(requiresPermissions)(
   },
 );
 
-it('restores Node filesystem bindings after observing the normalizer', async () => {
+it.skipIf(requiresPermissions).each(['aipm.workspace.ts', 'plugins/demo/hooks/claude.yaml'])(
+  'reports denied optional input %s',
+  async (relative) => {
+    repo = synthRegistryRepo([claude]);
+    const root = repo.repoRoot;
+    const file = path.join(root, relative);
+    const concealed = path.join(root, 'node_modules/concealed');
+    fs.mkdirSync(concealed, { recursive: true });
+    const source = path.join(concealed, 'input');
+    fs.writeFileSync(
+      source,
+      relative === 'aipm.workspace.ts' ? 'export default {};\n' : 'hooks: {}\n',
+    );
+    fs.rmSync(file, { force: true });
+    fs.symlinkSync(source, file);
+    fs.chmodSync(concealed, 0o600);
+    try {
+      expect(fs.existsSync(file)).toBe(false);
+      expect(() => fs.statSync(file)).toThrow(`EACCES: permission denied, stat '${file}'`);
+      const main = await commandSnapshot(root, mainCore ?? core, 'build');
+      expect(main.validate?.result).toStrictEqual({ passed: true, findings: [] });
+      const outcome = await commandSnapshot(root, core, 'buildWithOutcome');
+      expect(outcome.build?.result?.map(({ plugin }) => plugin)).toStrictEqual(['demo']);
+      expect(outcome.validate?.result).toStrictEqual({
+        passed: false,
+        findings: [
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `EACCES: permission denied, stat '${file}' ('${file}')`,
+          },
+        ],
+      });
+    } finally {
+      fs.chmodSync(concealed, 0o700);
+    }
+  },
+);
+
+it.skipIf(requiresPermissions)(
+  'reports a denied build target and preserves the fail-fast error',
+  async () => {
+    repo = synthRegistryRepo([claude]);
+    const dir = path.join(repo.repoRoot, 'plugins');
+    const target = path.join(dir, 'demo');
+    fs.chmodSync(dir, 0o600);
+    try {
+      expect(fs.existsSync(target)).toBe(false);
+      const output = await runProbe(
+        repo.repoRoot,
+        `
+      import { build } from ${JSON.stringify(mainCore ?? core)};
+      import { buildWithOutcome } from ${JSON.stringify(core)};
+      const target = ${JSON.stringify(target)};
+      async function settle(run) {
+        try {
+          return await run();
+        } catch (error) {
+          return {
+            name: error.name,
+            plainError: Object.getPrototypeOf(error) === Error.prototype,
+            keys: Object.getOwnPropertyNames(error),
+            message: error.message,
+          };
+        }
+      }
+      console.log(JSON.stringify({
+        main: await settle(() => build(target, { failFast: true })),
+        failFast: await settle(() => buildWithOutcome(target, { failFast: true })),
+        outcome: await settle(() => buildWithOutcome(target, { failFast: false })),
+      }));
+    `,
+      );
+      const rejection = {
+        name: 'Error',
+        plainError: true,
+        keys: ['stack', 'message'],
+        message: `Path '${target}' does not exist.`,
+      };
+      expect(JSON.parse(output)).toStrictEqual({
+        main: rejection,
+        failFast: rejection,
+        outcome: {
+          results: [],
+          validation: {
+            passed: false,
+            findings: [
+              {
+                severity: 'hard',
+                code: 'freshness-io',
+                message: `EACCES: permission denied, stat '${target}' ('${target}')`,
+              },
+            ],
+          },
+        },
+      });
+    } finally {
+      fs.chmodSync(dir, 0o755);
+    }
+  },
+);
+
+it.skipIf(requiresPermissions)(
+  'reports the native error from a Gemini bundle source copy',
+  async () => {
+    repo = synthRegistryRepo([
+      {
+        name: 'demo',
+        targets: ['gemini'],
+        files: {
+          'gemini-extension.json': '{"name":"demo","version":"0.0.1"}',
+          'commands/check.toml': 'prompt = "check"\n',
+        },
+      },
+    ]);
+    const root = repo.repoRoot;
+    const source = path.join(root, 'plugins/demo/commands/check.toml');
+    const destination = path.join(root, 'dist/gemini/demo/commands/check.toml');
+    fs.chmodSync(source, 0);
+    const message = `EACCES: permission denied, copyfile '${source}' -> '${destination}'`;
+    const rejection = { code: 'EACCES', message };
+    expect((await commandSnapshot(root, mainCore ?? core, 'build')).build).toStrictEqual({
+      rejection,
+    });
+    expect(await commandSnapshot(root, core, 'buildWithOutcome')).toStrictEqual({
+      build: { rejection },
+    });
+    expect(await commandSnapshot(root, core, 'buildWithOutcome', undefined, false)).toStrictEqual({
+      build: { result: [] },
+      validate: {
+        result: {
+          passed: false,
+          findings: [
+            { severity: 'hard', code: 'freshness-io', message: `${message} ('${source}')` },
+          ],
+        },
+      },
+    });
+  },
+);
+
+it.skipIf(requiresPermissions)('reports a Git warning for an unreadable ignore file', async () => {
+  repo = synthRegistryRepo([claude]);
+  const root = repo.repoRoot;
+  const gitEnv = { ...process.env, GIT_TRACE: '1' };
+  await exec('git', ['init', '--quiet', root]);
+  const ignore = path.join(root, '.gitignore');
+  fs.writeFileSync(ignore, 'scratch/\n');
+  fs.chmodSync(ignore, 0);
+  try {
+    const main = await commandSnapshot(root, mainCore ?? core, 'build');
+    expect(main.validate?.result).toStrictEqual({ passed: true, findings: [] });
+    const outcome = await commandSnapshot(root, core, 'buildWithOutcome', undefined, true, gitEnv);
+    expect(outcome.build?.result?.map(({ plugin }) => plugin)).toStrictEqual(['demo']);
+    expect(outcome.validate?.result).toStrictEqual({
+      passed: false,
+      findings: [
+        {
+          severity: 'hard',
+          code: 'freshness-io',
+          message: `warning: unable to access '.gitignore': Permission denied ('${root}')`,
+        },
+      ],
+    });
+  } finally {
+    fs.chmodSync(ignore, 0o644);
+  }
+});
+
+it('preserves a caller’s CommonJS filesystem override and the named ESM export', async () => {
   repo = synthRegistryRepo([
     {
       name: 'demo',
@@ -3675,25 +3876,35 @@ it('restores Node filesystem bindings after observing the normalizer', async () 
   ]);
   const output = await runProbe(
     repo.repoRoot,
-    [
-      "import fs, * as named from 'node:fs';",
-      'import { buildWithOutcome } from ' + JSON.stringify(core) + ';',
-      'const original = named.readFileSync;',
-      'fs.readFileSync = (...args) => original(...args);',
-      'const override = fs.readFileSync;',
-      'const { validation } = await buildWithOutcome(process.argv[1]);',
-      'console.log(JSON.stringify({ validation, named: named.readFileSync === original, default: fs.readFileSync === override }));',
-    ].join('\n'),
+    `
+    import fs, * as named from 'node:fs';
+    import * as main from ${JSON.stringify(mainCore ?? core)};
+    import { buildWithOutcome } from ${JSON.stringify(core)};
+    const root = process.argv[1];
+    const original = named.accessSync;
+    const override = (...args) => original(...args);
+    fs.accessSync = override;
+    const bindings = (validation) => ({
+      validation,
+      namedIsOriginal: named.accessSync === original,
+      commonJsIsOverride: fs.accessSync === override,
+    });
+    await main.build(root);
+    const legacy = bindings(await main.validate(root));
+    const outcome = bindings((await buildWithOutcome(root)).validation);
+    console.log(JSON.stringify({ legacy, outcome }));
+  `,
   );
-  expect(JSON.parse(output)).toStrictEqual({
+  const expected = {
     validation: { passed: true, findings: [] },
-    named: true,
-    default: true,
-  });
+    namedIsOriginal: true,
+    commonJsIsOverride: true,
+  };
+  expect(JSON.parse(output)).toStrictEqual({ legacy: expected, outcome: expected });
 });
 
 it.skipIf(requiresPermissions)(
-  'reports one skill read failure through a symlinked repository root',
+  'reports failed skill lookups through a symlinked repository root',
   async () => {
     repo = synthRegistryRepo([claude]);
     const root = repo.repoRoot;
@@ -3701,6 +3912,7 @@ it.skipIf(requiresPermissions)(
     const alias = path.join(aliases, 'spelling');
     const contrib = path.join(root, 'contrib');
     const skill = path.join(alias, 'contrib/SKILL.md');
+    const gitMarker = path.join(alias, 'contrib/.git');
     fs.mkdirSync(contrib);
     fs.writeFileSync(path.join(contrib, 'SKILL.md'), '---\nname: contributor\n---\n');
     fs.symlinkSync(root, alias, 'dir');
@@ -3716,6 +3928,11 @@ it.skipIf(requiresPermissions)(
       expect(JSON.parse(output)).toEqual({
         passed: false,
         findings: [
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `EACCES: permission denied, stat '${gitMarker}' ('${gitMarker}')`,
+          },
           {
             severity: 'hard',
             code: 'freshness-io',
@@ -3832,7 +4049,9 @@ it('returns completed results when post-build validation cannot read a Vercel sk
     import { buildWithOutcome } from ${JSON.stringify(core)};
     const readFile = fs.readFileSync;
     fs.readFileSync = (file, ...args) => {
-      if (String(file).endsWith('/example/SKILL.md')) throw new Error('Cannot read skill');
+      if (String(file).endsWith('/example/SKILL.md')) {
+        throw Object.assign(new Error('Cannot read skill'), { code: 'EACCES', path: file, syscall: 'open' });
+      }
       return readFile(file, ...args);
     };
     syncBuiltinESMExports();

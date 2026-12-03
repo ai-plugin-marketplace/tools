@@ -19,7 +19,7 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  * {@link @ai-plugin-marketplace/core#validate}. It records exceptions from those operations
  * as hard `freshness-io` findings. Native presence checks can report absence, and optional
  * reads can return no entry. Both retain their usual fallback. Other findings after a read
- * failure are best effort. Discovery checks absent lookups for I/O errors and preserves the
+ * failure are best effort. The reader checks absent lookups for I/O errors and preserves the
  * native presence decision. The normalizer supplies target findings, including the migration
  * advisory for a legacy Kiro power.
  *
@@ -33,8 +33,10 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  * and `aipm.workspace.ts`). Jiti handles the config module and its imports, including
  * resolution, evaluation, transpilation, and its own reads. Aipm checks the resolved default
  * export of a present config. Config load and schema failures produce hard `freshness-io` findings naming
- * the config path. Reads by subprocesses and special filesystem entries such as FIFOs and
- * device files are outside the reader's scope. Validation assumes source inputs stay
+ * the config path. The reader covers core's own reads. The normalizer, subprocesses, and
+ * config loader perform their own reads. Read failures surfaced by those calls reject a
+ * fail-fast build or produce a hard finding in a returned outcome. Special filesystem entries
+ * such as FIFOs and device files are outside the filesystem guarantees. Validation assumes source inputs stay
  * unchanged by other processes during the call.
  *
  * With {@link BuildOptions.failFast}, the build phase rejects with the same unmodified error as

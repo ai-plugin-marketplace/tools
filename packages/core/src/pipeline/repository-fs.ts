@@ -1,6 +1,4 @@
-import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { spawnSync } from 'node:child_process';
 import * as nodeFs from 'node:fs';
 import * as path from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -316,36 +314,23 @@ export function validationFailure(
   return { severity: 'hard', code: 'freshness-io', message: `${reason} ('${file}')` };
 }
 
-function copyFailedReadingSource(
-  error: unknown,
-  source: string,
-  record: (error: unknown, file: string) => void,
-  native = { open: nodeFs.openSync, read: nodeFs.readSync, close: nodeFs.closeSync },
-): boolean {
-  if (error instanceof Error && 'resource' in error && typeof error.resource === 'string') {
-    return error.resource === source;
-  }
-
-  // Native copyfile errors can name both endpoints without saying which operation failed.
-  // Read the source separately to identify any source failure.
-  const code = repositoryErrorCode(error);
-  if (code === undefined) return false;
+function copyFailedReadingSource(source: string, code: string): boolean {
+  // A copyfile error can name both endpoints. Check the input before treating it as a write error.
   let fd: number | undefined;
   try {
-    fd = native.open(source, nodeFs.constants.O_RDONLY | nodeFs.constants.O_NONBLOCK);
+    fd = nodeFs.openSync(source, nodeFs.constants.O_RDONLY | nodeFs.constants.O_NONBLOCK);
     const buffer = Buffer.alloc(64 * 1024);
-    while (native.read(fd, buffer) !== 0) {
-      // Read through EOF to check for errors beyond the first block.
+    while (nodeFs.readSync(fd, buffer) !== 0) {
+      // Check for read errors through EOF.
     }
-  } catch (readError) {
-    record(readError, source);
-    return repositoryErrorCode(readError) === code;
+  } catch (error) {
+    return repositoryErrorCode(error) === code;
   } finally {
     if (fd !== undefined) {
       try {
-        native.close(fd);
+        nodeFs.closeSync(fd);
       } catch {
-        // Preserve the original copyfile error.
+        // Preserve the copyfile error.
       }
     }
   }
@@ -363,21 +348,6 @@ export function continueAfterRepositoryReadError(
 function continueAfterReadError(io: RepositoryIo | undefined, error: unknown): boolean {
   return isObservedIoError(io, error) && io?.failFast?.() !== true;
 }
-
-type NormalizerFsMethod =
-  | 'existsSync'
-  | 'statSync'
-  | 'lstatSync'
-  | 'readdirSync'
-  | 'readFileSync'
-  | 'openSync'
-  | 'fstatSync'
-  | 'realpathSync'
-  | 'closeSync'
-  | 'mkdirSync'
-  | 'rmSync'
-  | 'writeFileSync'
-  | 'copyFileSync';
 
 function createRepositoryFs(io?: RepositoryIo) {
   const observing = io !== undefined;
@@ -420,31 +390,17 @@ function createRepositoryFs(io?: RepositoryIo) {
   const allowMissing = { throwIfNoEntry: false } as const;
 
   function existsSync(file: string): RepositoryPresence {
-    return new RepositoryResult(
-      repositoryRead,
-      'presence',
-      observe(file, () => nodeFs.existsSync(file)),
-    );
+    return new RepositoryResult(repositoryRead, 'presence', lookupPresence(file));
   }
 
-  function lookupPresence(
-    file: string,
-    report: boolean,
-    exists = nodeFs.existsSync,
-    stat = nodeFs.statSync,
-    discovery = true,
-  ): boolean {
-    const present = observe(file, () => exists(file));
+  function lookupPresence(file: string, report = true): boolean {
+    const present = observe(file, () => nodeFs.existsSync(file));
     if (present || io === undefined || !report) return present;
     try {
-      stat(file, allowMissing);
+      nodeFs.statSync(file, allowMissing);
     } catch (error) {
       const code = repositoryErrorCode(error);
-      if (
-        code !== 'ENOENT' &&
-        code !== 'ENOTDIR' &&
-        (discovery || (code !== 'ELOOP' && code !== 'ERR_INVALID_ARG_VALUE'))
-      ) {
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
         presenceFailures++;
         record(error, file);
       }
@@ -452,135 +408,54 @@ function createRepositoryFs(io?: RepositoryIo) {
     return present;
   }
 
-  /**
-   * Normalizer 0.3 uses the synchronous Node filesystem exports. Observe its
-   * operations for this call and restore both export views before returning.
-   */
-  function observeNormalizer<T>(operation: () => T, destination?: string): T {
+  function runNormalizer<T>(operation: () => T, source: string, destination?: string): T {
     if (io === undefined) return operation();
 
-    const restore: (() => void)[] = [];
-    const restoreDefault: (() => void)[] = [];
-    const descriptors = new Map<number, string>();
-    // A normalizer validator can treat an absent input as optional. A
-    // missing-input error that escapes the call is a failed read.
-    const missingInputs = new Map<unknown, string>();
-    const { outputErrors } = io;
-    const stat = nodeFs.statSync;
-    const open = nodeFs.openSync;
-    const read = nodeFs.readSync;
-    const close = nodeFs.closeSync;
-
-    function install<K extends NormalizerFsMethod>(
-      key: K,
-      wrapper: (original: (typeof nodeFs)[K]) => (typeof nodeFs)[K],
-    ): void {
-      const currentNamed = nodeFs[key];
-      const currentDefault = fs[key];
-      restore.push(() => {
-        fs[key] = currentNamed;
-      });
-      restoreDefault.push(() => {
-        fs[key] = currentDefault;
-      });
-      fs[key] = wrapper(currentNamed);
-    }
-
-    function input<T extends (...args: never[]) => unknown>(original: T, trackFd = false): T {
-      return new Proxy(original, {
-        apply(target, receiver: unknown, args: unknown[]): unknown {
-          const file = typeof args[0] === 'number' ? descriptors.get(args[0]) : args[0];
-          try {
-            const result: unknown = Reflect.apply(target, receiver, args);
-            if (trackFd && typeof file === 'string' && typeof result === 'number') {
-              descriptors.set(result, file);
-            }
-            return result;
-          } catch (error) {
-            if (typeof file === 'string') {
-              const code = repositoryErrorCode(error);
-              if (code === 'ENOENT' || code === 'ENOTDIR') missingInputs.set(error, file);
-              else if (code !== 'ERR_INVALID_ARG_VALUE') record(error, file);
-            }
-            throw error;
-          }
-        },
-      });
-    }
-
-    function output<T extends (...args: never[]) => unknown>(original: T): T {
-      return new Proxy(original, {
-        apply(target, receiver: unknown, args: unknown[]): unknown {
-          const file = args[0];
-          const call = (): unknown => {
-            const value: unknown = Reflect.apply(target, receiver, args);
-            return value;
-          };
-          return typeof file === 'string' ? write(file, call) : call();
-        },
-      });
-    }
-
     try {
-      install(
-        'existsSync',
-        (exists) => (file) =>
-          typeof file === 'string' ? lookupPresence(file, true, exists, stat, false) : exists(file),
-      );
-      install('statSync', input);
-      install('lstatSync', input);
-      install('readdirSync', input);
-      install('readFileSync', input);
-      install('openSync', (method) => input(method, true));
-      install('fstatSync', input);
-      install('realpathSync', (realpath) =>
-        Object.assign(input(realpath.bind(undefined)), {
-          native: input(realpath.native),
-        }),
-      );
-      install('closeSync', (nativeClose) => (fd) => {
-        try {
-          input(nativeClose)(fd);
-        } finally {
-          descriptors.delete(fd);
-        }
-      });
-
-      if (destination !== undefined) {
-        install('mkdirSync', output);
-        install('rmSync', output);
-        install('writeFileSync', output);
-        install('copyFileSync', (copy) => (source, dest, mode) => {
-          try {
-            copy(source, dest, mode);
-          } catch (error) {
-            if (
-              typeof source === 'string' &&
-              copyFailedReadingSource(error, source, record, { open, read, close })
-            ) {
-              record(error, source);
-            } else {
-              outputErrors.set(error, String(dest));
-            }
-            throw error;
-          }
-        });
-      }
-
-      syncBuiltinESMExports();
       return operation();
     } catch (error) {
-      const missing = missingInputs.get(error);
-      if (missing !== undefined) record(error, missing);
+      // Use the native exception from the normalizer. It may also return schema findings directly.
+      const code = repositoryErrorCode(error);
+      if (code === undefined || !(error instanceof Error) || io.errors.has(error)) throw error;
+
+      const file = 'path' in error && typeof error.path === 'string' ? error.path : undefined;
+      const syscall = 'syscall' in error ? error.syscall : undefined;
+      if (
+        code === 'ERR_ACCESS_DENIED' &&
+        'resource' in error &&
+        typeof error.resource === 'string'
+      ) {
+        if ('permission' in error && error.permission === 'FileSystemWrite') {
+          io.outputErrors.set(error, error.resource);
+        } else if ('permission' in error && error.permission === 'FileSystemRead') {
+          record(error, error.resource);
+        }
+      } else if (syscall === 'copyfile' && file !== undefined) {
+        if (copyFailedReadingSource(file, code)) {
+          record(error, file);
+        } else if ('dest' in error && typeof error.dest === 'string') {
+          io.outputErrors.set(error, error.dest);
+        }
+      } else if (typeof syscall === 'string') {
+        if (
+          destination !== undefined &&
+          file !== undefined &&
+          (file === destination || file.startsWith(destination + path.sep)) &&
+          syscall !== 'scandir' &&
+          syscall !== 'stat' &&
+          syscall !== 'lstat' &&
+          syscall !== 'realpath'
+        ) {
+          io.outputErrors.set(error, file);
+        } else {
+          record(error, file ?? source);
+        }
+      }
       throw error;
-    } finally {
-      for (const reset of restore) reset();
-      syncBuiltinESMExports();
-      for (const reset of restoreDefault) reset();
     }
   }
 
-  function statResult(stat: fs.Stats): RepositoryStat {
+  function statResult(stat: nodeFs.Stats): RepositoryStat {
     return new RepositoryResult(repositoryRead, 'stat', {
       mode: stat.mode,
       directory: stat.isDirectory(),
@@ -696,6 +571,13 @@ function createRepositoryFs(io?: RepositoryIo) {
     discoveryPresence(file: string, report = true): RepositoryPresence {
       return new RepositoryResult(repositoryRead, 'presence', lookupPresence(file, report));
     },
+    requireDiscoveryTarget(resolved: string, targetPath: string): void {
+      const before = presenceFailures;
+      if (lookupPresence(resolved)) return;
+      const error = new Error(`Path '${targetPath}' does not exist.`);
+      if (before !== presenceFailures) io?.errors.add(error);
+      throw error;
+    },
     discoveryFailures(): number {
       return presenceFailures;
     },
@@ -704,10 +586,10 @@ function createRepositoryFs(io?: RepositoryIo) {
       destination: string,
       bundle: (source: string, destination: string) => unknown,
     ): void {
-      observeNormalizer(() => bundle(source, destination), destination);
+      runNormalizer(() => bundle(source, destination), source, destination);
     },
-    runNormalizerValidation<T>(validate: () => T): T {
-      return observeNormalizer(validate);
+    runNormalizerValidation<T>(pluginDir: string, validate: () => T): T {
+      return runNormalizer(validate, pluginDir);
     },
     lstatSync(file: string): RepositoryOptional<RepositoryStat> {
       const stat = observe(file, () => nodeFs.lstatSync(file, allowMissing));
@@ -730,28 +612,47 @@ function createRepositoryFs(io?: RepositoryIo) {
         nodeFs.unlinkSync(file);
       });
     },
-    cpSync(source: string, destination: string, options: fs.CopySyncOptions): void {
+    cpSync(source: string, destination: string, options: nodeFs.CopySyncOptions): void {
       write(destination, () => {
         nodeFs.cpSync(source, destination, options);
       });
     },
     listGitFiles(repoRoot: string, pattern: string): RepositoryOptional<RepositoryListing<string>> {
-      try {
-        const files = execFileSync(
-          'git',
-          ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', pattern],
-          {
-            cwd: repoRoot,
-            encoding: 'utf-8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            maxBuffer: 1 << 26,
-          },
-        ).split('\0');
-        return optionalResult(new RepositoryResult(repositoryRead, 'listing', files));
-      } catch {
-        // Repositories outside a Git worktree use the filesystem walk.
+      const { stdout, stderr, status, error } = spawnSync(
+        'git',
+        ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', pattern],
+        {
+          cwd: repoRoot,
+          encoding: 'utf-8',
+          env: { ...process.env, LC_ALL: 'C' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          maxBuffer: 1 << 26,
+        },
+      );
+      // Git is optional and repositories outside a worktree use the filesystem walk.
+      if (
+        repositoryErrorCode(error) === 'ENOENT' ||
+        (status === 128 && stderr.startsWith('fatal: not a git repository'))
+      ) {
         return optionalResult(undefined);
       }
+      if (error !== undefined) {
+        record(error, repoRoot);
+      } else if (status !== 0) {
+        record(new Error(stderr.trim() || 'Could not list repository files with Git'), repoRoot);
+      } else {
+        // Git can report a failed repository read and still return a listing.
+        for (const line of stderr.split('\n')) {
+          if (/^warning: (unable to access|could not open directory) /.test(line)) {
+            record(new Error(line), repoRoot);
+          }
+        }
+      }
+      return optionalResult(
+        status === 0
+          ? new RepositoryResult(repositoryRead, 'listing', stdout.split('\0'))
+          : undefined,
+      );
     },
     isFileEntry,
     directoryExists,
@@ -862,7 +763,7 @@ function createRepositoryFs(io?: RepositoryIo) {
         nodeFs.writeFileSync(output.fd, data, encoding);
       });
     },
-    rmSync(file: string, options?: fs.RmOptions): void {
+    rmSync(file: string, options?: nodeFs.RmOptions): void {
       write(file, () => {
         nodeFs.rmSync(file, options);
       });
@@ -983,9 +884,7 @@ export async function discoverRepositoryPlugins(
   requireRepositoryReader(fs);
   const resolved = path.resolve(targetPath);
 
-  if (!repositoryPresence(fs.discoveryPresence(resolved))) {
-    throw new Error(`Path '${targetPath}' does not exist.`);
-  }
+  fs.requireDiscoveryTarget(resolved, targetPath);
 
   // ── Repo-root input (tried first) ─────────────────────────────────────────
   // A path is a repo root when it does NOT itself carry a plugin config but either declares an

@@ -407,7 +407,22 @@ it.skipIf(process.platform === 'win32')('reports a looping bundle symlink as mis
 
   const { validation } = await buildWithOutcome(root);
   const legacy = await validate(root);
-  expect(validation).toEqual(legacy);
+  expect(validation).toEqual({
+    passed: false,
+    findings: [
+      ...legacy.findings,
+      ...[
+        bundle,
+        ...['GEMINI.md', 'commands/check.toml', 'gemini-extension.json'].map((file) =>
+          path.join(bundle, file),
+        ),
+      ].map((file) => ({
+        code: 'freshness-io',
+        severity: 'hard',
+        message: `ELOOP: too many symbolic links encountered, stat '${file}' ('${file}')`,
+      })),
+    ],
+  });
   expect(legacy.passed).toBe(true);
   expect(legacy.findings).toHaveLength(3);
   expect(
@@ -475,6 +490,11 @@ it.skipIf(process.platform === 'win32')(
     expect(validation.passed).toBe(false);
     expect(validation.findings).toEqual([
       expect.objectContaining({ code: 'frontmatter-invalid', severity: 'hard', plugin: 'gem' }),
+      {
+        code: 'freshness-io',
+        severity: 'hard',
+        message: `ELOOP: too many symbolic links encountered, stat '${workspace}' ('${workspace}')`,
+      },
     ]);
     fs.rmSync(workspace);
     writeFileSync(workspace, "export default { marketplace: { name: 'workspace' } };\n");
@@ -906,7 +926,16 @@ it.skipIf(process.platform === 'win32')(
     fs.symlinkSync('agents', agents);
     const options = { failFast: true, [Symbol.for('@ai-plugin-marketplace/cli/build')]: false };
     const { validation } = await buildWithOutcome(repo.repoRoot, options);
-    expect(validation).toEqual({ passed: true, findings: [] });
+    expect(validation).toStrictEqual({
+      passed: false,
+      findings: [
+        {
+          code: 'freshness-io',
+          severity: 'hard',
+          message: `ELOOP: too many symbolic links encountered, stat '${agents}' ('${agents}')`,
+        },
+      ],
+    });
   },
 );
 
@@ -940,7 +969,11 @@ it('returns an agents scan finding unless failFast is set', async () => {
   const plugin = path.join(repo.repoRoot, 'plugins', 'claude-only');
   const agents = path.join(plugin, 'agents');
   fs.mkdirSync(agents);
-  const failure = Object.assign(new Error('Cannot enumerate agents'), { code: 'EACCES' });
+  const failure = Object.assign(new Error('Cannot enumerate agents'), {
+    code: 'EACCES',
+    path: agents,
+    syscall: 'scandir',
+  });
   const read = fs.readdirSync;
   vi.spyOn(fs, 'readdirSync').mockImplementation((file, options) => {
     if (file === agents) throw failure;
@@ -1021,7 +1054,7 @@ it('keeps caller-owned options out of public validation state', async () => {
 it
   .skipIf(process.platform === 'win32' || process.getuid?.() === 0)
   .each(['custom/agent.md', '.claude-plugin/plugin.json'])(
-  'observes the reads of an unreadable Claude %s',
+  'keeps the native validation for an unreadable Claude %s',
   async (relative) => {
     repo = synthRegistryRepo([
       {
@@ -1041,23 +1074,21 @@ it
         expect(validation).toEqual({ passed: true, findings: [] });
         return;
       }
-      expect(validation.passed).toBe(false);
-      const io = validation.findings.find(({ code }) => code === 'freshness-io');
-      expect(io).toMatchObject({ code: 'freshness-io', severity: 'hard' });
-      expect(io?.message).toContain('EACCES');
-      expect(io?.message).toContain(input);
-      expect(validation.findings.filter(({ code }) => code !== 'freshness-io')).toEqual(
-        (await validate(repo.repoRoot)).findings,
+      expect(validation).toStrictEqual({
+        passed: false,
+        findings: [
+          {
+            code: 'schema-invalid',
+            severity: 'hard',
+            plugin: 'test',
+            message: '.claude-plugin/plugin.json is not valid JSON',
+            hint: `fix the JSON syntax in ${input}`,
+          },
+        ],
+      });
+      await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toThrow(
+        'schema-invalid',
       );
-      if ((await validate(repo.repoRoot)).passed) {
-        expect((await buildWithOutcome(repo.repoRoot, { failFast: true })).validation).toEqual(
-          validation,
-        );
-      } else {
-        await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toThrow(
-          'schema-invalid',
-        );
-      }
     } finally {
       fs.chmodSync(input, 0o644);
     }

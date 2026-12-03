@@ -1425,7 +1425,7 @@ export function validateTargetDirectory(
   target: TargetId,
   fs: InvocationRepositoryFs = createValidationReader(),
 ): Finding[] {
-  return fs.runNormalizerValidation(() => TARGET_VALIDATORS[target](pluginDir, fs));
+  return fs.runNormalizerValidation(pluginDir, () => TARGET_VALIDATORS[target](pluginDir, fs));
 }
 
 export function validateTargetSchema(

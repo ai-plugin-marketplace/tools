@@ -30,7 +30,7 @@ import {
   validateVersionConsistency,
 } from './validate.js';
 import { defineWorkspace } from '../config.js';
-import { applyJsonSentinel } from './sentinel.js';
+import { applyJsonSentinel, sidecarContent } from './sentinel.js';
 import type { Finding } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -1080,6 +1080,13 @@ describe('validateFrontmatterParses()', () => {
     return dir;
   }
 
+  it('skips a POWER.md superseded by a root plugin.json', () => {
+    const dir = pluginWith('POWER.md', '---\nname: [unclosed\n---\n');
+    expect(validateFrontmatterParses(dir, 'demo')).toHaveLength(1);
+    write(dir, 'plugin.json', '{}');
+    expect(validateFrontmatterParses(dir, 'demo')).toStrictEqual([]);
+  });
+
   it('returns no findings when all frontmatter parses as YAML', () => {
     const dir = pluginWith(
       'skills/demo/SKILL.md',
@@ -1526,5 +1533,35 @@ describe('validatePerTargetSchemas() — Kiro mcp.json server entries (legacy PO
 
     const findings = validatePerTargetSchemas(pluginDir, ['kiro']);
     expect(findings.some((f) => f.code === 'schema-invalid' && f.severity === 'hard')).toBe(true);
+  });
+});
+
+describe('validatePerTargetSchemas() — stale Claude hooks marker', () => {
+  let tmp: string;
+  beforeEach(() => {
+    tmp = makeTempDir();
+  });
+  afterEach(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('flags a toolkit .generated marker whose hooks/hooks.json is gone', () => {
+    const pluginDir = path.join(tmp, 'plugins', 'demo');
+    write(pluginDir, '.claude-plugin/plugin.json', JSON.stringify({ name: 'demo' }));
+    write(pluginDir, 'hooks/hooks.json.generated', sidecarContent('hooks/claude.yaml', '0.0.0'));
+
+    const stale = validatePerTargetSchemas(pluginDir, ['claude']).filter((f) =>
+      f.message.includes('hooks.json.generated'),
+    );
+    expect(stale).toHaveLength(1);
+    expect(stale[0]?.severity).toBe('hard');
+
+    // A marker another tool wrote is not this toolkit's to report.
+    write(pluginDir, 'hooks/hooks.json.generated', 'someone else\n');
+    expect(
+      validatePerTargetSchemas(pluginDir, ['claude']).filter((f) =>
+        f.message.includes('hooks.json.generated'),
+      ),
+    ).toStrictEqual([]);
   });
 });

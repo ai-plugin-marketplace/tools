@@ -806,8 +806,34 @@ export function detectRootCollisions(
     }
   }
 
+  // A repo-root file that hosts read in preference to one we emit shadows it: Kiro loads a root
+  // plugin.json before POWER.md, so a generated legacy power under a foreign plugin.json is dead.
+  const emitted = new Set(artifacts.files.map((f) => f.relPath));
+  for (const file of artifacts.files) {
+    if (collidedOwners.has(file.owner)) continue;
+    const shadow = ROOT_SHADOWED_BY[file.relPath];
+    if (shadow === undefined || emitted.has(shadow) || priorSet.has(shadow)) continue;
+    if (fs.existsSync(path.join(repoRoot, ...shadow.split('/')))) {
+      findings.push({
+        severity: 'hard',
+        code: 'root-artifact-collision',
+        message:
+          `Cannot emit the repo-root '${file.owner}' artifact '${file.relPath}': '${shadow}' already exists, is not toolkit-generated, ` +
+          `and takes precedence over it, so the host would load '${shadow}' instead.`,
+        hint: `Move or remove '${shadow}', or migrate the plugin to the layout that uses '${shadow}', and re-run \`aipm build\`.`,
+      });
+      collidedOwners.add(file.owner);
+    }
+  }
+
   return { findings, collidedOwners };
 }
+
+/**
+ * Repo-root paths a host reads in preference to the generated path they are keyed by. Kiro uses a
+ * root `plugin.json` (Agent Plugins layout) over `POWER.md` (legacy power).
+ */
+const ROOT_SHADOWED_BY: Readonly<Record<string, string>> = { 'POWER.md': 'plugin.json' };
 
 /**
  * Serialize the generated-root sidecar manifest. Shape: `{ version: 1, paths: string[] }` where

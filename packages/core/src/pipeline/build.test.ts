@@ -29,7 +29,7 @@ import {
   convertClaudeHooksYamlToCursorJson,
   convertClaudeHooksYamlToJson,
 } from '@ai-plugin-marketplace/normalizer';
-import { computePluginHookArtifacts, runBuild } from './build.js';
+import { computePluginHookArtifacts, detectRootCollisions, runBuild } from './build.js';
 import { GeneratorDowngradeError, getGeneratorVersion } from './generator-version.js';
 import {
   applyJsonSentinel,
@@ -1036,5 +1036,28 @@ describe('runBuild — Claude hooks/hooks.json migration', () => {
       'utf-8',
     );
     await expect(runBuild(pluginDir)).resolves.toBeDefined();
+  });
+});
+
+describe('detectRootCollisions — shadowing root files', () => {
+  it('refuses a root POWER.md when a foreign root plugin.json would shadow it', () => {
+    const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-shadow-'));
+    try {
+      fs.writeFileSync(path.join(repoRoot, 'plugin.json'), '{"name":"unrelated"}\n');
+      const artifacts = {
+        files: [{ relPath: 'POWER.md', owner: 'kiro' as const, content: Buffer.from('# p\n') }],
+        trackedPaths: ['POWER.md'],
+        findings: [],
+      };
+
+      const shadowed = detectRootCollisions(repoRoot, artifacts, []);
+      expect(shadowed.collidedOwners.has('kiro')).toBe(true);
+      expect(shadowed.findings[0]?.message).toContain("'plugin.json'");
+
+      // A plugin.json the toolkit generated earlier is its own, so it does not block.
+      expect(detectRootCollisions(repoRoot, artifacts, ['plugin.json']).findings).toStrictEqual([]);
+    } finally {
+      fs.rmSync(repoRoot, { recursive: true, force: true });
+    }
   });
 });

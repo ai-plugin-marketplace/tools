@@ -434,6 +434,48 @@ function mergeSharedScaffoldFiles(files: readonly ScaffoldedFile[]): ScaffoldedF
   return [...byPath.values()];
 }
 
+/** Scaffolded JSON files that more than one target can write into the same plugin. */
+const SHARED_SCAFFOLD_FILES: ReadonlySet<string> = new Set([
+  'plugin.json',
+  'mcp.json',
+  '.mcp.json',
+]);
+
+/**
+ * Add the fields of `scaffoldJson` that `existingJson` lacks, one object level deep (so a present
+ * `author` without `name` gains the placeholder name), and return the result, or `undefined` when
+ * nothing is missing or either side is not a JSON object. Existing values are never changed.
+ */
+function fillMissingJsonFields(existingJson: string, scaffoldJson: string): string | undefined {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === 'object' && v !== null && !Array.isArray(v);
+  let existing: unknown;
+  let scaffold: unknown;
+  try {
+    existing = JSON.parse(existingJson);
+    scaffold = JSON.parse(scaffoldJson);
+  } catch {
+    return undefined;
+  }
+  if (!isObject(existing) || !isObject(scaffold)) return undefined;
+  let changed = false;
+  const merged: Record<string, unknown> = { ...existing };
+  for (const [key, value] of Object.entries(scaffold)) {
+    const current = merged[key];
+    if (current === undefined) {
+      merged[key] = value;
+      changed = true;
+    } else if (isObject(current) && isObject(value)) {
+      const missing = Object.entries(value).filter(([k]) => current[k] === undefined);
+      if (missing.length > 0) {
+        merged[key] = { ...current, ...Object.fromEntries(missing) };
+        changed = true;
+      }
+    }
+  }
+  return changed ? `${JSON.stringify(merged, null, 2)}\n` : undefined;
+}
+
 // ---------------------------------------------------------------------------
 // runAddTarget
 // ---------------------------------------------------------------------------
@@ -443,7 +485,10 @@ function mergeSharedScaffoldFiles(files: readonly ScaffoldedFile[]): ScaffoldedF
  *
  * Manifest fields are emitted as placeholders for the author to complete. **Preserve-or-warn,
  * never destructive** (issue #90): an existing file this target would write is NEVER
- * overwritten — it is left untouched and reported in `preserved`. Only files that don't yet
+ * overwritten — it is left untouched and reported in `preserved`. The one exception is a JSON
+ * manifest several targets share (root `plugin.json`, `mcp.json`, `.mcp.json`): fields this target
+ * needs and the file lacks are added (reported in `written`), and existing values never change. A
+ * legacy Kiro power (`POWER.md` without `plugin.json`) is left as it is. Only files that don't yet
  * exist are written, reported in `written`. When every one of the target's files already exists,
  * the call is a friendly no-op (`status: 'already-present'`) rather than a thrown error — a
  * target that's already materialized is not a conflict to refuse, it's the desired end state
@@ -476,14 +521,33 @@ export function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTa
     const pluginName = path.basename(pluginDir);
     const files = TARGET_SCAFFOLDERS[target](pluginName, { placeholder: true });
 
+    // A legacy Kiro power (POWER.md, no plugin.json) is already a Kiro plugin. Writing a root
+    // plugin.json would switch Kiro to the Agent Plugins layout, shadow POWER.md and invalidate the
+    // power's legacy-shape mcp.json, so leave it exactly as it is.
+    const legacyKiroPower =
+      target === 'kiro' &&
+      !fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
+      fs.existsSync(path.join(pluginDir, 'POWER.md'));
+
     const preserved: string[] = [];
     const toWrite: ScaffoldedFile[] = [];
     for (const file of files) {
-      if (fs.existsSync(path.join(pluginDir, file.path))) {
-        preserved.push(file.path);
-      } else {
-        toWrite.push(file);
+      const abs = path.join(pluginDir, file.path);
+      if (legacyKiroPower) {
+        preserved.push(file.path === 'plugin.json' ? 'POWER.md' : file.path);
+        continue;
       }
+      if (!fs.existsSync(abs)) {
+        toWrite.push(file);
+        continue;
+      }
+      // A manifest another target already wrote (root plugin.json shared by Kiro and Open
+      // Plugins, say) gets the fields this target needs and lacks; existing values never change.
+      const filled = SHARED_SCAFFOLD_FILES.has(file.path)
+        ? fillMissingJsonFields(fs.readFileSync(abs, 'utf-8'), file.content)
+        : undefined;
+      if (filled === undefined) preserved.push(file.path);
+      else toWrite.push({ path: file.path, content: filled });
     }
 
     // Update the envelope BEFORE writing skeleton files, so a config we cannot parse aborts the

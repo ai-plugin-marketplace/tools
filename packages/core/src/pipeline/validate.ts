@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { defineConfig } from '../config.js';
 import type { AipmConfigInput } from '../config.js';
 import {
+  CLAUDE_HOOKS_FILENAME,
   CLAUDE_HOOKS_SOURCES,
   validateClaudePlugin,
   validateCodexPlugin,
@@ -322,7 +323,11 @@ function frontmatterParseError(filePath: string): string | undefined {
  * @see https://yaml.org/spec/1.2.2/#732-block-mappings — why `": "` in a plain scalar parses as a mapping
  */
 export function validateFrontmatterParses(pluginDir: string, pluginName: string): Finding[] {
-  const files: string[] = [path.join(pluginDir, 'POWER.md')];
+  // A POWER.md beside a root plugin.json is superseded (Kiro reads plugin.json), so its
+  // frontmatter is not loaded and is not checked.
+  const files: string[] = fs.existsSync(path.join(pluginDir, 'plugin.json'))
+    ? []
+    : [path.join(pluginDir, 'POWER.md')];
 
   // skills/<name>/SKILL.md — one directory level deep, mirroring discovery elsewhere.
   const skillsDir = path.join(pluginDir, 'skills');
@@ -1309,9 +1314,30 @@ function isGeneratedClaudeHooksFile(hooksPath: string): boolean {
   );
 }
 
+/**
+ * Flag a toolkit `.generated` marker left beside a `hooks/hooks.json` that no longer exists. The
+ * normalizer only asks about a hooks file that is there, so this leftover is checked here.
+ */
+function validateStaleClaudeHooksMarker(pluginDir: string): Finding[] {
+  const hooksPath = path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME);
+  if (fs.lstatSync(hooksPath, { throwIfNoEntry: false }) !== undefined) return [];
+  if (!isGeneratedClaudeHooksFile(hooksPath)) return [];
+  return [
+    {
+      severity: 'hard',
+      code: 'schema-invalid',
+      plugin: path.basename(pluginDir),
+      message: `hooks/${CLAUDE_HOOKS_FILENAME}.generated marks a generated hooks/${CLAUDE_HOOKS_FILENAME} that no longer exists`,
+      hint: `delete hooks/${CLAUDE_HOOKS_FILENAME}.generated, or restore hooks/claude.yaml and run \`aipm build\``,
+    },
+  ];
+}
+
 const TARGET_VALIDATORS: Record<TargetId, (pluginDir: string) => Finding[]> = {
-  claude: (pluginDir) =>
-    validateClaudePlugin(pluginDir, { isGeneratedHooksFile: isGeneratedClaudeHooksFile }),
+  claude: (pluginDir) => [
+    ...validateClaudePlugin(pluginDir, { isGeneratedHooksFile: isGeneratedClaudeHooksFile }),
+    ...validateStaleClaudeHooksMarker(pluginDir),
+  ],
   codex: validateCodexPlugin,
   cursor: validateCursorPlugin,
   gemini: validateGeminiPlugin,

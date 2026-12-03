@@ -26,6 +26,8 @@ import {
   runScaffold,
   validatePluginName,
 } from './scaffold.js';
+import { validateKiroPlugin } from '@ai-plugin-marketplace/normalizer';
+
 import { runValidate } from './validate.js';
 
 interface MarketplaceRegistryShape {
@@ -231,6 +233,40 @@ describe('runScaffold', () => {
 // ---------------------------------------------------------------------------
 
 describe('runAddTarget', () => {
+  it('leaves a legacy Kiro power alone when kiro is added again', async () => {
+    const legacyMcp = `${JSON.stringify({ mcpServers: { srv: { command: 'node' } } }, null, 2)}\n`;
+    const pluginDir = buildFixture(['kiro'], {
+      'POWER.md': '---\nname: fixture-plugin\ndescription: A power\n---\n\n# Power\n',
+      'mcp.json': legacyMcp,
+    });
+
+    const outcome = await runAddTarget(pluginDir, 'kiro');
+
+    expect(outcome.status).toBe('already-present');
+    expect(outcome.written).toStrictEqual([]);
+    expect(fs.existsSync(path.join(pluginDir, 'plugin.json'))).toBe(false);
+    expect(read(pluginDir, 'mcp.json')).toBe(legacyMcp);
+  });
+
+  it('fills the fields Kiro needs into a root plugin.json that Open Plugins wrote', async () => {
+    await runScaffold('my-plugin', tmpDir, { targets: ['open-plugins'] });
+    const pluginDir = path.join(tmpDir, 'my-plugin');
+    const before = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+
+    const outcome = await runAddTarget(pluginDir, 'kiro');
+
+    const after = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    expect(outcome.written).toContain('plugin.json');
+    expect(outcome.status).not.toBe('already-present');
+    for (const [key, value] of Object.entries(before)) {
+      if (typeof value !== 'object') expect(after[key]).toStrictEqual(value);
+    }
+    expect((after['author'] as { name?: unknown } | undefined)?.name).toEqual(expect.any(String));
+    expect(Array.isArray(after['keywords'])).toBe(true);
+    const findings = validateKiroPlugin(pluginDir).filter((f) => f.severity === 'hard');
+    expect(findings).toStrictEqual([]);
+  });
+
   it('adds the target skeleton files and updates the envelope', async () => {
     await runScaffold('my-plugin', tmpDir, { targets: ['claude'] });
     const pluginDir = path.join(tmpDir, 'my-plugin');

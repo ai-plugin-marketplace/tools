@@ -13,7 +13,7 @@
 import * as path from 'node:path';
 
 import { runBuild } from './build.js';
-import { findNamedPlugin } from './find-named-plugin.js';
+import { findMissingPlugin } from './discover.js';
 import { runInit } from './init.js';
 import { loadRepoConfig } from './load-config.js';
 import { runRefreshScaffold } from './scaffold-refresh.js';
@@ -28,6 +28,7 @@ import type {
   InitOutcome,
   MigrateOptions,
   MigrateResult,
+  PluginNameOptions,
   RefreshOptions,
   RefreshOutcome,
   ScaffoldOptions,
@@ -50,7 +51,7 @@ function isCi(): boolean {
  * @public
  */
 export function build(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
-  return runBuild(targetPath, opts, findNamedPlugin);
+  return runBuild(targetPath, opts, findMissingPlugin);
 }
 
 /**
@@ -60,16 +61,12 @@ export function build(targetPath: string, opts?: BuildOptions): Promise<BuildRes
  * @public
  */
 export function validate(targetPath: string, opts?: ValidateOptions): Promise<ValidationResult> {
-  return validatePath(targetPath, opts, findNamedPlugin);
-}
-
-/** @internal */
-export function validatePath(
-  targetPath: string,
-  opts: ValidateOptions | undefined,
-  findMissing?: typeof findNamedPlugin,
-): Promise<ValidationResult> {
-  return runValidate(targetPath, { ...opts, ci: isCi() }, findMissing);
+  const options = { ...opts, ci: isCi() };
+  return runValidate(
+    targetPath,
+    options,
+    options.resolvePluginName === false ? undefined : findMissingPlugin,
+  );
 }
 
 /**
@@ -134,13 +131,27 @@ export function migrate(_path: string, _opts?: MigrateOptions): Promise<MigrateR
   });
 }
 
+function findPluginForOperation(
+  pluginDir: string,
+  options: PluginNameOptions | null,
+): ReturnType<typeof findMissingPlugin> {
+  const lookup = findMissingPlugin(options?.pluginName ?? pluginDir);
+  return lookup?.then((selected) => {
+    if (selected !== undefined) options?.onPluginResolved?.(selected);
+    return selected;
+  });
+}
+
 /**
  * Diagnose a plugin's support envelope: declared targets, missing artifacts, addable targets (§6.4).
  *
  * @public
  */
-export function checkSupport(pluginDir: string): Promise<SupportReport> {
-  return runCheckSupport(pluginDir, () => findNamedPlugin(pluginDir));
+export function checkSupport(
+  pluginDir: string,
+  options: PluginNameOptions | null = null,
+): Promise<SupportReport> {
+  return runCheckSupport(pluginDir, () => findPluginForOperation(pluginDir, options));
 }
 
 /**
@@ -151,8 +162,12 @@ export function checkSupport(pluginDir: string): Promise<SupportReport> {
  *
  * @public
  */
-export function addTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
-  return runAddTarget(pluginDir, target, () => findNamedPlugin(pluginDir));
+export function addTarget(
+  pluginDir: string,
+  target: TargetId,
+  options: PluginNameOptions | null = null,
+): Promise<AddTargetOutcome> {
+  return runAddTarget(pluginDir, target, () => findPluginForOperation(pluginDir, options));
 }
 
 /**

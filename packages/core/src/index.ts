@@ -72,5 +72,6 @@ export type {
   RefreshOutcome,
   MigrateOptions,
   MigrateResult,
+  PluginNameOptions,
   SupportReport,
 } from './pipeline/types.js';

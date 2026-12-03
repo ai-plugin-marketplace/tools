@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -550,8 +551,6 @@ async function compare(
   const [argument, ...extra] = args;
   if (
     command !== 'scaffold' &&
-    !nodeArgs?.length &&
-    !{ ...process.env, ...env }['NODE_OPTIONS'] &&
     argument !== undefined &&
     argument !== '' &&
     argument !== '.' &&
@@ -942,7 +941,7 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     ).toEqual([]);
   });
 
-  it('keeps the missing-name error under --conditions', async () => {
+  it('uses the caller’s --conditions to select the plugins root', async () => {
     function prepare() {
       const root = emptyFixture('lookup-import-conditions-' + entry);
       git(root, 'init', '--quiet');
@@ -967,22 +966,12 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
       fs.mkdirSync(path.join(root, 'docs'));
       return root;
     }
-    const root = prepare();
-    const before = files(root);
-    const expected = await compare(entry, 'check-support', ['demo'], prepare, {
+    const observed = await compare(entry, 'check-support', ['demo'], prepare, {
       cwd: 'docs',
+      selected: 'extensions/demo',
       nodeArgs: ['--conditions=marketplace'],
     });
-    expect(expected).toMatchObject({
-      ...failure(
-        entry,
-        'check-support',
-        'Plugin directory does not exist: ' +
-          (entry === 'cli' ? path.join(root, 'docs/plugins/demo') : 'demo'),
-      ),
-      files: before,
-      configs: Buffer.alloc(0),
-    });
+    expect(observed).toMatchObject(demoSupport(entry));
   });
 
   it.each([
@@ -1020,17 +1009,11 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     }
     const selected = pluginsRoot + '/demo';
     const otherRoot = pluginsRoot === 'module-sync' ? 'default-root' : 'module-sync';
-    const result = await compare(
-      entry,
-      'add-target',
-      [nodeArgs.length === 0 ? 'demo' : '../' + selected, 'claude'],
-      prepare,
-      {
-        cwd: 'docs',
-        selected,
-        nodeArgs: [...nodeArgs],
-      },
-    );
+    const result = await compare(entry, 'add-target', ['demo', 'claude'], prepare, {
+      cwd: 'docs',
+      selected,
+      nodeArgs: [...nodeArgs],
+    });
     expect(result.code).toBe(0);
     expect(result.files[selected + '/.claude-plugin/plugin.json']).toStrictEqual({
       type: 'file',
@@ -1050,7 +1033,7 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     });
   });
 
-  it('keeps the missing-name error under --no-global-search-paths', async () => {
+  it('selects the plugins root under --no-global-search-paths', async () => {
     function prepare() {
       const root = emptyFixture('lookup-global-search-' + entry);
       git(root, 'init', '--quiet');
@@ -1070,21 +1053,26 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
       return root;
     }
     const root = prepare();
-    const before = files(root);
     const result = await compare(entry, 'add-target', ['demo', 'claude'], prepare, {
       cwd: 'docs',
+      selected: 'extensions/demo',
       nodeArgs: ['--no-global-search-paths'],
       env: { NODE_PATH: path.join(root, 'global') },
     });
     expect(result).toMatchObject({
-      ...failure(
-        entry,
-        'add-target',
-        'Plugin directory does not exist: ' +
-          (entry === 'cli' ? path.join(root, 'docs/plugins/demo') : 'demo'),
+      code: 0,
+      ...streams(
+        entry === 'cli'
+          ? "Added 'claude' to " +
+              path.join(root, 'extensions/demo') +
+              ': .claude-plugin/plugin.json.\n'
+          : '',
       ),
-      files: before,
       configs: Buffer.alloc(0),
+    });
+    expect(result.files['extensions/demo/aipm.config.ts']).toStrictEqual({
+      type: 'file',
+      bytes: Buffer.from("export default { version: '0.0.1', targets: ['claude', 'gemini'] };\n"),
     });
   });
 
@@ -1195,7 +1183,7 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     });
   });
 
-  it('keeps the missing-name error under --no-addons', async () => {
+  it('selects the plugins root under --no-addons', async () => {
     function prepare() {
       const root = emptyFixture('add-target-no-addons-' + entry);
       git(root, 'init', '--quiet');
@@ -1227,20 +1215,25 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     }
 
     const root = prepare();
-    const before = files(root);
     const result = await compare(entry, 'add-target', ['demo', 'claude'], prepare, {
       cwd: 'docs',
+      selected: 'extensions/demo',
       nodeArgs: ['--no-addons'],
     });
     expect(result).toMatchObject({
-      ...failure(
-        entry,
-        'add-target',
-        'Plugin directory does not exist: ' +
-          (entry === 'cli' ? path.join(root, 'docs/plugins/demo') : 'demo'),
+      code: 0,
+      ...streams(
+        entry === 'cli'
+          ? "Added 'claude' to " +
+              path.join(root, 'extensions/demo') +
+              ': .claude-plugin/plugin.json.\n'
+          : '',
       ),
-      files: before,
       configs: Buffer.alloc(0),
+    });
+    expect(result.files['extensions/demo/aipm.config.ts']).toStrictEqual({
+      type: 'file',
+      bytes: Buffer.from("export default { version: '0.0.1', targets: ['claude', 'gemini'] };\n"),
     });
   });
 
@@ -1400,7 +1393,7 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     expect(expected.files['git-events.json']).toBeUndefined();
   });
 
-  it('keeps the missing-name error when a Node preload writes to stdout', async () => {
+  it('reports support after a NODE_OPTIONS preload writes to stdout', async () => {
     function prepare() {
       const root = emptyFixture('lookup-startup-output-' + entry);
       git(root, 'init', '--quiet');
@@ -1411,51 +1404,17 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     }
     const root = prepare();
     const env = { NODE_OPTIONS: '--require=' + JSON.stringify(path.join(root, 'startup.cjs')) };
-    const observed = await compare(entry, 'check-support', ['demo'], prepare, { cwd: 'docs', env });
-    expect(observed).toMatchObject({
-      ...failure(
-        entry,
-        'check-support',
-        entry === 'cli'
-          ? 'Plugin directory does not exist: ' + path.join(root, 'docs/plugins/demo')
-          : 'Plugin directory does not exist: demo',
-      ),
-      stdout: Buffer.from('host startup\n'),
+    const observed = await compare(entry, 'check-support', ['demo'], prepare, {
+      cwd: 'docs',
+      selected: 'plugins/demo',
+      env,
     });
+    expect(observed).toMatchObject(demoSupport(entry, 'host startup\n'));
   });
 
-  it('keeps the missing-name error under a command-line preload', async () => {
+  it.each(['-r', 'NODE_OPTIONS'] as const)('runs the %s preload once', async (preload) => {
     function prepare() {
       const root = emptyFixture('configured-preload-' + entry);
-      git(root, 'init', '--quiet');
-      write(root, 'aipm.repo.ts', "export default { pluginsRoot: 'extensions' };");
-      plugin(root, 'extensions/demo');
-      write(
-        root,
-        'startup.cjs',
-        "require('node:fs').appendFileSync(__dirname + '/startup.log', 'x');",
-      );
-      return root;
-    }
-    const root = prepare();
-    const observed = await compare(entry, 'check-support', ['demo'], prepare, {
-      nodeArgs: ['-r', path.join(root, 'startup.cjs')],
-    });
-    expect(observed).toMatchObject(
-      failure(
-        entry,
-        'check-support',
-        entry === 'cli'
-          ? 'Plugin directory does not exist: ' + path.join(root, 'plugins/demo')
-          : 'Plugin directory does not exist: demo',
-      ),
-    );
-    expect(observed.files['startup.log']).toStrictEqual({ type: 'file', bytes: Buffer.from('x') });
-  });
-
-  it('keeps the missing-name error under a quoted NODE_OPTIONS preload', async () => {
-    function prepare() {
-      const root = emptyFixture('add-target-preload-' + entry);
       git(root, 'init', '--quiet');
       write(root, 'aipm.repo.ts', "export default { pluginsRoot: 'extensions' };");
       plugin(root, 'extensions/demo');
@@ -1467,19 +1426,14 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
       return root;
     }
     const root = prepare();
-    const options = '--require=' + JSON.stringify(path.join(root, 'startup file.cjs'));
-    const observed = await compare(entry, 'add-target', ['demo', 'claude'], prepare, {
-      env: { NODE_OPTIONS: options },
+    const startup = path.join(root, 'startup file.cjs');
+    const observed = await compare(entry, 'check-support', ['demo'], prepare, {
+      selected: 'extensions/demo',
+      ...(preload === '-r'
+        ? { nodeArgs: ['-r', startup] }
+        : { env: { NODE_OPTIONS: '--require=' + JSON.stringify(startup) } }),
     });
-    expect(observed).toMatchObject(
-      failure(
-        entry,
-        'add-target',
-        entry === 'cli'
-          ? 'Plugin directory does not exist: ' + path.join(root, 'plugins/demo')
-          : 'Plugin directory does not exist: demo',
-      ),
-    );
+    expect(observed).toMatchObject(demoSupport(entry));
     expect(observed.files['startup.log']).toStrictEqual({ type: 'file', bytes: Buffer.from('x') });
   });
 
@@ -1978,54 +1932,45 @@ it('recognizes the missing diagnostic for a plugin name containing a newline', a
 });
 
 it.each([
-  ['--experimental-vm-modules', ['--experimental-vm-modules'], {}],
-  ['--conditions=probe', ['--conditions=probe'], {}],
-  ['NODE_OPTIONS', [], { NODE_OPTIONS: '--no-warnings' }],
-] as const)(
-  'keeps bare add-target at the missing plugin error under %s',
-  async (_label, nodeArgs, env) => {
-    function prepare() {
-      const root = emptyFixture('vm-module-layout');
-      git(root, 'init', '--quiet');
-      plugin(root, 'vm-plugins/demo');
-      plugin(root, 'default-plugins/demo');
-      fs.mkdirSync(path.join(root, 'docs'));
-      tracedConfig(
-        root,
-        'aipm.repo.ts',
-        "import { createRequire } from 'node:module';\n" +
-          "const { SourceTextModule } = createRequire(import.meta.url)('node:vm');\n" +
-          "export default { pluginsRoot: SourceTextModule ? 'vm-plugins' : 'default-plugins' };",
-      );
-      return root;
-    }
-    const root = prepare();
-    const expected = {
-      code: 1,
-      ...streams(
-        '',
-        'aipm: add-target failed: Plugin directory does not exist: ' +
-          path.join(root, 'docs/plugins/demo') +
-          '\n',
-      ),
-      publicResult: undefined,
-      files: files(root),
-      temporaryFiles: temporaryFiles(root),
+  ['--experimental-vm-modules', ['--experimental-vm-modules'], {}, 'vm-plugins'],
+  ['--conditions=probe', ['--conditions=probe'], {}, 'default-plugins'],
+  ['NODE_OPTIONS', [], { NODE_OPTIONS: '--experimental-vm-modules' }, 'vm-plugins'],
+] as const)('builds the selected plugin under %s', async (_label, nodeArgs, env, pluginsRoot) => {
+  function prepare() {
+    const root = emptyFixture('vm-module-layout');
+    git(root, 'init', '--quiet');
+    plugin(root, 'vm-plugins/demo');
+    plugin(root, 'default-plugins/demo');
+    write(root, 'default-plugins/demo/GEMINI.md', '# Default\n');
+    fs.mkdirSync(path.join(root, 'docs'));
+    write(
+      root,
+      'aipm.repo.ts',
+      "import { createRequire } from 'node:module';\n" +
+        "const { SourceTextModule } = createRequire(import.meta.url)('node:vm');\n" +
+        "export default { pluginsRoot: SourceTextModule ? 'vm-plugins' : 'default-plugins' };",
+    );
+    return root;
+  }
+  for (const capture of [observe, captureRun]) {
+    const observed = await compare('cli', 'build', ['demo'], prepare, {
+      cwd: 'docs',
+      selected: pluginsRoot + '/demo',
+      nodeArgs: [...nodeArgs],
+      env,
+      capture,
+    });
+    expect(observed).toMatchObject({
+      code: 0,
+      ...streams('Built 1 plugin(s), 2 artifact(s).\nOK — no findings.\n'),
       configs: Buffer.alloc(0),
-    };
-    for (const capture of [observe, captureRun]) {
-      expect(
-        await compare('cli', 'add-target', ['demo', 'claude'], prepare, {
-          cwd: 'docs',
-          selected: 'vm-plugins/demo',
-          nodeArgs: [...nodeArgs],
-          env,
-          capture,
-        }),
-      ).toStrictEqual(expected);
-    }
-  },
-);
+    });
+    expect(observed.files['dist/gemini/demo/GEMINI.md']).toStrictEqual({
+      type: 'file',
+      bytes: Buffer.from(pluginsRoot === 'vm-plugins' ? '# Demo\n' : '# Default\n'),
+    });
+  }
+});
 
 it('uses the core check-support operation selected by an import hook', async () => {
   function prepare() {
@@ -2068,6 +2013,161 @@ it('uses the core check-support operation selected by an import hook', async () 
     nodeArgs: ['--import', './redirect.mjs'],
   });
   expect(result).toMatchObject({ code: 0, ...streams('redirected-demo: declared [gemini]\n') });
+});
+
+it('uses the bundled core for explicit check-support', async () => {
+  const capture: typeof observe = async (revision, _entry, root, command, args) => {
+    const require = createRequire(import.meta.url);
+    const fromVitest = createRequire(require.resolve('vitest/package.json'));
+    const fromVite = createRequire(fromVitest.resolve('vite/package.json'));
+    const esbuild = path.join(
+      path.dirname(fromVite.resolve('esbuild/package.json')),
+      'bin/esbuild',
+    );
+    const bundle = root + '-bundle';
+    const binary = path.join(bundle, 'aipm.mjs');
+    fs.mkdirSync(bundle);
+    try {
+      const core = path.join(revision, 'packages/core');
+      fs.symlinkSync(path.join(core, 'node_modules'), path.join(bundle, 'node_modules'));
+      execFileSync(esbuild, [
+        path.join(revision, 'packages/cli/dist/bin.js'),
+        '--bundle',
+        '--platform=node',
+        '--format=esm',
+        '--packages=external',
+        '--alias:@ai-plugin-marketplace/core=' + path.join(core, 'dist/index.js'),
+        '--outfile=' + binary,
+        '--log-level=error',
+      ]);
+      return {
+        ...(await runScript([binary, command, ...args], root, {})),
+        files: files(root),
+        temporaryFiles: temporaryFiles(root),
+        configs: Buffer.alloc(0),
+        publicResult: undefined,
+      };
+    } finally {
+      removeFixture(bundle);
+    }
+  };
+  function prepare() {
+    const root = emptyFixture('bundled-core');
+    plugin(root, 'plugins/demo');
+    return root;
+  }
+  const observed = await compare('cli', 'check-support', ['./plugins/demo'], prepare, { capture });
+  expect(observed).toMatchObject(demoSupport('cli'));
+});
+
+it('uses the core operation selected by hooks registered in the run host', async () => {
+  function prepare() {
+    const root = emptyFixture('host-core-hook');
+    plugin(root, 'plugins/demo');
+    write(
+      root,
+      'core.mjs',
+      `
+      export function checkSupport(dir) {
+        if (dir !== process.cwd() + '/plugins/demo' || arguments.length !== 1) {
+          throw new Error('Unexpected check-support call');
+        }
+        return { plugin: 'host-demo', declared: ['gemini'], missingArtifacts: [], suggestions: [] };
+      }
+      export const applyRuleSeverityOverrides = null, init = null, lint = null, listTargets = null,
+        migrate = null, refreshScaffold = null, registeredRuleIds = null, scaffold = null,
+        unknownRuleOverrideDiagnostics = null, validate = null, build = null, addTarget = null;
+    `,
+    );
+    return root;
+  }
+  const capture: typeof observe = async (revision, _entry, root, command, args) => {
+    const cli = pathToFileURL(path.join(revision, 'packages/cli/dist/index.js')).href;
+    const code = `
+      import { registerHooks } from 'node:module';
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (specifier === '@ai-plugin-marketplace/core') {
+            return { url: new URL('./core.mjs', import.meta.url).href, shortCircuit: true };
+          }
+          if (specifier === '@ai-plugin-marketplace/core/package.json') {
+            throw new Error('Unexpected core package lookup');
+          }
+          return nextResolve(specifier, context);
+        },
+      });
+      const { run } = await import(${JSON.stringify(cli)});
+      process.exitCode = await run(process.argv.slice(2));
+    `;
+    const { report: _report, ...child } = await runFixtureScript(
+      code,
+      path.join(root, 'host.mjs'),
+      [command, ...args],
+      root,
+      {},
+    );
+    return {
+      ...child,
+      files: files(root),
+      temporaryFiles: temporaryFiles(root),
+      configs: Buffer.alloc(0),
+      publicResult: undefined,
+    };
+  };
+  const observed = await compare('cli', 'check-support', ['./plugins/demo'], prepare, { capture });
+  expect(observed).toMatchObject({ code: 0, ...streams('host-demo: declared [gemini]\n') });
+});
+
+it('builds a name using the host’s initialized NODE_PATH', async () => {
+  function prepare() {
+    const root = emptyFixture('host-node-path');
+    git(root, 'init', '--quiet');
+    fs.mkdirSync(path.join(root, 'docs'));
+    plugin(root, 'plugins/demo');
+    write(
+      root,
+      'modules/marketplace-layout/index.cjs',
+      "module.exports = { pluginsRoot: 'plugins' };",
+    );
+    write(root, 'modules/marketplace-layout/package.json', '{"main":"index.cjs"}');
+    write(
+      root,
+      'aipm.repo.ts',
+      "import { createRequire } from 'node:module';\n" +
+        "export default createRequire(import.meta.url)('marketplace-layout');\n",
+    );
+    return root;
+  }
+  async function capture(revision: string, arg: string) {
+    const root = prepare();
+    const cli = pathToFileURL(path.join(revision, 'packages/cli/dist/index.js')).href;
+    const code = `
+      import { Module } from 'node:module';
+      process.env.NODE_PATH = ${JSON.stringify(path.join(root, 'modules'))};
+      Module._initPaths();
+      delete process.env.NODE_PATH;
+      const { run } = await import(${JSON.stringify(cli)});
+      process.exitCode = await run(['build', process.argv[2]]);
+    `;
+    const { report: _report, ...child } = await runFixtureScript(
+      code,
+      path.join(root, 'host.mjs'),
+      [arg],
+      path.join(root, 'docs'),
+      { TMPDIR: captureTemp(root) },
+    );
+    return { ...child, files: files(root), temporaryFiles: temporaryFiles(root) };
+  }
+  const explicit = await capture(baseline, '../plugins/demo');
+  expect(explicit).toMatchObject({
+    code: 0,
+    ...streams('Built 1 plugin(s), 2 artifact(s).\nOK — no findings.\n'),
+  });
+  expect(explicit.files['dist/gemini/demo/GEMINI.md']).toStrictEqual({
+    type: 'file',
+    bytes: Buffer.from('# Demo\n'),
+  });
+  expect(await capture(candidate, 'demo')).toStrictEqual(explicit);
 });
 
 it('captures marketplace registration from inside the plugin directory', async () => {
@@ -2126,40 +2226,53 @@ it('captures config evaluation, environment and Node options through the run exp
   });
 });
 
-it('keeps add-target at the missing plugin error under --import', async () => {
+it('looks up a plugin with the module hook registered by --import', async () => {
   function prepare() {
-    const root = emptyFixture('add-target-import');
+    const root = emptyFixture('build-import');
     git(root, 'init', '--quiet');
     write(
       root,
       'aipm.repo.ts',
-      "import { appendFileSync } from 'node:fs';\n" +
-        "appendFileSync(process.env.AIPM_TEST_CONFIG_TRACE, 'aipm.repo.ts\\n');\n" +
-        "export default { pluginsRoot: 'extensions' };\n",
+      "import { createRequire } from 'node:module';\n" +
+        "export default createRequire(import.meta.url)('marketplace-layout');\n",
     );
     plugin(root, 'extensions/demo');
-    write(root, 'startup.mjs', "process.stderr.write('host startup\\n');\n");
+    write(root, 'layout.cjs', "module.exports = { pluginsRoot: 'extensions' };");
+    write(
+      root,
+      'startup.mjs',
+      `
+      import { registerHooks } from 'node:module';
+      import { fileURLToPath } from 'node:url';
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          return nextResolve(
+            specifier === 'marketplace-layout' ? fileURLToPath(new URL('./layout.cjs', import.meta.url)) : specifier,
+            context,
+          );
+        },
+      });
+      process.stdout.write('host startup\\n');
+    `,
+    );
     return root;
   }
-  const root = prepare();
-  const before = files(root);
-  const tempBefore = temporaryFiles(root);
-  const observed = await compare('cli', 'add-target', ['demo', 'claude'], prepare, {
-    nodeArgs: ['--import', './startup.mjs'],
-  });
-  expect(observed).toStrictEqual({
-    code: 1,
-    ...streams(
-      '',
-      'host startup\naipm: add-target failed: Plugin directory does not exist: ' +
-        path.join(root, 'plugins/demo') +
-        '\n',
-    ),
-    publicResult: undefined,
-    files: before,
-    temporaryFiles: tempBefore,
-    configs: Buffer.alloc(0),
-  });
+  for (const capture of [observe, captureRun]) {
+    const observed = await compare('cli', 'build', ['demo'], prepare, {
+      nodeArgs: ['--import', './startup.mjs'],
+      selected: 'extensions/demo',
+      capture,
+    });
+    expect(observed).toMatchObject({
+      code: 0,
+      ...streams('host startup\nBuilt 1 plugin(s), 2 artifact(s).\nOK — no findings.\n'),
+      configs: Buffer.alloc(0),
+    });
+    expect(observed.files['dist/gemini/demo/GEMINI.md']).toStrictEqual({
+      type: 'file',
+      bytes: Buffer.from('# Demo\n'),
+    });
+  }
 });
 
 it.each(['--loader', '--experimental-loader'] as const)(
@@ -2582,7 +2695,9 @@ it.each([
     });
     expect(comparableResult(actual, 'core', 'check-support')).toStrictEqual({
       ...actual,
-      ...failure('core', 'check-support', 'Plugin directory does not exist: ' + arg),
+      ...(options.length > 0
+        ? demoSupport('core')
+        : failure('core', 'check-support', 'Plugin directory does not exist: ' + arg)),
     });
   },
 );

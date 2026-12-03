@@ -1,7 +1,7 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import type { Readable } from 'node:stream';
 
 import { isPluginDirectory } from './discover.js';
 import {
@@ -9,6 +9,7 @@ import {
   DEFAULT_REPO_CONFIG,
   hasRepoConfig,
   hasWorkspaceConfig,
+  loadPluginsRoot,
 } from './load-config.js';
 
 const GIT_DEADLINE_MS = 5_000;
@@ -55,16 +56,6 @@ function isDirectory(filename: string): boolean {
   return fs.statSync(filename, { throwIfNoEntry: false })?.isDirectory() ?? false;
 }
 
-function isBareName(name: unknown): name is string {
-  return (
-    typeof name === 'string' &&
-    name !== '' &&
-    name !== '.' &&
-    name !== '..' &&
-    path.basename(name) === name
-  );
-}
-
 function nearestLayout(): string | undefined {
   const cwd = fs.realpathSync.native(process.cwd());
   const checkout = checkoutAt(cwd);
@@ -107,55 +98,30 @@ function pluginAt(dir: string, pluginsRoot: string, name: string): string | unde
     : undefined;
 }
 
-/** Look for a missing bare plugin name under the nearest marketplace in this checkout. */
-export function findNamedPlugin(name: unknown): string | Promise<string | undefined> | undefined {
-  // The lookup process uses Node's default configuration.
-  if (!isBareName(name) || process.execArgv.length > 0 || process.env['NODE_OPTIONS']) {
-    return undefined;
+async function readPluginsRoot(repoRoot: string): Promise<string> {
+  const { cache } = createRequire(import.meta.url);
+  const loaded = new Set(Object.keys(cache));
+  try {
+    return await loadPluginsRoot(repoRoot);
+  } finally {
+    // jiti disables its module cache, but config imports can use Node's CommonJS cache.
+    for (const filename of Object.keys(cache)) {
+      if (!loaded.has(filename)) Reflect.deleteProperty(cache, filename);
+    }
   }
+}
+
+/** Look for a missing bare plugin name under the nearest marketplace in this checkout. */
+export async function findNamedPlugin(name: string): Promise<string | undefined> {
   try {
     const dir = nearestLayout();
     if (dir === undefined) return undefined;
-    if (!hasLoadableRepoConfig(dir)) return pluginAt(dir, DEFAULT_REPO_CONFIG.pluginsRoot, name);
-
-    return readPluginsRoot(dir)
-      .then((pluginsRoot) =>
-        pluginsRoot === undefined ? undefined : pluginAt(dir, pluginsRoot, name),
-      )
-      .catch(() => undefined);
+    const pluginsRoot = hasLoadableRepoConfig(dir)
+      ? await readPluginsRoot(dir)
+      : DEFAULT_REPO_CONFIG.pluginsRoot;
+    return pluginAt(dir, pluginsRoot, name);
   } catch {
     // Keep the caller's missing-path diagnostic when the layout cannot be searched.
     return undefined;
   }
-}
-
-function readPluginsRoot(dir: string): Promise<string | undefined> {
-  // Config imports during lookup belong to a separate Node process so neither
-  // CommonJS nor ESM imports populate the operation's module cache.
-  const loader = new URL('./load-config.js', import.meta.url);
-  const script = `
-    import { writeFileSync } from 'node:fs';
-    import { loadPluginsRoot } from ${JSON.stringify(loader.href)};
-    try {
-      writeFileSync(3, await loadPluginsRoot(process.argv[1]));
-    } catch {
-      process.exitCode = 1;
-    }
-  `;
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '--eval', script, '--', dir], {
-      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
-    });
-    let pluginsRoot = '';
-    // The fourth descriptor is the pipe written by the config loader.
-    const result = child.stdio[3] as Readable;
-    result.setEncoding('utf8').on('data', (chunk: string) => {
-      pluginsRoot += chunk;
-    });
-    result.once('error', reject);
-    child.once('error', reject);
-    child.once('close', (code) => {
-      resolve(code === 0 && pluginsRoot !== '' ? pluginsRoot : undefined);
-    });
-  });
 }

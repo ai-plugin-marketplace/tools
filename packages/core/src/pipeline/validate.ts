@@ -45,7 +45,7 @@ import {
 } from './build.js';
 import type { RegistryArtifact } from './build.js';
 import { discoverPlugins } from './discover.js';
-import type { findNamedPlugin } from './find-named-plugin.js';
+import type { findMissingPlugin } from './discover.js';
 import {
   ConfigLoadError,
   createConfigCache,
@@ -1799,7 +1799,7 @@ function compareTrees(actualDir: string, expectedDir: string): string[] {
 export async function runValidate(
   targetPath: string,
   opts?: ValidateOptions & { ci?: boolean },
-  findMissing?: typeof findNamedPlugin,
+  findMissing?: typeof findMissingPlugin,
 ): Promise<ValidationResult> {
   const ci = opts?.ci ?? false;
   const skipFreshness = opts?.skipFreshness ?? false;

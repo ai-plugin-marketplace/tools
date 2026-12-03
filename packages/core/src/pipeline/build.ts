@@ -40,7 +40,7 @@ import {
 import type { AipmWorkspace } from '../config.js';
 
 import { discoverPlugins } from './discover.js';
-import type { findNamedPlugin } from './find-named-plugin.js';
+import type { findMissingPlugin } from './discover.js';
 import {
   assertGeneratorNotDowngraded,
   getGeneratorVersion,
@@ -1153,13 +1153,16 @@ async function collectStampedArtifacts(
 export async function runBuild(
   targetPath: string,
   opts?: BuildOptions,
-  findMissing?: typeof findNamedPlugin,
+  findMissing?: typeof findMissingPlugin,
 ): Promise<BuildResult[]> {
   const { repoRoot, pluginDirs, distDir, fallbackPath } = await discoverPlugins(
     targetPath,
     findMissing,
   );
-  targetPath = fallbackPath ?? targetPath;
+  if (fallbackPath !== undefined) {
+    targetPath = fallbackPath;
+    opts?.onPluginResolved?.(fallbackPath);
+  }
 
   // One per-invocation config memo shared across the build loop and registry collection, so each
   // plugin's aipm.config.ts is transpiled once rather than reloaded per phase (see ConfigCache).

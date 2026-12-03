@@ -41,7 +41,7 @@ import {
 } from '@ai-plugin-marketplace/normalizer';
 import type { ScaffoldedFile, TargetScaffoldOptions } from '@ai-plugin-marketplace/normalizer';
 import { DEFAULT_SCAFFOLD_TARGETS, TARGET_IDS } from './types.js';
-import type { findNamedPlugin } from './find-named-plugin.js';
+import type { findMissingPlugin } from './discover.js';
 import type {
   AddTargetOutcome,
   Finding,
@@ -686,13 +686,13 @@ function sharedFileHardFindings(
 export async function runAddTarget(
   pluginDir: string,
   target: TargetId,
-  findMissing?: () => ReturnType<typeof findNamedPlugin>,
+  findMissing?: () => ReturnType<typeof findMissingPlugin>,
 ): Promise<AddTargetOutcome> {
   if (!fs.existsSync(pluginDir)) {
     const missing = new Error(`Plugin directory does not exist: ${pluginDir}`);
     const lookup = findMissing?.();
     if (lookup === undefined) throw missing;
-    const fallbackPath = typeof lookup === 'string' ? lookup : await lookup;
+    const fallbackPath = await lookup;
     if (fallbackPath === undefined) throw missing;
     return runAddTarget(fallbackPath, target);
   }
@@ -893,13 +893,12 @@ function updateConfigTargets(pluginDir: string, target: TargetId): void {
  */
 export async function runCheckSupport(
   pluginDir: string,
-  findMissing?: () => ReturnType<typeof findNamedPlugin>,
+  findMissing?: () => ReturnType<typeof findMissingPlugin>,
 ): Promise<SupportReport> {
   if (!fs.existsSync(pluginDir)) {
     const missing = new Error(`Plugin directory does not exist: ${pluginDir}`);
     const lookup = findMissing?.();
     if (lookup === undefined) throw missing;
-    if (typeof lookup === 'string') return runCheckSupport(lookup);
     const fallbackPath = await lookup;
     if (fallbackPath === undefined) throw missing;
     return runCheckSupport(fallbackPath);

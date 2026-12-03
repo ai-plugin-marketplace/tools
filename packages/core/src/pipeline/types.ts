@@ -96,6 +96,8 @@ export interface BuildOptions {
    * this to proceed anyway and restamp with the older version. Default: false.
    */
   forceDowngrade?: boolean;
+  /** Receive the path selected when a missing bare plugin name resolves. */
+  onPluginResolved?: (pluginDir: string) => void;
 }
 
 /**
@@ -167,6 +169,8 @@ export interface ValidateOptions {
    * building is not the step that should fail over an unrelated contributor file. `validate` is.
    */
   skipPublishedSurfaceBoundary?: boolean;
+  /** Set to false to validate only the supplied path, for example after building that path. */
+  resolvePluginName?: boolean;
 }
 
 /**
@@ -420,6 +424,18 @@ export interface SupportReport {
 
 // ---------------------------------------------------------------------------
 // Add-target
+
+/**
+ * Options for operations targeting a single plugin.
+ *
+ * @public
+ */
+export interface PluginNameOptions {
+  /** Original bare name when the caller has already formed a default plugin path. */
+  pluginName?: string;
+  /** Receive the path selected if the default plugin path is missing and the name resolves. */
+  onPluginResolved?: (pluginDir: string) => void;
+}
 
 /**
  * Result of {@link addTarget} (`aipm add-target`, §6.4).

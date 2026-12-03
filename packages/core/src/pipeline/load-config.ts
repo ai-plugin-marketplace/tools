@@ -26,7 +26,6 @@ import { fileURLToPath } from 'node:url';
 import { createJiti } from 'jiti';
 
 import { defineConfig, defineRepoConfig, defineWorkspace } from '../config.js';
-import { parsePluginsRoot } from '../repo-config-schema.js';
 import type {
   AipmConfig,
   AipmConfigInput,
@@ -264,7 +263,11 @@ export async function loadPluginsRoot(repoRoot: string): Promise<string> {
     AIPM_REPO_CONFIG_FILENAME,
     false,
   );
-  return parsePluginsRoot(config);
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new TypeError('Expected a repo config object');
+  }
+  const pluginsRoot: unknown = Reflect.get(config, 'pluginsRoot');
+  return defineRepoConfig({ pluginsRoot } as AipmRepoConfigInput).pluginsRoot;
 }
 
 /** True iff `repoRoot` contains an `aipm.workspace.ts` (i.e. registry generation is opted in). */

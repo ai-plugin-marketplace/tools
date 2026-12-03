@@ -39,7 +39,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import type { findNamedPlugin } from './find-named-plugin.js';
 import { AIPM_CONFIG_FILENAME, hasRepoConfig, loadRepoConfig } from './load-config.js';
 
 /** Result of resolving a `targetPath` to concrete plugin directories and a dist root. */
@@ -111,6 +110,25 @@ function isPluginShaped(dir: string): boolean {
   return PLUGIN_SHAPE_MANIFESTS.some((rel) => fs.existsSync(path.join(dir, rel))) || hasSkills(dir);
 }
 
+function isBarePluginName(name: unknown): name is string {
+  return (
+    typeof name === 'string' &&
+    name !== '' &&
+    name !== '.' &&
+    name !== '..' &&
+    path.basename(name) === name
+  );
+}
+
+/** Search the marketplace only for a missing bare plugin name. */
+export function findMissingPlugin(name: unknown): Promise<string | undefined> | undefined {
+  if (!isBarePluginName(name)) return undefined;
+  return import('./find-named-plugin.js').then(
+    ({ findNamedPlugin }) => findNamedPlugin(name),
+    () => undefined,
+  );
+}
+
 /** Whether marketplace discovery recognizes a directory as a plugin. */
 export function isPluginDirectory(dir: string): boolean {
   return hasConfig(dir) || isPluginShaped(dir);
@@ -126,19 +144,17 @@ export function isPluginDirectory(dir: string): boolean {
  */
 export async function discoverPlugins(
   targetPath: string,
-  findMissing?: typeof findNamedPlugin,
+  findMissing?: typeof findMissingPlugin,
 ): Promise<Discovery> {
   const resolved = path.resolve(targetPath);
 
   if (!fs.existsSync(resolved)) {
+    const missing = new Error(`Path '${targetPath}' does not exist.`);
     const lookup = findMissing?.(targetPath);
-    if (lookup !== undefined) {
-      const fallbackPath = typeof lookup === 'string' ? lookup : await lookup;
-      if (fallbackPath !== undefined) {
-        return { ...(await discoverPlugins(fallbackPath)), fallbackPath };
-      }
-    }
-    throw new Error(`Path '${targetPath}' does not exist.`);
+    if (lookup === undefined) throw missing;
+    const fallbackPath = await lookup;
+    if (fallbackPath === undefined) throw missing;
+    return { ...(await discoverPlugins(fallbackPath)), fallbackPath };
   }
 
   // ── Repo-root input (tried first) ─────────────────────────────────────────

@@ -40,32 +40,32 @@ pnpm add -D @ai-plugin-marketplace/cli
 
 ### Plugin names
 
-The CLI commands `build`, `validate`, `lint`, `add-target`, and `check-support`
-and their core equivalents keep the existing behavior for successful calls
-and errors other than a missing bare plugin name. `scaffold` takes the name
-of a new plugin.
+The CLI and core accept bare plugin names for `build`, `validate`, `lint`,
+`add-target`, and `check-support`. Existing paths and other operation errors
+keep their usual behavior. `scaffold` takes the name of a new plugin.
 
-When a bare name produces a missing-path error, lookup starts at the nearest
-ancestor marked by `aipm.repo.ts`, `aipm.workspace.ts`, or a `plugins/` directory
-in the same Git worktree. It checks only the supplied spelling under that
-layout's `pluginsRoot` (default `plugins/`). If discovery recognizes a plugin there,
-the command behaves as if that path had been supplied directly. Each Git query
-has a five-second deadline. A lookup miss or Git timeout keeps the original error.
+When a bare name produces a missing-path error, core looks for the nearest
+ancestor in the same Git worktree with an `aipm.repo.ts`, an
+`aipm.workspace.ts`, or a `plugins/` directory. Core checks one path under
+that layout's configured `pluginsRoot` (default `plugins/`), using the name
+as supplied. If discovery recognizes a plugin there, the operation proceeds
+as if it received that path. A miss or a Git query exceeding five seconds
+keeps the original error.
 
-Lookup requires a plain Node invocation. Any Node command-line option or
-non-empty `NODE_OPTIONS` keeps the original missing-path diagnostic.
+Lookup can evaluate `aipm.repo.ts` and its imports once to read
+`pluginsRoot`, in addition to the config loads for the selected path. It
+uses the same config loader in the calling process. Each awaited call
+runs a fresh lookup. Core releases CommonJS cache entries added by lookup
+before continuing the operation. Native ES module imports keep Node's
+process-wide lifetime, so a change to an imported ES module between calls
+can leave the previous layout in use.
 
-Parity covers regular config and Git files, valid UTF-8 paths, serial calls
-that are each awaited before the next, and environments without debugging
-variables. The lookup can evaluate `aipm.repo.ts` and its imports in a separate
-Node process to read `pluginsRoot`, in addition to the operation's own config
-loads. The repo config and its imports must be pure declarations for this
-lookup. They must leave external state untouched and derive their values
-without reading arguments, the environment, the clock, the filesystem, or any
-module surface beyond their own imports. Lookup output and Node diagnostics
-stay in the child process. Output, return values, error fields, and final
-filesystem state follow the usual path handling. Timing and stack frames are
-excluded.
+Parity covers output, return values, error fields, and filesystem changes
+for configs and imports that are pure declarations, regular config and
+Git files, and valid UTF-8 paths. It assumes the repository is untouched
+by other activity during the operation and uses the default debugging,
+warning, deprecation, module-cache, and compile-cache settings. Timing and
+stack frames can vary.
 
 ### Flags
 

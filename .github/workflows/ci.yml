@@ -56,6 +56,9 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Check workspace entry points before compiling
+        run: pnpm check:knip
+
       # Reuse the Nx local computation cache across runs, keyed on the lockfile +
       # every input that can invalidate a cached task. A stale-but-valid cache is
       # restored via restore-keys; Nx re-runs any task whose inputs changed and

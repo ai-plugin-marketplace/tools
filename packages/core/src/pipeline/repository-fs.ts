@@ -408,43 +408,100 @@ function createRepositoryFs(io?: RepositoryIo) {
     return present;
   }
 
-  function checkNormalizerLookup<T>(file: string, lookup: () => T): T | undefined {
-    try {
-      return observe(file, lookup, true);
-    } catch {
-      // The normalizer still makes its own lookup and determines whether to reject.
-      return undefined;
+  function checkNormalizerSource(source: string): readonly (readonly [unknown, string])[] {
+    const failures: (readonly [unknown, string])[] = [];
+    function check<T>(file: string, read: () => T): T | undefined {
+      try {
+        return read();
+      } catch (error) {
+        if (!isMissing(error)) failures.push([error, file]);
+        return undefined;
+      }
     }
-  }
 
-  function checkNormalizerSource(source: string): void {
     const ancestors = new Set<string>();
-    function visit(file: string): void {
-      const entry = checkNormalizerLookup(file, () => nodeFs.lstatSync(file, { bigint: true }));
+    function visit(file: string, selected?: ReadonlySet<string>): void {
+      const entry = check(file, () => nodeFs.lstatSync(file, { bigint: true }));
       const stat = entry?.isSymbolicLink()
-        ? checkNormalizerLookup(file, () => nodeFs.statSync(file, { bigint: true }))
+        ? check(file, () => nodeFs.statSync(file, { bigint: true }))
         : entry;
+      if (stat?.isFile()) {
+        check(file, () => {
+          nodeFs.closeSync(nodeFs.openSync(file, 'r'));
+        });
+      }
       if (!stat?.isDirectory()) return;
 
-      // Follow directory aliases while stopping links back into the current path.
       const identity = `${String(stat.dev)}:${String(stat.ino)}`;
       if (ancestors.has(identity)) return;
       ancestors.add(identity);
-      const names = checkNormalizerLookup(file, () => nodeFs.readdirSync(file));
+      const names = check(file, () => nodeFs.readdirSync(file));
       if (names?.length === 0) {
-        // An empty directory can be readable without allowing lookups inside it.
-        checkNormalizerLookup(file, () => nodeFs.statSync(file + path.sep + '.'));
+        // Listing an empty directory can succeed without search permission.
+        check(file, () => nodeFs.statSync(file + path.sep + '.'));
       }
-      for (const name of names ?? []) visit(path.join(file, name));
+      // Git lists the symlink itself. Its target supplies the entries below that path.
+      const children = entry?.isSymbolicLink() ? undefined : selected;
+      for (const name of names ?? []) {
+        const child = path.join(file, name);
+        if (children === undefined || children.has(child)) visit(child, children);
+      }
       ancestors.delete(identity);
     }
-    visit(source);
+
+    const selected = listNormalizerSource(source, (error, file) => failures.push([error, file]));
+    if (selected === undefined || selected.has(source)) visit(source, selected);
+    return failures;
+  }
+
+  function listNormalizerSource(
+    source: string,
+    onFailure: (error: unknown, file: string) => void,
+  ): ReadonlySet<string> | undefined {
+    let cwd = path.dirname(source);
+    const selected = new Set<string>();
+    function add(file: string): void {
+      const relative = path.relative(source, file);
+      if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) {
+        return;
+      }
+      // Git reports files. Include their parent directories up to the plugin source.
+      let entry = source;
+      selected.add(entry);
+      for (const segment of relative.split(path.sep)) {
+        entry = path.join(entry, segment);
+        selected.add(entry);
+      }
+    }
+    const onWarning = (line: string) => {
+      const unreadableDir = /^warning: could not open directory '(.*)\/': /.exec(line)?.[1];
+      if (unreadableDir === undefined) return;
+      const root = spawnSync('git', ['rev-parse', '--show-cdup'], { cwd, encoding: 'utf8' });
+      if (root.status !== 0) {
+        onFailure(new Error(line), source);
+        return;
+      }
+      add(path.resolve(cwd, root.stdout.trimEnd(), unreadableDir));
+    };
+    let listing = repositoryOptional(
+      listGitFiles(cwd, `:(literal)${path.basename(source)}`, onWarning, onFailure),
+    );
+    if (listing === undefined) {
+      // The plugin directory may itself be the worktree root.
+      cwd = source;
+      listing = repositoryOptional(listGitFiles(cwd, '.', onWarning, onFailure));
+    }
+    if (listing === undefined) return undefined;
+    for (const file of repositoryListing(listing)) {
+      if (file !== '') add(path.resolve(cwd, file));
+    }
+    return selected;
   }
 
   function runNormalizer<T>(operation: () => T, source: string, destination?: string): T {
     if (io === undefined) return operation();
 
-    checkNormalizerSource(source);
+    const failures = checkNormalizerSource(source);
     try {
       return operation();
     } catch (error) {
@@ -486,6 +543,9 @@ function createRepositoryFs(io?: RepositoryIo) {
         }
       }
       throw error;
+    } finally {
+      // Keep the native diagnostic when the normalizer reports the same path and error code.
+      for (const [error, file] of failures) record(error, file);
     }
   }
 
@@ -601,6 +661,51 @@ function createRepositoryFs(io?: RepositoryIo) {
     return files;
   }
 
+  function listGitFiles(
+    repoRoot: string,
+    pattern: string,
+    onWarning = (line: string) => {
+      record(new Error(line), repoRoot);
+    },
+    onFailure?: (error: unknown, file: string) => void,
+  ): RepositoryOptional<RepositoryListing<string>> {
+    const { stdout, stderr, status, error } = spawnSync(
+      'git',
+      ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', pattern],
+      {
+        cwd: repoRoot,
+        encoding: 'utf-8',
+        env: { ...process.env, LC_ALL: 'C' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        maxBuffer: 1 << 26,
+      },
+    );
+    // Git is optional and repositories outside a worktree use the filesystem walk.
+    if (
+      repositoryErrorCode(error) === 'ENOENT' ||
+      (status === 128 && stderr.startsWith('fatal: not a git repository'))
+    ) {
+      return optionalResult(undefined);
+    }
+    if (error !== undefined || status !== 0) {
+      const failure =
+        error ?? new Error(stderr.trim() || 'Could not list repository files with Git');
+      if (onFailure === undefined) {
+        record(failure, repoRoot);
+        return optionalResult(undefined);
+      }
+      onFailure(failure, repoRoot);
+      return optionalResult(new RepositoryResult(repositoryRead, 'listing', []));
+    }
+    // Git can report a failed repository read and still return a listing.
+    for (const line of stderr.split('\n')) {
+      if (/^warning: (unable to access|could not open directory) /.test(line)) {
+        onWarning(line);
+      }
+    }
+    return optionalResult(new RepositoryResult(repositoryRead, 'listing', stdout.split('\0')));
+  }
+
   const adapter = {
     discoveryPresence(file: string, report = true): RepositoryPresence {
       return new RepositoryResult(repositoryRead, 'presence', lookupPresence(file, report));
@@ -651,43 +756,7 @@ function createRepositoryFs(io?: RepositoryIo) {
         nodeFs.cpSync(source, destination, options);
       });
     },
-    listGitFiles(repoRoot: string, pattern: string): RepositoryOptional<RepositoryListing<string>> {
-      const { stdout, stderr, status, error } = spawnSync(
-        'git',
-        ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', pattern],
-        {
-          cwd: repoRoot,
-          encoding: 'utf-8',
-          env: { ...process.env, LC_ALL: 'C' },
-          stdio: ['ignore', 'pipe', 'pipe'],
-          maxBuffer: 1 << 26,
-        },
-      );
-      // Git is optional and repositories outside a worktree use the filesystem walk.
-      if (
-        repositoryErrorCode(error) === 'ENOENT' ||
-        (status === 128 && stderr.startsWith('fatal: not a git repository'))
-      ) {
-        return optionalResult(undefined);
-      }
-      if (error !== undefined) {
-        record(error, repoRoot);
-      } else if (status !== 0) {
-        record(new Error(stderr.trim() || 'Could not list repository files with Git'), repoRoot);
-      } else {
-        // Git can report a failed repository read and still return a listing.
-        for (const line of stderr.split('\n')) {
-          if (/^warning: (unable to access|could not open directory) /.test(line)) {
-            record(new Error(line), repoRoot);
-          }
-        }
-      }
-      return optionalResult(
-        status === 0
-          ? new RepositoryResult(repositoryRead, 'listing', stdout.split('\0'))
-          : undefined,
-      );
-    },
+    listGitFiles: (repoRoot: string, pattern: string) => listGitFiles(repoRoot, pattern),
     isFileEntry,
     directoryExists,
     recordConfigError(file: string, error: unknown): void {

@@ -73,19 +73,26 @@ Repeated failures at the same path with the same error code produce one finding.
 operation at a shared parent is reported there. Per-child and per-plugin attribution for that
 failure is outside the contract. Sibling findings after a read failure are best effort.
 
-The normalizer supplies target rules, hook transforms, scaffolds, and bundles. Before it validates
-or bundles a plugin, the reader checks the source tree and follows symlinks to detect lookup errors.
+The normalizer supplies target rules, hook transforms, scaffolds, and bundles. Before each validator
+or bundler call, core checks the plugin source using Git’s freshness selection of tracked files and
+untracked files that Git does not ignore. Outside a Git checkout the check includes every source
+entry. The reader skips Git-ignored entries, follows symlinks with cycle protection, lists directories,
+and opens and closes regular files for reading without parsing them. An error other than `ENOENT`
+produces a hard, plugin-free `freshness-io` finding at the exact path. Compared with main, an
+unreadable entry in that selection now fails validation even when no target uses that entry.
+
 The normalizer uses Node’s filesystem exports directly. Read failures surfaced by the normalizer,
-subprocesses such as Git, or the config loader make the build reject or produce a hard finding. The reader can use a native
-copy exception and a separate source read to distinguish a bundle input error from an output
-write error. Compiled parity covers main’s Open Plugins root `plugin.json` requirement and
+subprocesses such as Git, or the config loader make the build reject or produce a hard finding. The
+reader can use a native copy exception and a separate source read to distinguish a bundle input
+error from an output write error. Compiled parity covers main’s Open Plugins root `plugin.json` requirement and
 Kiro’s migration advisory for a legacy `POWER.md`. It compares generated bundle trees,
 including empty directories, separately from reported artifacts.
 
 The reader checks for `aipm.config.ts`, `aipm.repo.ts`, and `aipm.workspace.ts`. Jiti handles
 resolution, evaluation, transpilation, caching, and its own reads, including imported
-modules and `tsconfig.json`. Aipm checks the resolved default export. Config load and schema
-failures produce hard `freshness-io` findings naming the config path when an outcome is
+modules and `tsconfig.json`. The config module, its imports, and other config-loader reads are
+outside reader provenance. Aipm checks the resolved default export. Config load and schema failures
+prevent a pass and produce hard `freshness-io` findings naming the config path when an outcome is
 returned. A repo config that resolves to `undefined` uses the repo defaults and adds a hard
 finding.
 

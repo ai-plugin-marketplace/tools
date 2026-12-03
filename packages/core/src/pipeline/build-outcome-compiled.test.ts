@@ -804,6 +804,98 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     expect(cliBuildSnapshot(cli, root)).toStrictEqual(command);
   });
 
+  it.for([
+    { description: 'readable malformed', mode: 0o644 },
+    { description: 'unreadable', mode: 0o000 },
+  ])('validates $description Open Plugins mcp.json', async ({ mode }, { skip }) => {
+    if (mainCore === undefined) throw new Error(mainEntryHint);
+    skip(mode === 0 && requiresPermissions);
+    repo = synthRegistryRepo([
+      {
+        name: 'demo',
+        targets: ['open-plugins'],
+        files: {
+          'plugin.json':
+            '{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"demo","version":"0.0.1","description":"Demo plugin","author":{"name":"Demo"},"keywords":[]}',
+          'mcp.json': '{',
+        },
+      },
+    ]);
+    const root = repo.repoRoot;
+    const pluginDir = path.join(root, 'plugins/demo');
+    const mcp = path.join(pluginDir, 'mcp.json');
+    await exec('git', ['init', '--quiet', root]);
+    await exec('git', ['-C', root, 'add', 'plugins/demo/mcp.json']);
+    fs.writeFileSync(path.join(root, '.gitignore'), '/plugins/demo/mcp.json\n');
+    fs.chmodSync(mcp, mode);
+    try {
+      const results = [{ plugin: 'demo', pluginDir, artifacts: [] }];
+      const finding = {
+        severity: 'soft',
+        code: 'schema-invalid',
+        plugin: 'demo',
+        message: 'mcp.json is not valid JSON or could not be read',
+      } as const;
+      const legacy = { build: { results }, validation: { passed: true, findings: [finding] } };
+      expect(await publicBuildSnapshot(root, mainCore, false)).toStrictEqual(legacy);
+      const validation =
+        mode === 0
+          ? {
+              passed: false,
+              findings: [
+                finding,
+                {
+                  severity: 'hard',
+                  code: 'freshness-io',
+                  message: `EACCES: permission denied, open '${mcp}' ('${mcp}')`,
+                },
+              ],
+            }
+          : legacy.validation;
+      const outcome = { result: { results, validation } };
+      expect(await publicBuildSnapshot(root, core, true)).toStrictEqual({
+        ...legacy,
+        outcome,
+        failFastOutcome: outcome,
+      });
+    } finally {
+      fs.chmodSync(mcp, 0o644);
+    }
+  });
+
+  it.skipIf(requiresPermissions)('skips a Git-ignored symlink in the plugin source', async () => {
+    if (mainCore === undefined) throw new Error(mainEntryHint);
+    repo = synthRegistryRepo([
+      {
+        name: 'demo',
+        targets: ['cursor'],
+        files: { '.cursor-plugin/plugin.json': '{"name":"demo","version":"0.0.1"}' },
+      },
+    ]);
+    const root = repo.repoRoot;
+    const pluginDir = path.join(root, 'plugins/demo');
+    const cache = path.join(root, 'cache');
+    await exec('git', ['init', '--quiet', root]);
+    fs.writeFileSync(path.join(root, '.gitignore'), '/plugins/demo/ignored-cache\n/cache/\n');
+    fs.mkdirSync(cache);
+    fs.symlinkSync(cache, path.join(pluginDir, 'ignored-cache'), 'dir');
+    fs.chmodSync(cache, 0o000);
+    try {
+      const results = [{ plugin: 'demo', pluginDir, artifacts: [] }];
+      const validation = { passed: true, findings: [] };
+      const legacy = { build: { results }, validation };
+      const outcome = { result: { results, validation } };
+      expect(await publicBuildSnapshot(root, mainCore, false)).toStrictEqual(legacy);
+      expect(await publicBuildSnapshot(root, core, true)).toStrictEqual({
+        ...legacy,
+        outcome,
+        failFastOutcome: outcome,
+      });
+    } finally {
+      fs.chmodSync(cache, 0o755);
+    }
+  });
+
   it('returns the Kiro migration advisory for a legacy power', async () => {
     repo = synthRegistryRepo([
       {
@@ -1327,6 +1419,13 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
                 ? 'plugin.json is not valid JSON or could not be read'
                 : `${file} is not valid JSON${target === 'gemini' ? ': ' + readError : ''}`,
             ...(target === 'open-plugins' ? {} : { hint }),
+          });
+        }
+        if (kind === 'unreadable' || kind === 'write-only') {
+          findings.push({
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `EACCES: permission denied, open '${input}' ('${input}')`,
           });
         }
         expect(outcome.validate).toStrictEqual({ result: { findings, passed: false } });
@@ -2579,25 +2678,32 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
       );
       const message = `EACCES: permission denied, open '${file}'`;
       const rejection = { code: 'EACCES', message };
+      const source = path.join(repo.repoRoot, 'plugins/alpha/marketplace.json');
+      const findings = [
+        ...(linked
+          ? [
+              {
+                severity: 'hard',
+                code: 'freshness-io',
+                message: `EACCES: permission denied, open '${source}' ('${source}')`,
+              },
+            ]
+          : []),
+        { severity: 'hard', code: 'freshness-io', message: `${message} ('${file}')` },
+      ];
       expect(JSON.parse(output)).toEqual({
         mainBuild: { resolved: true },
         mainValidate: rejection,
         legacyBuild: { resolved: true },
         legacyValidate: rejection,
-        validation: {
-          passed: false,
-          findings: [{ severity: 'hard', code: 'freshness-io', message: `${message} ('${file}')` }],
-        },
-        failFast: {
-          passed: false,
-          findings: [{ severity: 'hard', code: 'freshness-io', message: `${message} ('${file}')` }],
-        },
+        validation: { passed: false, findings },
+        failFast: { passed: false, findings },
       });
     },
   );
 
   it.skipIf(requiresPermissions)(
-    'reports an unreadable hand-authored registry at its alias',
+    'reports an unreadable hand-authored registry at its source and alias',
     async () => {
       repo = synthRegistryRepo([
         {
@@ -2622,6 +2728,11 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
       expect(outcome.validation).toEqual({
         passed: false,
         findings: [
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `EACCES: permission denied, open '${source}' ('${source}')`,
+          },
           {
             severity: 'hard',
             code: 'freshness-io',
@@ -2716,7 +2827,7 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
   );
 
   it.skipIf(requiresPermissions)(
-    'reports a blocked rule symlink and the inaccessible sibling entry',
+    'reports a blocked rule symlink and skips its ignored sibling directory',
     async () => {
       repo = synthRegistryRepo(cursorPlugins);
       const root = repo.repoRoot;
@@ -2738,7 +2849,6 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
     `,
       );
       expect(legacy.validation).toEqual({ findings: [], passed: true });
-      const rule = path.join(hidden, 'rule.mdc');
       expect(outcome.validation).toStrictEqual({
         passed: false,
         findings: [
@@ -2746,11 +2856,6 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
             severity: 'hard',
             code: 'freshness-io',
             message: `EACCES: permission denied, stat '${alias}' ('${alias}')`,
-          },
-          {
-            severity: 'hard',
-            code: 'freshness-io',
-            message: `EACCES: permission denied, lstat '${rule}' ('${rule}')`,
           },
         ],
       });
@@ -2860,7 +2965,7 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
       expect(legacy.validation).toEqual({ passed: true, findings: [] });
       expect(outcome.validation).toEqual({
         passed: false,
-        findings: enumerated ? [finding(source)] : [finding(alias)],
+        findings: enumerated ? [finding(source)] : [finding(source), finding(alias)],
       });
     },
   );
@@ -2982,15 +3087,23 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
     ['.mcp.json', "fs.writeFileSync(input, '{}', { mode: 0 });"],
   ])('preserves build artifacts when Claude cannot read %s', async (relative, prepare) => {
     repo = synthRegistryRepo([claude]);
-    const { legacy, io } = await parity(
+    const { legacy, outcome, io } = await parity(
       repo.repoRoot,
       `
       const input = path.join(root, 'plugins/demo', ${JSON.stringify(relative)});
       ${prepare}
     `,
     );
-    expect(legacy.validation.passed).toBe(true);
-    expect(io).toEqual([]);
+    const input = path.join(repo.repoRoot, 'plugins/demo', relative);
+    expect(legacy.validation).toEqual({ passed: true, findings: [] });
+    expect(outcome.validation.passed).toBe(false);
+    expect(io).toEqual([
+      {
+        severity: 'hard',
+        code: 'freshness-io',
+        message: `EACCES: permission denied, open '${input}' ('${input}')`,
+      },
+    ]);
   });
 
   it.each(['directory', 'file', 'invalid'])(
@@ -4031,6 +4144,7 @@ it.skipIf(requiresPermissions)(
     fs.renameSync(path.join(root, 'plugins'), path.join(root, 'storage'));
     fs.symlinkSync('storage', path.join(root, 'plugins'), 'dir');
     const skill = path.join(root, 'storage/demo/docs/project/SKILL.md');
+    const alias = path.join(root, 'plugins/demo/docs/project/SKILL.md');
     fs.mkdirSync(path.dirname(skill), { recursive: true });
     fs.writeFileSync(skill, '---\nname: project\n---\n', { mode: 0 });
 
@@ -4045,6 +4159,11 @@ it.skipIf(requiresPermissions)(
     expect(JSON.parse(output)).toEqual({
       passed: false,
       findings: [
+        {
+          severity: 'hard',
+          code: 'freshness-io',
+          message: `EACCES: permission denied, open '${alias}' ('${alias}')`,
+        },
         {
           severity: 'hard',
           code: 'freshness-io',

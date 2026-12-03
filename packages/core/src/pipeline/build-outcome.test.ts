@@ -938,7 +938,16 @@ it
     } else {
       fs.writeFileSync(input, '{}', { mode: 0 });
     }
-    await expectBuildArtifacts(root);
+    await expectBuildArtifacts(root, {
+      passed: false,
+      findings: [
+        {
+          code: 'freshness-io',
+          severity: 'hard',
+          message: `EACCES: permission denied, open '${input}' ('${input}')`,
+        },
+      ],
+    });
   },
 );
 
@@ -1057,14 +1066,14 @@ it.each([
   );
 });
 
-it('documents lookup checks and sibling findings in the changeset', () => {
+it('documents source checks and sibling findings in the changeset', () => {
   const changeset = fs.readFileSync(
     new URL('../../../../.changeset/build-validation-outcome.md', import.meta.url),
     'utf-8',
   );
   expect(changeset).toContain('Sibling findings are best effort after a read failure.');
   expect(changeset).toContain(
-    'Before a normalizer validator or bundler runs, core checks the plugin source tree, including symlink targets, for failed lookups.',
+    'The reader skips Git-ignored entries, follows symlinks with cycle protection, lists directories, and opens and closes regular files for reading without parsing them.',
   );
 });
 
@@ -1089,7 +1098,7 @@ it('keeps caller-owned options out of public validation state', async () => {
 it
   .skipIf(process.platform === 'win32' || process.getuid?.() === 0)
   .each(['custom/agent.md', '.claude-plugin/plugin.json'])(
-  'keeps the native validation for an unreadable Claude %s',
+  'keeps the native schema finding and reports unreadable Claude input %s',
   async (relative) => {
     repo = synthRegistryRepo([
       {
@@ -1104,26 +1113,35 @@ it
     const input = path.join(repo.repoRoot, 'plugins', 'test', relative);
     fs.chmodSync(input, 0o000);
     try {
-      const { validation } = await buildWithOutcome(repo.repoRoot);
-      if (relative === 'custom/agent.md') {
-        expect(validation).toEqual({ passed: true, findings: [] });
-        return;
-      }
-      expect(validation).toStrictEqual({
+      const legacyFindings =
+        relative === 'custom/agent.md'
+          ? []
+          : [
+              {
+                code: 'schema-invalid',
+                severity: 'hard',
+                plugin: 'test',
+                message: '.claude-plugin/plugin.json is not valid JSON',
+                hint: `fix the JSON syntax in ${input}`,
+              },
+            ];
+      expect((await validate(repo.repoRoot)).findings).toStrictEqual(legacyFindings);
+      expect((await buildWithOutcome(repo.repoRoot)).validation).toStrictEqual({
         passed: false,
         findings: [
+          ...legacyFindings,
           {
-            code: 'schema-invalid',
+            code: 'freshness-io',
             severity: 'hard',
-            plugin: 'test',
-            message: '.claude-plugin/plugin.json is not valid JSON',
-            hint: `fix the JSON syntax in ${input}`,
+            message: `EACCES: permission denied, open '${input}' ('${input}')`,
           },
         ],
       });
-      await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toThrow(
-        'schema-invalid',
-      );
+      if (legacyFindings.length > 0) {
+        await expect(buildWithOutcome(repo.repoRoot, { failFast: true })).rejects.toThrow(
+          'schema-invalid',
+        );
+      }
     } finally {
       fs.chmodSync(input, 0o644);
     }

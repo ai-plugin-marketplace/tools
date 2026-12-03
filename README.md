@@ -38,6 +38,16 @@ negative presence results for lookup errors. Failed reads produce hard, plugin-f
 and the config loader perform their own reads. Read failures surfaced by these calls produce
 a rejection during a fail-fast build or a hard finding in a returned outcome.
 
+Before each normalizer validator or bundler call, core checks the plugin source entries selected by
+Git for freshness (tracked and untracked entries that Git includes), or all entries outside a Git
+checkout. It skips ignored entries, follows symlinks with cycle protection, lists directories, and
+opens and closes regular files for reading. Errors other than `ENOENT` add a hard, plugin-free
+`freshness-io` finding at the failed path. Compared with main, an unreadable entry in that selection
+now fails validation even when no target uses that entry.
+
+The config module, its imports, and other config-loader reads are outside reader provenance.
+A config load failure still prevents a passing outcome.
+
 Compiled parity covers main’s Open Plugins root `plugin.json` requirement and Kiro’s migration
 advisory for a legacy `POWER.md`. Legacy `validate()` now removes its temporary bundle
 directory when freshness regeneration throws. See [core operations](./packages/core/README.md#operations)

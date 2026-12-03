@@ -164,7 +164,7 @@ const references = [
 ] as const;
 
 it.each(references)(
-  'checks presence of a %s manifest reference outside agents/',
+  'checks readability of a %s manifest reference outside agents/',
   async (target, manifest) => {
     repo = synthRegistryRepo([
       {
@@ -188,7 +188,16 @@ it.each(references)(
     expect(legacy.passed).toBe(true);
     const outcome = await buildWithOutcome(repo.repoRoot);
     expectLegacyFindings(outcome, legacy);
-    expect(outcome.validation).toEqual(legacy);
+    expect(outcome.validation).toStrictEqual({
+      passed: false,
+      findings: [
+        {
+          code: 'freshness-io',
+          severity: 'hard',
+          message: `EACCES: permission denied, open '${file}' ('${file}')`,
+        },
+      ],
+    });
   },
 );
 

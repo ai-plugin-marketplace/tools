@@ -107,9 +107,35 @@ function pluginAt(dir: string, pluginsRoot: string, name: string): string | unde
     : undefined;
 }
 
+function isNodeStartupHook(arg: string): boolean {
+  const option = arg.split('=', 1)[0]?.replaceAll('_', '-');
+  return (
+    option === '--import' ||
+    option === '--require' ||
+    option === '-r' ||
+    option === '--loader' ||
+    option === '--experimental-loader'
+  );
+}
+
+function hasNodeStartupHooks(): boolean {
+  if (process.execArgv.some(isNodeStartupHook)) return true;
+  const options = process.env['NODE_OPTIONS'] ?? '';
+  // NODE_OPTIONS permits spaces and backslash escapes inside double quotes.
+  const args = options.match(/(?:[^ "]|"[^"\\]*(?:\\.[^"\\]*)*")+/g) ?? [];
+  return args.some((arg) =>
+    isNodeStartupHook(
+      arg.replace(/"((?:[^"\\]|\\.)*)"/g, (_match, quoted: string) =>
+        quoted.replace(/\\(.)/g, '$1'),
+      ),
+    ),
+  );
+}
+
 /** Look for a missing bare plugin name under the nearest marketplace in this checkout. */
 export function findNamedPlugin(name: unknown): string | Promise<string | undefined> | undefined {
-  if (!isBareName(name)) return undefined;
+  // The lookup process cannot share the caller's preloads or module hooks.
+  if (!isBareName(name) || hasNodeStartupHooks()) return undefined;
   try {
     const dir = nearestLayout();
     if (dir === undefined) return undefined;
@@ -126,26 +152,6 @@ export function findNamedPlugin(name: unknown): string | Promise<string | undefi
   }
 }
 
-function nodeOptionsWithoutPreloads(options: string): string {
-  // NODE_OPTIONS supports double-quoted paths with spaces.
-  const args = options.match(/(?:[^ "\t]|"(?:[^"\\]|\\.)*")+/g) ?? [];
-  const kept: string[] = [];
-  let skipNext = false;
-  for (const arg of args) {
-    if (skipNext) {
-      skipNext = false;
-      continue;
-    }
-    const option = arg.replaceAll('"', '').replaceAll('_', '-');
-    if (option === '--require' || option === '-r' || option === '--import') {
-      skipNext = true;
-    } else if (!/^(?:--require=|--import=|-r.)/.test(option)) {
-      kept.push(arg);
-    }
-  }
-  return kept.join(' ');
-}
-
 function readPluginsRoot(dir: string): Promise<string | undefined> {
   // Config imports during lookup belong to a separate Node process so neither
   // CommonJS nor ESM imports populate the operation's module cache.
@@ -158,8 +164,6 @@ function readPluginsRoot(dir: string): Promise<string | undefined> {
     const takesValue = [
       '--conditions',
       '-C',
-      '--loader',
-      '--experimental-loader',
       '--experimental-default-type',
       '--experimental-specifier-resolution',
     ].includes(option);
@@ -169,10 +173,7 @@ function readPluginsRoot(dir: string): Promise<string | undefined> {
         resolutionFlags.push(...args.slice(index + 1, index + 2));
         index++;
       }
-    } else if (
-      value === undefined &&
-      ['--require', '-r', '--import', '--eval', '-e', '--print', '-p'].includes(option)
-    ) {
+    } else if (value === undefined && ['--eval', '-e', '--print', '-p'].includes(option)) {
       index++;
     } else if (
       /^-C./.test(option) ||
@@ -193,17 +194,12 @@ function readPluginsRoot(dir: string): Promise<string | undefined> {
       process.exitCode = 1;
     }
   `;
-  const env = { ...process.env };
-  if (env['NODE_OPTIONS'] !== undefined) {
-    env['NODE_OPTIONS'] = nodeOptionsWithoutPreloads(env['NODE_OPTIONS']);
-  }
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
       [...resolutionFlags, '--input-type=module', '--eval', script, '--', dir],
       {
         stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
-        env,
       },
     );
     let pluginsRoot = '';

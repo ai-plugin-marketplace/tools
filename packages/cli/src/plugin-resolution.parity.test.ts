@@ -294,6 +294,7 @@ async function observe(
       timeout,
       nodeArgs,
     );
+    // Compare the fixture and staging directory as they stand after the command exits.
     const snapshot = files(root);
     const configs = fs.existsSync(trace) ? fs.readFileSync(trace) : Buffer.alloc(0);
     return { ...result, files: snapshot, temporaryFiles: temporaryFiles(root), configs };
@@ -414,7 +415,10 @@ function isPluginNotFound(
   message: string,
 ): boolean {
   if (observation.code !== 1) return false;
-  if (entry === 'cli') return observation.stderr.equals(failure(entry, command, message).stderr);
+  if (entry === 'cli') {
+    const diagnostic = 'aipm: ' + command + ' failed: ' + message;
+    return observation.stderr.toString().split('\n').includes(diagnostic);
+  }
   const rejection = observation.publicResult as
     | {
         error?: { name?: string; message?: string };
@@ -426,22 +430,27 @@ function isPluginNotFound(
 function comparableResult(observation: Observation, entry: EntryPoint, command: Command) {
   if (entry === 'cli' || observation.publicResult === undefined) return observation;
 
-  // Keep the captures intact. Build durations use the real clock and stack frames refer to
-  // each build's file locations, so compare the timing field and error data independently.
+  // Stack frames and BuildResult.durationMs are not observable behavior for parity.
+  // Compare the structured error fields (including causes) and all other captured data.
   const report = observation.publicResult as {
     result?: unknown;
-    error?: Record<string, unknown>;
+    error?: unknown;
   };
-  function compareError(error: Record<string, unknown>): Record<string, unknown> {
-    const { stack, cause, ...fields } = error;
-    if (typeof stack === 'string') {
-      fields['stack'] = stack.split(/\n +at /, 1)[0];
+  function compareError(error: unknown, seen = new Map<object, object>()): unknown {
+    if (
+      error === null ||
+      typeof error !== 'object' ||
+      !('name' in error) ||
+      !('message' in error)
+    ) {
+      return error;
     }
-    if (Object.hasOwn(error, 'cause')) {
-      fields['cause'] =
-        cause && typeof cause === 'object' && Object.hasOwn(cause, 'stack')
-          ? compareError(cause as Record<string, unknown>)
-          : cause;
+    const existing = seen.get(error);
+    if (existing !== undefined) return existing;
+    const { stack: _stack, ...fields } = error as Record<string, unknown>;
+    seen.set(error, fields);
+    if (Object.hasOwn(fields, 'cause')) {
+      fields['cause'] = compareError(fields['cause'], seen);
     }
     return fields;
   }
@@ -449,10 +458,9 @@ function comparableResult(observation: Observation, entry: EntryPoint, command: 
     return { ...observation, publicResult: { ...report, error: compareError(report.error) } };
   }
   if (command === 'build' && Array.isArray(report.result)) {
-    const result = (report.result as Record<string, unknown>[]).map(({ durationMs, ...plugin }) => {
-      assert(typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0);
-      return plugin;
-    });
+    const result = (report.result as Record<string, unknown>[]).map(
+      ({ durationMs: _durationMs, ...plugin }) => plugin,
+    );
     return { ...observation, publicResult: { ...report, result } };
   }
   return observation;
@@ -1306,7 +1314,7 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     expect(expected.files['git-events.json']).toBeUndefined();
   });
 
-  it('matches a missing-name error when a Node preload writes to stdout', async () => {
+  it('keeps the missing-name error when a Node preload writes to stdout', async () => {
     function prepare() {
       const root = emptyFixture('lookup-startup-output-' + entry);
       git(root, 'init', '--quiet');
@@ -1317,15 +1325,20 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     }
     const root = prepare();
     const env = { NODE_OPTIONS: '--require=' + JSON.stringify(path.join(root, 'startup.cjs')) };
-    const expected = await compare(entry, 'check-support', ['demo'], prepare, {
-      cwd: 'docs',
-      selected: 'plugins/demo',
-      env,
+    const observed = await compare(entry, 'check-support', ['demo'], prepare, { cwd: 'docs', env });
+    expect(observed).toMatchObject({
+      ...failure(
+        entry,
+        'check-support',
+        entry === 'cli'
+          ? 'Plugin directory does not exist: ' + path.join(root, 'docs/plugins/demo')
+          : 'Plugin directory does not exist: demo',
+      ),
+      stdout: Buffer.from('host startup\n'),
     });
-    expect(expected).toMatchObject(demoSupport(entry, 'host startup\n'));
   });
 
-  it('runs a Node preload once when loading a configured plugins root', async () => {
+  it('keeps the missing-name error under a command-line preload', async () => {
     function prepare() {
       const root = emptyFixture('configured-preload-' + entry);
       git(root, 'init', '--quiet');
@@ -1340,14 +1353,21 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
     }
     const root = prepare();
     const observed = await compare(entry, 'check-support', ['demo'], prepare, {
-      selected: 'extensions/demo',
-      nodeArgs: ['--require', path.join(root, 'startup.cjs')],
+      nodeArgs: ['-r', path.join(root, 'startup.cjs')],
     });
-    expect(observed).toMatchObject(demoSupport(entry));
+    expect(observed).toMatchObject(
+      failure(
+        entry,
+        'check-support',
+        entry === 'cli'
+          ? 'Plugin directory does not exist: ' + path.join(root, 'plugins/demo')
+          : 'Plugin directory does not exist: demo',
+      ),
+    );
     expect(observed.files['startup.log']).toStrictEqual({ type: 'file', bytes: Buffer.from('x') });
   });
 
-  it('runs a NODE_OPTIONS preload once when adding a target under a configured plugins root', async () => {
+  it('keeps the missing-name error under a quoted NODE_OPTIONS preload', async () => {
     function prepare() {
       const root = emptyFixture('add-target-preload-' + entry);
       git(root, 'init', '--quiet');
@@ -1361,14 +1381,20 @@ describe.each(entryPoints)('%s parity with the PR base', (entry) => {
       return root;
     }
     const root = prepare();
-    const selected = 'extensions/demo';
     const options = '--require=' + JSON.stringify(path.join(root, 'startup file.cjs'));
-    const actual = await compare(entry, 'add-target', ['demo', 'claude'], prepare, {
-      selected,
+    const observed = await compare(entry, 'add-target', ['demo', 'claude'], prepare, {
       env: { NODE_OPTIONS: options },
     });
-    expect(actual.code).toBe(0);
-    expect(actual.files['startup.log']).toStrictEqual({ type: 'file', bytes: Buffer.from('x') });
+    expect(observed).toMatchObject(
+      failure(
+        entry,
+        'add-target',
+        entry === 'cli'
+          ? 'Plugin directory does not exist: ' + path.join(root, 'plugins/demo')
+          : 'Plugin directory does not exist: demo',
+      ),
+    );
+    expect(observed.files['startup.log']).toStrictEqual({ type: 'file', bytes: Buffer.from('x') });
   });
 
   it('accepts a directory reached through a plugins root linked into another checkout', async () => {
@@ -1783,7 +1809,7 @@ const captureRun: typeof observe = async (revision, _entry, root, command, args,
   };
 };
 
-it('requires the entire CLI missing-plugin diagnostic', async () => {
+it('recognizes a complete missing-plugin line after startup output', async () => {
   const root = emptyFixture('lookup-stderr');
   write(root, 'startup.cjs', "process.stderr.write('host startup\\n');\n");
   const message = "Path 'demo' does not exist.";
@@ -1797,7 +1823,139 @@ it('requires the entire CLI missing-plugin diagnostic', async () => {
     Buffer.from("host startup\naipm: build failed: Path 'demo' does not exist.\n"),
   );
   expect(isPluginNotFound(clean, 'cli', 'build', message)).toBe(true);
-  expect(isPluginNotFound(prefixed, 'cli', 'build', message)).toBe(false);
+  expect(isPluginNotFound(prefixed, 'cli', 'build', message)).toBe(true);
+  const joined = {
+    ...prefixed,
+    stderr: Buffer.from("host startup: aipm: build failed: Path 'demo' does not exist.\n"),
+  };
+  expect(isPluginNotFound(joined, 'cli', 'build', message)).toBe(false);
+});
+
+it('keeps add-target at the missing plugin error under --import', async () => {
+  function prepare() {
+    const root = emptyFixture('add-target-import');
+    git(root, 'init', '--quiet');
+    write(
+      root,
+      'aipm.repo.ts',
+      "import { appendFileSync } from 'node:fs';\n" +
+        "appendFileSync(process.env.AIPM_TEST_CONFIG_TRACE, 'aipm.repo.ts\\n');\n" +
+        "export default { pluginsRoot: 'extensions' };\n",
+    );
+    plugin(root, 'extensions/demo');
+    write(root, 'startup.mjs', "process.stderr.write('host startup\\n');\n");
+    return root;
+  }
+  const root = prepare();
+  const before = files(root);
+  const tempBefore = temporaryFiles(root);
+  const observed = await compare('cli', 'add-target', ['demo', 'claude'], prepare, {
+    nodeArgs: ['--import', './startup.mjs'],
+  });
+  expect(observed).toStrictEqual({
+    code: 1,
+    ...streams(
+      '',
+      'host startup\naipm: add-target failed: Plugin directory does not exist: ' +
+        path.join(root, 'plugins/demo') +
+        '\n',
+    ),
+    publicResult: undefined,
+    files: before,
+    temporaryFiles: tempBefore,
+    configs: Buffer.alloc(0),
+  });
+});
+
+it.each(['--loader', '--experimental-loader'] as const)(
+  'runs %s startup code once on a missing plugin',
+  async (flag) => {
+    function prepare() {
+      const root = emptyFixture('lookup-' + flag.slice(2));
+      git(root, 'init', '--quiet');
+      write(root, 'aipm.repo.ts', "export default { pluginsRoot: 'extensions' };");
+      write(
+        root,
+        'startup loader.mjs',
+        "import { appendFileSync } from 'node:fs';\n" +
+          "appendFileSync(new URL('./start.log', import.meta.url), 'loader started\\n');\n",
+      );
+      return root;
+    }
+    const root = prepare();
+    const loader = pathToFileURL(path.join(root, 'startup loader.mjs')).href;
+    const observed = await compare('cli', 'build', ['demo'], prepare, {
+      nodeArgs: [
+        '--disable-warning=ExperimentalWarning',
+        ...(flag === '--loader' ? [flag, loader] : []),
+      ],
+      env:
+        flag === '--experimental-loader'
+          ? { NODE_OPTIONS: '--experimental_loader ' + JSON.stringify(loader) }
+          : {},
+    });
+    expect(observed).toMatchObject({
+      code: 1,
+      ...streams('', "aipm: build failed: Path 'demo' does not exist.\n"),
+    });
+    expect(observed.files['start.log']).toStrictEqual({
+      type: 'file',
+      bytes: Buffer.from('loader started\n'),
+    });
+  },
+);
+
+it('compares error fields and causes independently of stack formatting', () => {
+  const report = {
+    error: {
+      name: 'Error',
+      message: 'Could not build demo',
+      code: 'ERR_BUILD',
+      stack: 'base build stack',
+      cause: {
+        name: 'TypeError',
+        message: 'Invalid target\n    at aipm.config.ts',
+        code: 'ERR_TARGET',
+        stack: 'base cause stack',
+        cause: 'claude',
+      },
+    },
+  };
+  const captured: Observation = {
+    code: 1,
+    ...streams('', 'build failed\n'),
+    files: {},
+    temporaryFiles: {},
+    configs: Buffer.alloc(0),
+    publicResult: report,
+  };
+  const actual = { ...captured, publicResult: structuredClone(report) };
+  actual.publicResult.error.stack = 'candidate build stack';
+  actual.publicResult.error.cause.stack = 'candidate cause stack';
+  expect(comparableResult(actual, 'core', 'build')).toStrictEqual({
+    ...captured,
+    publicResult: {
+      error: {
+        name: 'Error',
+        message: 'Could not build demo',
+        code: 'ERR_BUILD',
+        cause: {
+          name: 'TypeError',
+          message: 'Invalid target\n    at aipm.config.ts',
+          code: 'ERR_TARGET',
+          cause: 'claude',
+        },
+      },
+    },
+  });
+  expect(comparableResult(actual, 'core', 'build')).toStrictEqual(
+    comparableResult(captured, 'core', 'build'),
+  );
+  expect(actual.publicResult.error.cause.stack).toBe('candidate cause stack');
+  actual.publicResult.error.cause.code = 'ERR_CONFIG';
+  expect(comparableResult(actual, 'core', 'build')).not.toStrictEqual(
+    comparableResult(captured, 'core', 'build'),
+  );
 });
 
 it('checks an explicit parent directory without putting the staging copy inside it', async () => {

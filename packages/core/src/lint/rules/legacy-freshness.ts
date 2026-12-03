@@ -33,7 +33,7 @@ export const pluginFreshnessRule: Rule = {
   },
   check(ctx: InternalRuleContext): Diagnostic[] {
     if (ctx.skipFreshness) return [];
-    const findings = checkFreshness(ctx.pluginDir, ctx.distDir, ctx.envelope, ctx.ci);
+    const findings = checkFreshness(ctx.pluginDir, ctx.distDir, ctx.envelope, ctx.ci, ctx.repoRoot);
     return findings.map((f) =>
       findingToDiagnostic(f, FRESHNESS_ID, 'correctness', docsUrlFor(FRESHNESS_ID)),
     );

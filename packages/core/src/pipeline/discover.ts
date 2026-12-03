@@ -40,6 +40,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { AIPM_CONFIG_FILENAME, hasRepoConfig, loadRepoConfig } from './load-config.js';
+import { hasErrorCode, inventoryAccess } from './output-path.js';
 
 /** Result of resolving a `targetPath` to concrete plugin directories and a dist root. */
 export interface Discovery {
@@ -49,6 +50,7 @@ export interface Discovery {
   distDir: string;
   /** Absolute plugin directories to operate on (length 1 for single-plugin input). */
   pluginDirs: string[];
+  pluginsRoot?: string;
 }
 
 /** True iff `dir` contains an `aipm.config.ts`. */
@@ -108,6 +110,63 @@ function isPluginShaped(dir: string): boolean {
   return PLUGIN_SHAPE_MANIFESTS.some((rel) => fs.existsSync(path.join(dir, rel))) || hasSkills(dir);
 }
 
+function scanPluginContainer(pluginsDir: string): string[] {
+  if (!isDirectory(pluginsDir)) return [];
+  const pluginDirs: string[] = [];
+  for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const candidate = path.join(pluginsDir, entry.name);
+    // Include config-less plugin shapes so the loader can report their missing config.
+    if (hasConfig(candidate) || isPluginShaped(candidate)) pluginDirs.push(candidate);
+  }
+  return pluginDirs.sort();
+}
+
+/** Include directory aliases for ownership checks while preserving build discovery order. */
+export function discoverPhysicalPlugins(pluginsDir: string): string[] {
+  if (!inventoryAccess(pluginsDir, () => physicalDirectory(pluginsDir))) return [];
+  const names = inventoryAccess(pluginsDir, () => fs.readdirSync(pluginsDir));
+  return names
+    .sort()
+    .map((name) => path.join(pluginsDir, name))
+    .filter((dir) =>
+      inventoryAccess(dir, () => {
+        if (!physicalDirectory(dir)) return false;
+        fs.accessSync(dir, fs.constants.X_OK);
+        if (
+          [AIPM_CONFIG_FILENAME, ...PLUGIN_SHAPE_MANIFESTS].some(
+            (rel) => physicalStat(path.join(dir, rel)) !== undefined,
+          )
+        )
+          return true;
+        const skills = path.join(dir, 'skills');
+        return (
+          physicalDirectory(skills) &&
+          fs
+            .readdirSync(skills, { withFileTypes: true })
+            .some(
+              (entry) =>
+                entry.isDirectory() &&
+                physicalStat(path.join(skills, entry.name, 'SKILL.md')) !== undefined,
+            )
+        );
+      }),
+    );
+}
+
+function physicalDirectory(file: string): boolean {
+  return physicalStat(file)?.isDirectory() ?? false;
+}
+
+function physicalStat(file: string): fs.Stats | undefined {
+  try {
+    return fs.statSync(file, { throwIfNoEntry: false });
+  } catch (error) {
+    if (!hasErrorCode(error, 'ENOENT', 'ENOTDIR', 'ELOOP')) throw error;
+    return undefined;
+  }
+}
+
 /**
  * Resolve `targetPath` to the plugins to build/validate and the dist root.
  *
@@ -119,7 +178,7 @@ function isPluginShaped(dir: string): boolean {
 export async function discoverPlugins(targetPath: string): Promise<Discovery> {
   const resolved = path.resolve(targetPath);
 
-  if (!fs.existsSync(resolved)) {
+  if (inventoryAccess(resolved, () => physicalStat(resolved)) === undefined) {
     throw new Error(`Path '${targetPath}' does not exist.`);
   }
 
@@ -133,25 +192,15 @@ export async function discoverPlugins(targetPath: string): Promise<Discovery> {
     const pluginsDir = path.join(resolved, repoConfig.pluginsRoot);
     // An explicit `aipm.repo.ts` marks a repo root even before its plugins dir exists, so a
     // freshly-initialised embedded repo still resolves as a repo root rather than a single plugin.
-    if (hasRepoConfig(resolved) || isDirectory(pluginsDir)) {
-      const pluginDirs: string[] = [];
-      if (isDirectory(pluginsDir)) {
-        for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-          if (!entry.isDirectory()) continue;
-          const candidate = path.join(pluginsDir, entry.name);
-          // A config-less candidate is still discovered when it is plugin-shaped (#91) — deferred
-          // to the config loader downstream, which reports it as `envelope-invalid`/throws rather
-          // than letting it drop silently out of the plugin list.
-          if (hasConfig(candidate) || isPluginShaped(candidate)) {
-            pluginDirs.push(candidate);
-          }
-        }
-        pluginDirs.sort();
-      }
+    if (
+      hasRepoConfig(resolved) ||
+      inventoryAccess(pluginsDir, () => physicalDirectory(pluginsDir))
+    ) {
       return {
         repoRoot: resolved,
         distDir: path.join(resolved, repoConfig.distDir),
-        pluginDirs,
+        pluginDirs: inventoryAccess(pluginsDir, () => scanPluginContainer(pluginsDir)),
+        pluginsRoot: pluginsDir,
       };
     }
   }
@@ -161,10 +210,36 @@ export async function discoverPlugins(targetPath: string): Promise<Discovery> {
   // can emit `envelope-invalid` and build can throw a descriptive error (§10.1 step 1). The dist
   // root is resolved from the repo root's config so a relocated dist root is still honored.
   const grandparent = path.dirname(path.dirname(resolved));
-  const repoConfig = await loadRepoConfig(grandparent);
+  const { distDir, pluginsRoot } = await loadRepoConfig(grandparent);
+  let container = path.join(grandparent, pluginsRoot);
+  if (!hasRepoConfig(grandparent)) {
+    const parent = path.dirname(resolved);
+    for (let dir = path.dirname(grandparent); dir !== grandparent; dir = path.dirname(dir)) {
+      if (hasRepoConfig(dir)) {
+        const config = await loadRepoConfig(dir);
+        const configured = path.join(dir, config.pluginsRoot);
+        if (
+          configured === parent ||
+          inventoryAccess(
+            configured,
+            () =>
+              physicalDirectory(configured) &&
+              fs.realpathSync.native(configured) === fs.realpathSync.native(parent),
+          )
+        ) {
+          container = configured;
+          break;
+        }
+      }
+      if (dir === path.dirname(dir)) break;
+    }
+  }
   return {
     repoRoot: grandparent,
-    distDir: path.join(grandparent, repoConfig.distDir),
+    distDir: path.join(grandparent, distDir),
     pluginDirs: [resolved],
+    ...(inventoryAccess(container, () => physicalDirectory(container)) || hasRepoConfig(grandparent)
+      ? { pluginsRoot: container }
+      : {}),
   };
 }

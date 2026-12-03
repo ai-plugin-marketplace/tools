@@ -16,10 +16,9 @@
  * @see docs/specs/architecture.md §5.2 (build phase), §5.4 (phase invariants), §7.2, §10.5
  */
 
-import * as fs from 'node:fs';
-import * as os from 'node:os';
-import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import {
@@ -29,8 +28,6 @@ import {
   CURSOR_SHIM_RUNNER_SOURCE,
   PAYLOAD_ADAPTER_FILENAME,
   PAYLOAD_ADAPTER_SOURCE,
-  bundleGeminiPlugin,
-  bundleKiroPlugin,
   convertClaudeHooksYamlToCursorJson,
   cursorDocHasGatingHook,
   parseClaudeHooksYaml,
@@ -39,14 +36,39 @@ import {
 
 import type { AipmWorkspace } from '../config.js';
 
+import { BundleOutput } from './bundle-output.js';
+import { BundleSource } from './bundle-source.js';
+import { bundleGeminiPlugin, bundleKiroPlugin } from './normalizer-bundles.js';
 import { discoverPlugins } from './discover.js';
+import { SourceIdentityGuard } from './source-identity.js';
+import type { Discovery } from './discover.js';
+import { BUNDLE_HOSTS, inventoryOutputPaths, sourceOverlap } from './output-inventory.js';
+import type { PluginSourcePath } from './output-inventory.js';
 import {
   assertGeneratorNotDowngraded,
   getGeneratorVersion,
   type StampedArtifact,
 } from './generator-version.js';
-import { createConfigCache, loadPluginConfig, loadWorkspaceConfig } from './load-config.js';
+import {
+  ConfigLoadError,
+  createConfigCache,
+  hasWorkspaceConfig,
+  loadPluginConfig,
+  loadWorkspaceConfig,
+} from './load-config.js';
 import type { ConfigCache } from './load-config.js';
+import {
+  containsPath,
+  hasErrorCode,
+  inventoryAccess,
+  makeBuildTempDir,
+  OutputPathResolver,
+  pathsOverlap,
+  protectTempInputs,
+  SymlinkLoopError,
+  withBuildTemp,
+} from './output-path.js';
+import type { OutputPath, PathEntry, StagedBundleEntry, StagedDirectories } from './output-path.js';
 import {
   applyJsonSentinel,
   isToolkitSentinelFor,
@@ -95,10 +117,13 @@ export interface PluginHookArtifact {
 }
 
 /** First existing hooks YAML candidate (`claude.yaml`, then `claude.yml`), or `undefined`. */
-function findHooksYaml(pluginDir: string): { absPath: string; source: string } | undefined {
+function findHooksYaml(
+  pluginDir: string,
+  source: BundleSource,
+): { absPath: string; source: string } | undefined {
   for (const name of ['claude.yaml', 'claude.yml']) {
     const absPath = path.join(pluginDir, 'hooks', name);
-    if (fs.existsSync(absPath)) {
+    if (source.exists(absPath)) {
       return { absPath, source: `hooks/${name}` };
     }
   }
@@ -144,13 +169,14 @@ export function computePluginHookArtifacts(
   pluginDir: string,
   envelope: readonly TargetId[],
   version: string = getGeneratorVersion(),
+  source = new BundleSource(),
 ): PluginHookArtifact[] {
-  const yaml = findHooksYaml(pluginDir);
+  const yaml = findHooksYaml(pluginDir, source);
   if (!yaml) return [];
 
   const envelopeSet = new Set(envelope);
   const artifacts: PluginHookArtifact[] = [];
-  const yamlContent = fs.readFileSync(yaml.absPath, 'utf-8');
+  const yamlContent = source.readText(yaml.absPath);
 
   // Parsed+validated once, up front, regardless of envelope: `hooks/claude.yaml` is always
   // authored in the Claude Code dialect (this module's own doc), so this is the single source of
@@ -267,13 +293,13 @@ export interface DistBundle {
   target: TargetId;
   /** Absolute destination directory under `dist/`. */
   destDir: string;
-  /** Rebuild the bundle into `into` (clears `into` first, per the bundlers' contract). */
-  regenerate: (into: string) => void;
+  /** Rebuild the bundle into the output directory, clearing it first. */
+  regenerate: (output: BundleOutput, source?: BundleSource) => void;
 }
 
 /**
  * Compute the `dist/**` bundles a plugin's envelope produces, **without writing**. Shared by
- * build (calls `regenerate(destDir)`) and freshness (calls `regenerate(tempDir)` then compares).
+ * build and freshness stage the bundle in a temporary directory.
  */
 export function computeDistBundles(
   pluginDir: string,
@@ -288,8 +314,8 @@ export function computeDistBundles(
     bundles.push({
       target: 'gemini',
       destDir: path.join(distDir, 'gemini', pluginName),
-      regenerate: (into) => {
-        bundleGeminiPlugin(pluginDir, into);
+      regenerate: (output, source = new BundleSource()) => {
+        bundleGeminiPlugin(pluginDir, output.root, source, output);
       },
     });
   }
@@ -298,8 +324,8 @@ export function computeDistBundles(
     bundles.push({
       target: 'kiro',
       destDir: path.join(distDir, 'kiro', pluginName),
-      regenerate: (into) => {
-        bundleKiroPlugin(pluginDir, into);
+      regenerate: (output, source = new BundleSource()) => {
+        bundleKiroPlugin(pluginDir, output.root, source, output);
       },
     });
   }
@@ -370,7 +396,7 @@ const REGISTRY_REL_PATHS: Record<RegistryTarget, readonly string[]> = {
  * vendor subdirectory. A repo-root registry is a repo-root path the toolkit writes, so — unlike the
  * vendor-dir registries — it is collision-guarded via the generated-root sidecar (OP-D5, VT-4): a
  * pre-existing foreign root `marketplace.json` must never be overwritten or orphan-removed. Routing
- * these through {@link detectRootCollisions} / the sidecar (option (a)) unifies "repo-root files the
+ * these through {@link planRootArtifacts} / the sidecar (option (a)) unifies "repo-root files the
  * toolkit owns" under one tracked set.
  */
 const ROOT_REGISTRY_TARGETS = ['open-plugins'] as const satisfies readonly RegistryTarget[];
@@ -570,10 +596,10 @@ export async function collectRegistryPlugins(
 /**
  * The hosts that have NO multi-plugin marketplace concept: each installs exactly ONE
  * extension/power per repo, read from the **repo root**. `gemini extensions install <git>` reads a
- * root `gemini-extension.json`; Kiro "Add from GitHub" reads a root `POWER.md`. Because the repo
+ * root `gemini-extension.json`; Kiro "Add from GitHub" reads a root `plugin.json` or legacy `POWER.md`. Because the repo
  * root has a single slot per host, at most one plugin may declare each — see the N=1 gate below.
  */
-const SINGLE_ARTIFACT_HOSTS = ['gemini', 'kiro'] as const satisfies readonly TargetId[];
+const SINGLE_ARTIFACT_HOSTS = BUNDLE_HOSTS;
 
 /** A single-artifact host (`gemini` | `kiro`). */
 type SingleArtifactHost = (typeof SINGLE_ARTIFACT_HOSTS)[number];
@@ -587,22 +613,6 @@ export function rootManifestPath(repoRoot: string): string {
 }
 
 /**
- * Bundle each single-artifact host into a fresh temp dir, returning the per-host destination dir.
- * The bundlers `rmSync` their destDir (gemini/bundle.ts, kiro/bundle.ts), so they MUST be pointed
- * at a throwaway temp directory — never the repo root or any real dir. Mirrors the
- * `regenerate`/temp pattern used by {@link computeDistBundles}.
- */
-function bundleHostToTemp(host: SingleArtifactHost, pluginDir: string): string {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `aipm-root-${host}-`));
-  if (host === 'gemini') {
-    bundleGeminiPlugin(pluginDir, tempDir);
-  } else {
-    bundleKiroPlugin(pluginDir, tempDir);
-  }
-  return tempDir;
-}
-
-/**
  * A single repo-root file the toolkit generates. `relPath` is the path relative to the repo root
  * (POSIX-separated, the tracked-set form); `content` is the exact bytes. `owner` is the target the
  * file belongs to — a single-artifact host (`gemini`/`kiro`) or a repo-root registry target
@@ -613,22 +623,22 @@ interface RootArtifactFile {
   relPath: string;
   /** The target this file belongs to (a single-artifact host or a repo-root registry target). */
   owner: TargetId;
+  /** Source plugin for native root output. Registries represent the workspace. */
+  plugin?: string;
   /** Exact bytes to write at the repo root. */
   content: Buffer;
 }
 
 /**
  * Result of {@link computeRootArtifacts}: the repo-root files to emit (across all single-artifact
- * hosts that passed the N=1 gate), the set of repo-root-relative paths generation owns, and any
+ * hosts that passed the N=1 gate) and any
  * `single-artifact-host` findings for hosts that more than one plugin declared (whose root artifact
  * is suppressed).
  */
 export interface RootArtifacts {
   /** Files to write at the repo root (empty if no host is emittable). */
   files: RootArtifactFile[];
-  /** Repo-root-relative POSIX paths the toolkit generated this run (the tracked set). Sorted. */
-  trackedPaths: string[];
-  /** Hard `single-artifact-host` findings — one per host declared by more than one plugin. */
+  /** Hard findings for ambiguous host declarations or conflicting planned bytes. */
   findings: Finding[];
 }
 
@@ -651,20 +661,11 @@ export function rootRegistryArtifactFiles(
     }));
 }
 
-/**
- * Merge the single-artifact-host root artifacts with the repo-root registry files into one
- * {@link RootArtifacts}, so a single collision guard / sidecar tracked-set / orphan sweep covers
- * every repo-root file the toolkit owns (OP-D5/VT-4, option (a)).
- */
-export function mergeRootArtifacts(
-  base: RootArtifacts,
-  registryFiles: readonly RootArtifactFile[],
-): RootArtifacts {
-  const files = [...base.files, ...registryFiles];
-  const trackedPaths = [
-    ...new Set([...base.trackedPaths, ...registryFiles.map((f) => f.relPath)]),
-  ].sort();
-  return { files, trackedPaths, findings: base.findings };
+/** Describe the contributor to a planned repo-root file. */
+function rootArtifactSource(file: RootArtifactFile): string {
+  return file.plugin === undefined
+    ? `the ${file.owner} registry`
+    : `plugin '${file.plugin}' (${file.owner})`;
 }
 
 /**
@@ -689,7 +690,7 @@ function singleArtifactHostFinding(
 /**
  * Compute the repo-root native artifacts for the single-artifact hosts (`gemini`, `kiro`),
  * **without writing**. The single source of truth shared by `runBuild` (which writes the files,
- * applies the collision guard, and orphan-removes) and the freshness check (which compares disk to
+ * applies the collision guard and removes orphans) and the freshness check (which compares disk to
  * these bytes). Bundling happens into a throwaway temp dir — the repo root is never passed to a
  * bundler, so the bundlers' `rmSync(destDir)` can never touch repo-root state.
  *
@@ -698,22 +699,20 @@ function singleArtifactHostFinding(
  * emit a hard `single-artifact-host` finding and emit NOTHING for that host (the toolkit can't pick
  * which plugin owns the single root slot). Zero → nothing to emit (and no finding). The two hosts
  * are independent: a repo where plugin A declares `gemini` and plugin B declares `kiro` emits both
- * (a root `gemini-extension.json` and a root `POWER.md` — distinct files).
+ * (a root `gemini-extension.json` and a root Kiro manifest).
  *
  * @param repoRoot - Absolute repo root (where the artifacts live). Accepted for signature
  *   parallelism with {@link computeRegistryArtifacts}; the bundlers read only the plugin dir.
  * @param plugins - Discovered plugins with name/source/envelope (the registry plugin infos already
  *   collected for {@link computeRegistryArtifacts}). Each `source` resolves the plugin dir.
- * @param _workspace - The validated workspace metadata. Unused by the bundlers today; accepted for
- *   parallelism with the registry compute signature and to future-proof host metadata injection.
  */
 export function computeRootArtifacts(
   repoRoot: string,
   plugins: readonly RegistryPluginInfo[],
-  _workspace: AipmWorkspace,
+  source = new BundleSource(),
+  allowEmpty = false,
 ): RootArtifacts {
   const files: RootArtifactFile[] = [];
-  const trackedPaths = new Set<string>();
   const findings: Finding[] = [];
 
   for (const host of SINGLE_ARTIFACT_HOSTS) {
@@ -736,28 +735,43 @@ export function computeRootArtifacts(
     // `source` is `./<rel>` POSIX from the repo root; resolve to the absolute plugin dir.
     const pluginDir = path.resolve(repoRoot, declarer.source);
 
-    let tempDir: string | undefined;
+    const tempDir = makeBuildTempDir(repoRoot, `aipm-root-${host}-`);
     try {
-      tempDir = bundleHostToTemp(host, pluginDir);
-      for (const rel of collectFilesRelative(tempDir)) {
+      const bundleDir = path.join(tempDir, 'bundle');
+      const output = new BundleOutput(bundleDir, true);
+      try {
+        if (host === 'gemini') {
+          bundleGeminiPlugin(pluginDir, bundleDir, source, output);
+        } else {
+          bundleKiroPlugin(pluginDir, bundleDir, source, output);
+        }
+      } catch (error) {
+        // An unbuilt plugin may have no resources for a host under consideration.
+        if (
+          !allowEmpty ||
+          !hasErrorCode(error, 'ENOENT') ||
+          (error as NodeJS.ErrnoException).path !== bundleDir
+        ) {
+          throw error;
+        }
+      }
+      for (const rel of collectFilesRelative(bundleDir, output)) {
         // Tracked set is POSIX-separated (stable across platforms; the freshness oracle and
         // sidecar compare against this exact form).
         const relPosix = rel.split(path.sep).join('/');
-        trackedPaths.add(relPosix);
         files.push({
           relPath: relPosix,
           owner: host,
-          content: fs.readFileSync(path.join(tempDir, rel)),
+          plugin: declarer.name,
+          content: fs.readFileSync(output.pathFor(path.join(bundleDir, rel))),
         });
       }
     } finally {
-      if (tempDir !== undefined && fs.existsSync(tempDir)) {
-        fs.rmSync(tempDir, { recursive: true });
-      }
+      fs.rmSync(tempDir, { recursive: true, force: true });
     }
   }
 
-  return { files, trackedPaths: [...trackedPaths].sort(), findings };
+  return { files, findings };
 }
 
 /**
@@ -777,30 +791,72 @@ function rootCollisionFinding(owner: TargetId, relPath: string): Finding {
   };
 }
 
-/**
- * Detect repo-root collisions for the freshly computed {@link RootArtifacts}, given the PRIOR
- * tracked set. A file collides when it exists on disk AND its repo-root-relative path is NOT in the
- * prior tracked set — i.e. it is not something the toolkit previously created, so it belongs to the
- * host/author and must not be clobbered (safety guard 3). A clean repo (no pre-existing root files)
- * never collides. Collision is evaluated PER OWNER: if any of an owner's files collide, that owner
- * is suppressed entirely (no partial writes) and a single finding names the first offending path.
- *
- * Returns the collision findings plus the set of owners that collided (so the caller can skip
- * writing/tracking their files). Pure — no I/O beyond `existsSync`.
- */
-export function detectRootCollisions(
+interface PlannedRootFile extends RootArtifactFile {
+  locations: OutputPath[];
+  trackedPaths: string[];
+}
+
+/** Plan one write per filesystem destination, preserving every eligible contributor. */
+export function planRootArtifacts(
   repoRoot: string,
   artifacts: RootArtifacts,
+  registryFiles: readonly RootArtifactFile[],
   priorTracked: readonly string[],
-): { findings: Finding[]; collidedOwners: Set<TargetId> } {
-  const priorSet = new Set(priorTracked);
-  const findings: Finding[] = [];
+  paths = new OutputPathResolver(),
+): {
+  files: PlannedRootFile[];
+  findings: Finding[];
+  conflicts: Finding[];
+  records: RootArtifactFile[];
+} {
+  const priorEntries = new Set(
+    priorTracked.map((rel) => paths.locate(path.join(repoRoot, rel), false).entry.identity),
+  );
+  const findings = [...artifacts.findings];
+  const conflicts: Finding[] = [];
+  const groups = new Map<string, { file: RootArtifactFile; location: OutputPath }[]>();
   const collidedOwners = new Set<TargetId>();
+  const physicalFiles = new Map<string, RootArtifactFile>();
+  const conflictingFiles = new Set<RootArtifactFile>();
 
-  for (const file of artifacts.files) {
-    if (collidedOwners.has(file.owner)) continue; // already flagged this owner's first collision
-    const abs = path.join(repoRoot, ...file.relPath.split('/'));
-    if (fs.existsSync(abs) && !priorSet.has(file.relPath)) {
+  const compare = (
+    names: Map<string, RootArtifactFile>,
+    key: string,
+    file: RootArtifactFile,
+  ): void => {
+    const first = names.get(key);
+    if (first === undefined) {
+      names.set(key, file);
+    } else if (!first.content.equals(file.content) && !conflictingFiles.has(file)) {
+      conflictingFiles.add(first);
+      conflictingFiles.add(file);
+      conflicts.push({
+        severity: 'hard',
+        code: 'root-artifact-collision',
+        message: `Cannot emit '${first.relPath}': ${rootArtifactSource(first)} and ${rootArtifactSource(file)} produce different bytes.`,
+      });
+    }
+  };
+
+  for (const file of [...artifacts.files, ...registryFiles]) {
+    const location = paths.locate(path.join(repoRoot, file.relPath));
+    const key = location.destination.identity;
+    const group = groups.get(key) ?? [];
+    compare(physicalFiles, key, file);
+    group.push({ file, location });
+    groups.set(key, group);
+  }
+
+  for (const group of groups.values()) {
+    // Alternate spellings and paths through links share ownership when they address a tracked entry.
+    const tracked = group.some(
+      ({ location }) =>
+        priorEntries.has(location.destination.identity) ||
+        priorEntries.has(location.entry.identity),
+    );
+    if (tracked) continue;
+    for (const { file, location } of group) {
+      if (location.entry.stat === undefined || collidedOwners.has(file.owner)) continue;
       findings.push(rootCollisionFinding(file.owner, file.relPath));
       collidedOwners.add(file.owner);
     }
@@ -812,8 +868,14 @@ export function detectRootCollisions(
   for (const file of artifacts.files) {
     if (collidedOwners.has(file.owner)) continue;
     const shadow = ROOT_SHADOWED_BY[file.relPath];
-    if (shadow === undefined || emitted.has(shadow) || priorSet.has(shadow)) continue;
-    if (fs.existsSync(path.join(repoRoot, ...shadow.split('/')))) {
+    if (shadow === undefined || emitted.has(shadow)) continue;
+    const shadowEntry = paths.locate(path.join(repoRoot, shadow));
+    if (
+      priorEntries.has(shadowEntry.entry.identity) ||
+      priorEntries.has(shadowEntry.destination.identity)
+    )
+      continue;
+    if (shadowEntry.destination.stat !== undefined) {
       findings.push({
         severity: 'hard',
         code: 'root-artifact-collision',
@@ -826,7 +888,23 @@ export function detectRootCollisions(
     }
   }
 
-  return { findings, collidedOwners };
+  const files: PlannedRootFile[] = [];
+  for (const group of groups.values()) {
+    if (group.some(({ file }) => conflictingFiles.has(file))) continue;
+    const eligible = group.filter(({ file }) => !collidedOwners.has(file.owner));
+    const writer = eligible[0];
+    if (writer === undefined) continue;
+    const { file } = writer;
+    files.push({
+      ...file,
+      locations: eligible.map(({ location }) => location),
+      trackedPaths: eligible.map(({ file: contribution }) => contribution.relPath),
+    });
+  }
+  const records = [...artifacts.files, ...registryFiles].filter(
+    (file) => !collidedOwners.has(file.owner) && !conflictingFiles.has(file),
+  );
+  return { files, findings, conflicts, records };
 }
 
 /**
@@ -842,11 +920,7 @@ const ROOT_SHADOWED_BY: Readonly<Record<string, string>> = { 'POWER.md': 'plugin
  * 2-space JSON + trailing newline, byte-stable so the freshness compare is exact.
  */
 export function serializeRootManifest(trackedPaths: readonly string[]): string {
-  // Canonicalize (dedupe + sort) so the bytes are identical regardless of caller. The freshness
-  // oracle in validate.ts collects one entry per emitting host, so a path shared by both the gemini
-  // and kiro bundles (e.g. `skills/<name>/SKILL.md`) appears twice; build passes a deduped set.
-  // Without deduping here, those two callers would serialize differently and the sidecar would read
-  // as perpetually stale (a false `freshness` finding).
+  // Keep the manifest byte-stable across callers.
   return `${JSON.stringify({ version: 1, paths: [...new Set(trackedPaths)].sort() }, null, 2)}\n`;
 }
 
@@ -856,9 +930,8 @@ export function serializeRootManifest(trackedPaths: readonly string[]): string {
  * treated as "nothing tracked yet" (a clean first build), and the collision guard then protects any
  * pre-existing root files. POSIX-separated paths are returned as-is.
  */
-export function readRootManifestPaths(repoRoot: string): string[] {
+export function readRootManifestPaths(repoRoot: string, checkAccess = false): string[] {
   const manifestPath = rootManifestPath(repoRoot);
-  if (!fs.existsSync(manifestPath)) return [];
   try {
     const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as unknown;
     if (
@@ -870,19 +943,20 @@ export function readRootManifestPaths(repoRoot: string): string[] {
       const { paths } = parsed as { paths: unknown[] };
       return paths.filter((p): p is string => typeof p === 'string');
     }
-  } catch {
-    // Corrupt sidecar → treat as nothing tracked; the collision guard protects existing files.
+  } catch (error) {
+    if (checkAccess && hasErrorCode(error, 'EACCES', 'EPERM')) throw error;
+    // A missing or corrupt sidecar leaves the collision guard in charge of existing files.
   }
   return [];
 }
 
 /** Collect every file path under `dir`, relative to `dir`. Returns `[]` if `dir` is absent. */
-export function collectFilesRelative(dir: string): string[] {
-  if (!fs.existsSync(dir)) return [];
+export function collectFilesRelative(dir: string, output = new BundleOutput(dir)): string[] {
+  if (!fs.existsSync(output.pathFor(dir))) return [];
   const out: string[] = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) {
-      for (const sub of collectFilesRelative(path.join(dir, entry.name))) {
+  for (const entry of output.entries(dir)) {
+    if (entry.directory) {
+      for (const sub of collectFilesRelative(path.join(dir, entry.name), output)) {
         out.push(path.join(entry.name, sub));
       }
     } else {
@@ -937,31 +1011,32 @@ function assertHookArtifactsInsidePlugin(
   }
 }
 
-/**
- * Write `content` to `absPath` by way of a new temporary sibling and a rename, so a failed or
- * short write never leaves a partial file at `absPath`. Used for the ownership marker the next
- * build trusts: a truncated marker would make the build refuse its own output. An unchanged file
- * is left alone, and a replaced one keeps its permission bits.
- */
-function writeFileReplacing(absPath: string, content: string): void {
+/** Publish the ownership marker before the hook body. */
+function writeHookMarker(absPath: string, content: string, repoRoot: string): void {
   const existing = fs.statSync(absPath, { throwIfNoEntry: false });
-  if (existing !== undefined && fs.readFileSync(absPath, 'utf-8') === content) return;
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  const temp = `${absPath}.${String(process.pid)}.${randomUUID()}.tmp`;
-  // `wx` creates the temporary file or fails, so cleanup only ever removes a file this call made.
-  // Writing through that descriptor works even when the mode is read-only. A new file gets the
-  // usual umask-filtered mode; a replaced one gets the old file's exact mode.
-  const fd = fs.openSync(temp, 'wx', existing?.mode ?? 0o666);
-  try {
+  if (existing === undefined) {
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    const fd = fs.openSync(absPath, 'wx');
     try {
       fs.writeFileSync(fd, content, 'utf-8');
-      if (existing !== undefined) fs.fchmodSync(fd, existing.mode);
-    } finally {
+    } catch (error) {
       fs.closeSync(fd);
+      fs.unlinkSync(absPath);
+      throw error;
     }
-    fs.renameSync(temp, absPath);
+    fs.closeSync(fd);
+    return;
+  }
+
+  // Keep the previous marker usable if the replacement cannot be written.
+  const staging = createOutputStage(repoRoot);
+  try {
+    const file = path.join(staging, 'marker');
+    fs.writeFileSync(file, content, { flag: 'wx', mode: existing.mode });
+    fs.chmodSync(file, existing.mode);
+    fs.renameSync(file, absPath);
   } finally {
-    fs.rmSync(temp, { force: true });
+    fs.rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -1010,41 +1085,447 @@ function assertClaudeHooksFileOwned(
   );
 }
 
-/**
- * Build a single plugin: load envelope, emit in-plugin hook JSONs and dist bundles, and return
- * the `BuildResult` (without running validation — the caller orchestrates §5.4 validation once).
- */
-async function buildOnePlugin(
-  pluginDir: string,
-  distDir: string,
-  cache?: ConfigCache,
-): Promise<BuildResult> {
+interface Writer {
+  contributor: string;
+  locations: readonly OutputPath[];
+  plugin?: PlannedPlugin;
+}
+
+interface BundleWriter extends Writer {
+  kind: 'bundle';
+  reserved?: true;
+}
+
+interface FileWriter extends Writer {
+  kind: 'hook' | 'workspace';
+  content: Buffer;
+  emit: (path: string) => void;
+  unchanged?: true;
+  replacement?: true;
+}
+
+type PlannedWriter = BundleWriter | FileWriter;
+
+function differentOutput(first: FileWriter, second: FileWriter): boolean {
+  return !first.content.equals(second.content);
+}
+
+interface StagedBundle {
+  output: BundleOutput | undefined;
+  location: OutputPath;
+  contributor: string;
+}
+
+interface StagedHook {
+  content: string;
+  mode: number | undefined;
+}
+
+interface PlannedPlugin {
+  pluginDir: string;
+  bundles: DistBundle[];
+  hooks: PluginHookArtifact[];
+  targets: readonly TargetId[];
+  durationMs: number;
+}
+
+/** Recursive cleanup must never descend into a mounted filesystem. */
+function checkBundleMounts(file: Buffer, stat: fs.BigIntStats, device: bigint): void {
+  if (!stat.isDirectory()) return;
+  if (stat.dev !== device) {
+    throw new Error(
+      "Cannot remove bundle directory '" + file.toString() + "' on a mounted filesystem.",
+    );
+  }
+  const prefix = Buffer.concat([file, Buffer.from(path.sep)]);
+  for (const name of fs.readdirSync(file, { encoding: 'buffer' })) {
+    const child = Buffer.concat([prefix, name]);
+    checkBundleMounts(child, fs.lstatSync(child, { bigint: true }), device);
+  }
+}
+
+function assertOutsidePluginSources(
+  writer: PlannedWriter,
+  { path: outputPath, entry, destination }: OutputPath,
+  sources: readonly PluginSourcePath[],
+): void {
+  const overlap = sourceOverlap(
+    sources,
+    writer.kind === 'bundle' ? [entry] : [entry, destination],
+    writer.kind === 'hook'
+      ? sources.find(({ dir }) => dir === writer.plugin?.pluginDir)?.destination
+      : undefined,
+  );
+  if (overlap === undefined) return;
+  const { source, step } = overlap;
+  const kind =
+    writer.kind === 'bundle'
+      ? 'Bundle'
+      : writer.kind === 'hook'
+        ? 'Hook output'
+        : 'Workspace output';
+  if (step === undefined) {
+    throw new Error(
+      `${kind} destination '${outputPath}' overlaps plugin source directory '${source.dir}' (${writer.contributor}).`,
+    );
+  }
+  const component = step.stat?.isSymbolicLink() ? 'symlink' : 'directory';
+  throw new Error(
+    `${writer.kind === 'bundle' ? 'Bundle cleanup' : kind} at '${entry.path}' (${writer.contributor}) overlaps ${component} '${step.path}' used by plugin source '${source.dir}'.`,
+  );
+}
+
+/** Check all repository writes together, then select the directory entries to unlink. */
+function planOutputCleanup(
+  writers: readonly PlannedWriter[],
+  orphans: readonly string[],
+  sources: readonly PluginSourcePath[],
+  bundleInputs: readonly OutputPath[],
+  paths: OutputPathResolver,
+  staged: StagedDirectories,
+  sharedMembers = new Map<FileWriter, Set<string>>(),
+): string[] {
+  const linkedInputs = bundleInputs.filter(({ links }) => links.length > 0);
+  const survivesBundleCleanup = (input: PathEntry, spelling: string): boolean => {
+    if (input.stat === undefined || input.stat.isSymbolicLink()) return false;
+    const { entry, blockedBy } = paths.locate(input.path, false, staged);
+    const replacement = entry.staged;
+    if (blockedBy !== undefined || replacement == null) return false;
+    if (input.stat.isDirectory()) return replacement.directory !== undefined;
+    return (
+      replacement.directory === undefined &&
+      fs.readFileSync(spelling).equals(fs.readFileSync(replacement.source))
+    );
+  };
+  const removedInput = (entry: PathEntry, replacingBundle = false): OutputPath | undefined =>
+    linkedInputs.find(({ path, destination, links, ascendedDirectories }) =>
+      [destination, ...links, ...ascendedDirectories].some(
+        (input) =>
+          input.staged === undefined &&
+          !input.virtualDirectory &&
+          containsPath(entry, input) &&
+          !(replacingBundle && survivesBundleCleanup(input, path)),
+      ),
+    );
+  const filePaths = new Map<string, { entry: PathEntry; writer: FileWriter }>();
+  const destinations = new Map<string, FileWriter>();
+  const inPlaceWrites = new Map<string, FileWriter>();
+  const usedEntries = new Map<PathEntry, Set<PlannedWriter>>();
+  const errors = new Set<string>();
+  const trees: { entry: PathEntry; writer: BundleWriter }[] = [];
+  const conflict = (first: PlannedWriter, second: PlannedWriter, at: string): void => {
+    errors.add(
+      `Build output collision at '${at}': ${first.contributor} and ${second.contributor}.`,
+    );
+  };
+  const check = (operation: () => void): void => {
+    try {
+      operation();
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      errors.add(error.message);
+    }
+  };
+
+  for (const writer of writers) {
+    const start = performance.now();
+    for (const location of writer.locations) {
+      const {
+        path: outputPath,
+        entry,
+        destination,
+        links,
+        ascendedDirectories,
+        blockedBy,
+      } = location;
+      if (writer.kind === 'bundle' ? !writer.reserved : !writer.unchanged) {
+        check(() => {
+          assertOutsidePluginSources(writer, location, sources);
+        });
+      }
+
+      const usedLinks =
+        writer.kind === 'bundle' && !writer.reserved
+          ? paths.locate(location.path, false)
+          : { links, ascendedDirectories };
+      for (const step of [...usedLinks.links, ...usedLinks.ascendedDirectories]) {
+        const users = usedEntries.get(step) ?? new Set<PlannedWriter>();
+        users.add(writer);
+        usedEntries.set(step, users);
+      }
+      if (writer.kind === 'bundle') {
+        if (writer.reserved) {
+          trees.push({ entry, writer });
+          if (destination.identity !== entry.identity) {
+            trees.push({ entry: destination, writer });
+          }
+          continue;
+        }
+        if (entry.stat?.isDirectory()) {
+          const stat = entry.stat;
+          inventoryAccess(outputPath, () => {
+            const device = fs.statSync(path.dirname(outputPath), { bigint: true }).dev;
+            checkBundleMounts(Buffer.from(outputPath), stat, device);
+          });
+        }
+        const input = removedInput(entry, true);
+        if (input !== undefined) {
+          errors.add(
+            `Bundle cleanup at '${entry.path}' would remove an entry used by bundle input '${input.path}'.`,
+          );
+        }
+        for (const tree of trees) {
+          if (pathsOverlap(tree.entry, entry)) conflict(tree.writer, writer, entry.path);
+        }
+        trees.push({ entry, writer });
+      } else {
+        const stat = destination.stat;
+        if (writer.kind === 'workspace' && !writer.unchanged) {
+          const content = writer.content;
+          check(() => {
+            for (const input of bundleInputs) {
+              const read = input.destination;
+              if (!read.stat?.isFile() || read.staged != null) continue;
+              const sameFile =
+                read.identity === destination.identity ||
+                (read.stat.dev === stat?.dev && read.stat.ino === stat.ino);
+              if (sameFile && !fs.readFileSync(input.path).equals(content)) {
+                errors.add(
+                  `${writer.contributor} at '${outputPath}' would change bundle input '${input.path}'.`,
+                );
+              }
+            }
+          });
+        }
+        if (stat?.isFile() && stat.nlink > 1n && writer.replacement === undefined) {
+          const inode = `${String(stat.dev)}:${String(stat.ino)}`;
+          const previous = inPlaceWrites.get(inode);
+          if (previous !== undefined && differentOutput(previous, writer)) {
+            conflict(previous, writer, destination.path);
+          }
+          if (previous === undefined) inPlaceWrites.set(inode, writer);
+        }
+        const key = destination.identity;
+        const previous = destinations.get(key);
+        if (previous !== undefined && previous !== writer) {
+          if (differentOutput(previous, writer)) conflict(previous, writer, destination.path);
+        }
+        if (previous === undefined) destinations.set(key, writer);
+        for (const file of [entry, destination]) {
+          filePaths.set(file.identity, { entry: file, writer });
+        }
+      }
+
+      if (blockedBy !== undefined) {
+        errors.add(
+          `Cannot emit ${writer.contributor} at '${outputPath}': '${blockedBy}' is not a directory.`,
+        );
+      }
+      if (
+        (writer.kind !== 'bundle' &&
+          !sharedMembers.get(writer)?.has(destination.identity) &&
+          ((destination.stat !== undefined && !destination.stat.isFile()) ||
+            (entry.stat?.isSymbolicLink() &&
+              destination.stat === undefined &&
+              !fs.existsSync(path.dirname(destination.path))))) ||
+        (writer.kind === 'bundle' && entry.stat?.isSymbolicLink() && destination.stat === undefined)
+      ) {
+        errors.add(
+          `Cannot emit ${writer.contributor} at '${outputPath}': incompatible existing entry.`,
+        );
+      }
+    }
+    if (writer.plugin !== undefined) writer.plugin.durationMs += performance.now() - start;
+  }
+
+  for (const { entry, writer } of filePaths.values()) {
+    const start = performance.now();
+    for (const parent of entry.ancestors) {
+      const ancestor = filePaths.get(parent);
+      if (ancestor !== undefined) conflict(ancestor.writer, writer, ancestor.entry.path);
+    }
+    for (const tree of trees) {
+      if (pathsOverlap(tree.entry, entry) && !sharedMembers.get(writer)?.has(entry.identity)) {
+        conflict(tree.writer, writer, entry.path);
+      }
+    }
+    if (writer.plugin !== undefined) writer.plugin.durationMs += performance.now() - start;
+  }
+  for (const tree of trees) {
+    const start = performance.now();
+    for (const [step, users] of usedEntries) {
+      if (!containsPath(tree.entry, step)) continue;
+      for (const writer of users) {
+        if (
+          writer !== tree.writer &&
+          !(writer.kind === 'bundle' && writer.reserved && tree.writer.reserved)
+        ) {
+          conflict(tree.writer, writer, step.path);
+        }
+      }
+    }
+    const plan = tree.writer.plugin;
+    if (plan !== undefined) plan.durationMs += performance.now() - start;
+  }
+
+  const cleanup = new Map<string, string>();
+  for (const orphan of orphans) {
+    check(() => {
+      const { entry, links, ascendedDirectories } = paths.locate(orphan, false);
+      if (
+        entry.stat === undefined ||
+        filePaths.has(entry.identity) ||
+        [...usedEntries.keys()].some((step) => step.identity === entry.identity) ||
+        trees.some(
+          (tree) =>
+            pathsOverlap(tree.entry, entry) ||
+            [...links, ...ascendedDirectories].some((step) => containsPath(tree.entry, step)),
+        )
+      ) {
+        return;
+      }
+      const overlap = sourceOverlap(sources, [entry]);
+      if (overlap !== undefined) {
+        throw new Error(
+          `Workspace cleanup at '${orphan}' overlaps plugin source '${overlap.source.dir}'.`,
+        );
+      }
+      const input = removedInput(entry);
+      if (input !== undefined) {
+        throw new Error(
+          `Workspace cleanup at '${orphan}' would remove an entry used by bundle input '${input.path}'.`,
+        );
+      }
+      if (entry.stat.isDirectory()) {
+        throw new Error(`Cannot unlink workspace output '${orphan}': it is a directory.`);
+      }
+      cleanup.set(entry.identity, entry.path);
+    });
+  }
+  if (errors.size > 0) throw new Error([...errors].join('\n'));
+  return [...cleanup.values()];
+}
+
+/** Install bundle members in an empty directory on the output filesystem. */
+function stageBundle(
+  output: BundleOutput,
+  destination: string,
+  location: OutputPath,
+  contributor: string,
+): void {
+  const contributors = new Map<bigint, string>();
+  const copy = (directory: string, parent: string): void => {
+    for (const member of output.entries(directory)) {
+      const logical = path.join(directory, member.name);
+      const source = output.pathFor(logical);
+      const into = path.join(parent, member.name);
+      const relative = path.relative(output.root, logical);
+      try {
+        if (member.directory) fs.mkdirSync(into);
+        else fs.copyFileSync(source, into, fs.constants.COPYFILE_EXCL);
+        contributors.set(fs.lstatSync(into, { bigint: true }).ino, relative);
+      } catch (error) {
+        if (!hasErrorCode(error, 'EEXIST')) throw error;
+        const existing = fs.lstatSync(into, { bigint: true });
+        const first = contributors.get(existing.ino);
+        if (first === undefined) throw error;
+        const conflict = () =>
+          new Error(
+            `Build output collision at '${path.join(location.path, first)}': ${contributor} contains '${first}' and '${relative}'.`,
+          );
+        if (member.directory !== existing.isDirectory()) throw conflict();
+        if (!member.directory) {
+          if (!fs.readFileSync(into).equals(fs.readFileSync(source))) throw conflict();
+          continue;
+        }
+      }
+      if (member.directory) copy(logical, into);
+    }
+  };
+  copy(output.root, destination);
+}
+
+/** Describe a bundle using its staged directory entries and native lookups. */
+function installedBundle(source: string, name: string): StagedBundleEntry {
+  if (!fs.lstatSync(source).isDirectory()) return { source, name };
+  return {
+    source,
+    name,
+    directory: {
+      names: () => fs.readdirSync(source),
+      lookup: (child) => {
+        const file = path.join(source, child);
+        return fs.lstatSync(file, { throwIfNoEntry: false }) === undefined
+          ? undefined
+          : installedBundle(file, child);
+      },
+    },
+  };
+}
+
+function copyBundle(
+  output: BundleOutput,
+  destination: string,
+  contributor: string,
+  guard: SourceIdentityGuard,
+): void {
+  const collision = (file: string): never => {
+    throw Object.assign(new Error(`Build output collision at '${file}': ${contributor}.`), {
+      code: 'EEXIST',
+    });
+  };
+  const copy = (directory: string, destination: string): void => {
+    const existing = fs.lstatSync(destination, { throwIfNoEntry: false });
+    if (existing !== undefined && !existing.isDirectory()) collision(destination);
+    if (existing === undefined) {
+      guard.checkCreateParent(path.dirname(destination));
+      fs.mkdirSync(destination, { recursive: true });
+    }
+    for (const member of output.entries(directory)) {
+      const stagedPath = path.join(directory, member.name);
+      const file = path.join(destination, member.name);
+      if (member.directory) {
+        copy(stagedPath, file);
+        continue;
+      }
+      const source = output.pathFor(stagedPath);
+      const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (entry === undefined) {
+        guard.checkCreateParent(path.dirname(file));
+        fs.copyFileSync(source, file, fs.constants.COPYFILE_EXCL);
+      } else if (!entry.isFile() || !fs.readFileSync(file).equals(fs.readFileSync(source))) {
+        collision(file);
+      }
+    }
+  };
+
+  if (fs.existsSync(output.root)) copy(output.root, destination);
+}
+
+function emitBundle(
+  { output, location, contributor }: StagedBundle,
+  guard: SourceIdentityGuard,
+): void {
+  if (fs.lstatSync(location.path, { throwIfNoEntry: false }) !== undefined) {
+    if (location.entry.stat === undefined) {
+      throw new Error(`Build output collision at '${location.path}': ${contributor}.`);
+    }
+    guard.checkTree(location.path);
+    fs.rmSync(location.path, { recursive: true });
+  }
+  if (output !== undefined) copyBundle(output, location.path, contributor, guard);
+}
+
+/** Record the installed hook artifacts and bundles in build order. */
+function buildOnePlugin(
+  { pluginDir, bundles, hooks, durationMs }: PlannedPlugin,
+  stagedBundles: ReadonlyMap<DistBundle, StagedBundle>,
+): BuildResult {
   const start = performance.now();
   const pluginName = path.basename(pluginDir);
-
-  const config = await loadPluginConfig(pluginDir, cache);
-  const envelope = config.targets;
-
   const artifacts: GeneratedFile[] = [];
 
-  // ── In-plugin-dir generated hook JSONs (sentinel-carrying) ────────────────
-  const hookArtifacts = computePluginHookArtifacts(pluginDir, envelope);
-  assertHookArtifactsInsidePlugin(pluginDir, hookArtifacts);
-  assertClaudeHooksFileOwned(pluginDir, hookArtifacts);
-  for (const hookArtifact of hookArtifacts) {
-    if (
-      hookArtifact.absPath === sidecarPath(path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME))
-    ) {
-      writeFileReplacing(hookArtifact.absPath, hookArtifact.expectedContent);
-    } else {
-      writeFileEnsuringDir(hookArtifact.absPath, hookArtifact.expectedContent);
-    }
-    if (hookArtifact.executable) {
-      // writeFileSync's mode argument only applies at file creation, so an existing file (e.g. a
-      // stale non-executable copy from before this artifact carried `executable: true`) would
-      // otherwise keep its old permission bits — chmod unconditionally instead.
-      fs.chmodSync(hookArtifact.absPath, 0o755);
-    }
+  for (const hookArtifact of hooks) {
     artifacts.push({
       path: hookArtifact.absPath,
       source: `${pluginName}/${hookArtifact.source}`,
@@ -1053,8 +1534,9 @@ async function buildOnePlugin(
   }
 
   // ── dist/** bundle trees (sentinel-less, byte-parity with oracle) ──────────
-  for (const bundle of computeDistBundles(pluginDir, distDir, envelope)) {
-    bundle.regenerate(bundle.destDir);
+  for (const bundle of bundles) {
+    const staged = stagedBundles.get(bundle);
+    if (staged === undefined) continue;
     for (const rel of collectFilesRelative(bundle.destDir)) {
       artifacts.push({
         path: path.join(bundle.destDir, rel),
@@ -1071,7 +1553,7 @@ async function buildOnePlugin(
     plugin: pluginName,
     pluginDir,
     artifacts,
-    durationMs: performance.now() - start,
+    durationMs: durationMs + (performance.now() - start),
   };
 }
 
@@ -1079,56 +1561,879 @@ async function buildOnePlugin(
 // Generator-version downgrade guard (§4.3.1)
 // ---------------------------------------------------------------------------
 
-/**
- * Scan the EXISTING (committed) sentinel-carrying hook artifacts under each plugin for their
- * stamped generator version (§4.3.1), returning one {@link StampedArtifact} per artifact that
- * carries a readable version stamp. Artifacts that are absent, unstamped (produced before version
- * stamping), or whose stamp is unreadable are simply omitted — they impose no downgrade constraint.
- *
- * Reuses {@link computePluginHookArtifacts} to enumerate exactly the files the build owns, so the
- * guard inspects the same artifact set the build would overwrite (never author-authored files).
- * The enumeration's stamped `expectedContent` is irrelevant here — only the on-disk bytes are read.
- */
-async function collectStampedArtifacts(
+/** Read stamps from the existing hook files this build is about to replace. */
+function collectStampedArtifacts(
   repoRoot: string,
-  pluginDirs: readonly string[],
-  cache: ConfigCache,
-): Promise<StampedArtifact[]> {
+  pluginDir: string,
+  artifacts: readonly PluginHookArtifact[],
+): StampedArtifact[] {
   const stamped: StampedArtifact[] = [];
-  for (const pluginDir of pluginDirs) {
-    const config = await loadPluginConfig(pluginDir, cache);
-    let artifacts: PluginHookArtifact[];
-    try {
-      artifacts = computePluginHookArtifacts(pluginDir, config.targets);
-    } catch {
-      // A malformed hooks source can't be enumerated; the build itself will surface the error.
-      continue;
+  for (const artifact of artifacts) {
+    if (!fs.existsSync(artifact.absPath)) continue;
+    const onDisk = fs.readFileSync(artifact.absPath, 'utf-8');
+    const version = readSentinelVersion(onDisk, artifact.sentinelMode);
+    if (version !== undefined) {
+      stamped.push({ path: path.relative(repoRoot, artifact.absPath), version });
     }
-    for (const artifact of artifacts) {
-      if (!fs.existsSync(artifact.absPath)) continue;
-      const onDisk = fs.readFileSync(artifact.absPath, 'utf-8');
-      const version = readSentinelVersion(onDisk, artifact.sentinelMode);
-      if (version === undefined) continue;
-      stamped.push({
-        path: path.relative(repoRoot, artifact.absPath),
-        version,
-      });
-    }
-    // Earlier toolkit versions stamped the in-plugin Gemini `hooks/hooks.json` inline
-    // (`_generated.version`). When this build replaces that file with Claude's hooks, a newer
-    // toolkit stamp there must still block an older generator. Another tool's marker is ignored.
-    const hooksJson = path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME);
-    if (artifacts.some((a) => a.absPath === hooksJson) && fs.existsSync(hooksJson)) {
-      const onDisk = fs.readFileSync(hooksJson, 'utf-8');
-      const version = isToolkitSentinelFor(onDisk, 'json-field', CLAUDE_HOOKS_SOURCES)
-        ? readSentinelVersion(onDisk, 'json-field')
-        : undefined;
-      if (version !== undefined) {
-        stamped.push({ path: path.relative(repoRoot, hooksJson), version });
-      }
+  }
+  // The old in-plugin Gemini hooks file carried an inline stamp.
+  const hooksJson = path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME);
+  if (artifacts.some((a) => a.absPath === hooksJson) && fs.existsSync(hooksJson)) {
+    const onDisk = fs.readFileSync(hooksJson, 'utf-8');
+    const version = isToolkitSentinelFor(onDisk, 'json-field', CLAUDE_HOOKS_SOURCES)
+      ? readSentinelVersion(onDisk, 'json-field')
+      : undefined;
+    if (version !== undefined) {
+      stamped.push({ path: path.relative(repoRoot, hooksJson), version });
     }
   }
   return stamped;
+}
+
+interface WorkspaceOutput {
+  files: FileWriter[];
+  manifest: FileWriter | undefined;
+  orphans: string[];
+  findings: Finding[];
+  conflicts: Finding[];
+  artifacts: GeneratedFile[];
+}
+
+/** Plan workspace output using the installed plugin artifacts and loaded workspace config. */
+function planWorkspaceOutput(
+  repoRoot: string,
+  plugins: readonly RegistryPluginInfo[],
+  paths: OutputPathResolver,
+  workspace: AipmWorkspace,
+  priorTracked: readonly string[],
+  rootArtifacts: RootArtifacts = computeRootArtifacts(repoRoot, plugins),
+): WorkspaceOutput {
+  const registryFiles = computeRegistryArtifacts(repoRoot, plugins, workspace).map((registry) => ({
+    owner: registry.target,
+    relPath: path.relative(repoRoot, registry.absPath).split(path.sep).join('/'),
+    content: Buffer.from(registry.expectedContent),
+  }));
+  const root = planRootArtifacts(
+    repoRoot,
+    rootArtifacts,
+    registryFiles.filter(({ owner }) => isRootRegistryTarget(owner)),
+    priorTracked,
+    paths,
+  );
+  const files: FileWriter[] = [];
+  const artifacts: GeneratedFile[] = [];
+  const add = (
+    file: RootArtifactFile,
+    contributor: string,
+    target: GeneratedFileTarget,
+    locations: OutputPath[],
+  ): void => {
+    files.push(workspaceWriter(contributor, locations, file.content));
+    artifacts.push({ path: path.join(repoRoot, file.relPath), target });
+  };
+  for (const file of registryFiles) {
+    if (isRootRegistryTarget(file.owner)) continue;
+    add(file, 'the ' + file.owner + ' registry', file.owner, [
+      paths.locate(path.join(repoRoot, file.relPath)),
+    ]);
+  }
+  for (const file of root.files) {
+    files.push(workspaceWriter(rootArtifactSource(file), file.locations, file.content));
+  }
+  for (const { relPath, owner } of root.records) {
+    artifacts.push({ path: path.join(repoRoot, relPath), target: owner });
+  }
+  const manifestPath = rootManifestPath(repoRoot);
+  const manifest =
+    root.files.length > 0 || fs.existsSync(manifestPath)
+      ? workspaceWriter(
+          'the generated-root manifest',
+          [paths.locate(manifestPath)],
+          Buffer.from(
+            serializeRootManifest(root.files.flatMap(({ trackedPaths }) => trackedPaths)),
+          ),
+        )
+      : undefined;
+  if (root.files.length > 0) artifacts.push({ path: manifestPath, target: 'shared' });
+  return {
+    files,
+    manifest,
+    artifacts,
+    findings: root.findings,
+    conflicts: root.conflicts,
+    orphans: [
+      ...priorTracked.map((rel) => path.join(repoRoot, rel)),
+      ...managedVendorRegistryPaths(repoRoot),
+    ],
+  };
+}
+
+function workspaceWriter(
+  contributor: string,
+  locations: OutputPath[],
+  content: Buffer,
+): FileWriter {
+  return {
+    kind: 'workspace',
+    contributor,
+    locations,
+    content,
+    emit: (file) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const flag = fs.existsSync(file) ? 'w' : 'wx';
+      fs.writeFileSync(file, content, { flag });
+    },
+  };
+}
+
+function assertBuildValidation(findings: Finding[]): void {
+  const hard = findings.filter(({ severity }) => severity === 'hard');
+  if (hard.length === 0) return;
+  const summary = hard
+    .map((f) => '  [' + (f.plugin ?? '?') + '] ' + f.code + ': ' + f.message)
+    .join('\n');
+  throw Object.assign(
+    new Error('Build produced ' + String(hard.length) + ' hard validation finding(s):\n' + summary),
+    { code: 'AIPM_BUILD_VALIDATION', findings },
+  );
+}
+
+function workspacePathOverlapsBundle(location: OutputPath, bundle: PathEntry): boolean {
+  return (
+    [location.entry, location.destination].some((entry) => pathsOverlap(bundle, entry)) ||
+    [...location.links, ...location.ascendedDirectories].some((step) => containsPath(bundle, step))
+  );
+}
+
+/**
+ * A workspace artifact can reach a bundle through a symlink or a relocated dist directory.
+ * Check the managed output directories before replacing bundles. Unrelated bundles are
+ * installed before evaluating workspace config, which can read their files.
+ */
+function bundlesReachedFromWorkspace(
+  repoRoot: string,
+  paths: OutputPathResolver,
+  bundles: readonly OutputPath[],
+  nativeFiles: readonly RootArtifactFile[] | undefined,
+  projectNativeFiles: () => readonly RootArtifactFile[],
+): { native: Set<string>; registries: Set<string> } {
+  const native = new Set<string>();
+  const registries = new Set<string>();
+  const visit = (
+    file: string,
+    overlaps: Set<string>,
+    directory: boolean,
+    ancestors: readonly string[] = [],
+  ): void => {
+    let location: OutputPath;
+    try {
+      location = inventoryAccess(file, () => paths.locate(file));
+    } catch (error) {
+      if (
+        error instanceof SymlinkLoopError ||
+        hasErrorCode(error, 'ENOENT', 'ENOTDIR', 'ELOOP', 'ENAMETOOLONG')
+      )
+        return;
+      throw error;
+    }
+    const { destination } = location;
+    for (const bundle of bundles) {
+      if (workspacePathOverlapsBundle(location, bundle.entry)) overlaps.add(bundle.path);
+    }
+    if (!directory || !destination.stat?.isDirectory() || ancestors.includes(destination.identity))
+      return;
+    // A link inside this directory can reach a different bundle.
+    const names = inventoryAccess(file, () => fs.readdirSync(file));
+    for (const name of names)
+      visit(path.join(file, name), overlaps, true, [...ancestors, destination.identity]);
+  };
+  for (const file of [...managedRegistryPaths(repoRoot), rootManifestPath(repoRoot)]) {
+    visit(file, registries, false);
+  }
+  const visitFiles = (files: readonly RootArtifactFile[]): void => {
+    for (const { relPath } of files) visit(path.join(repoRoot, relPath), native, false);
+  };
+  if (nativeFiles !== undefined) {
+    visitFiles(nativeFiles);
+  } else if (bundles.length > 0) {
+    // An unbuilt plugin envelope may read installed output. Resolve possible native files only
+    // when the workspace paths could affect a bundle, keeping the envelope load after emission.
+    let inaccessible: Error | undefined;
+    try {
+      for (const file of [
+        'GEMINI.md',
+        'gemini-extension.json',
+        'POWER.md',
+        'mcp.json',
+        'hooks/hooks.json',
+      ]) {
+        visit(path.join(repoRoot, file), native, false);
+      }
+      for (const dir of ['agents', 'commands', 'skills', 'steering', '.kiro/agents']) {
+        visit(path.join(repoRoot, dir), native, true);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !hasErrorCode(error.cause, 'EACCES', 'EPERM')) throw error;
+      inaccessible = error;
+    }
+    if (native.size > 0 || inaccessible !== undefined) {
+      let possibleFiles: readonly RootArtifactFile[] | undefined;
+      try {
+        possibleFiles = projectNativeFiles();
+      } catch {
+        if (inaccessible !== undefined) throw inaccessible;
+      }
+      if (possibleFiles !== undefined) {
+        native.clear();
+        visitFiles(possibleFiles);
+      }
+    }
+  }
+  return { native, registries };
+}
+
+function matchesBundleMember(
+  content: Buffer,
+  location: OutputPath,
+  paths: OutputPathResolver,
+  staged: StagedDirectories,
+): boolean {
+  const { destination: member } = paths.locate(location.path, true, staged);
+  return (
+    member.stat?.isFile() === true &&
+    content.equals(fs.readFileSync(member.staged?.source ?? location.path))
+  );
+}
+
+function sharedBundleMembers(
+  files: readonly FileWriter[],
+  bundles: readonly PlannedWriter[],
+  paths: OutputPathResolver,
+  staged: StagedDirectories,
+): Map<FileWriter, Set<string>> {
+  const shared = new Map<FileWriter, Set<string>>();
+  for (const writer of files) {
+    for (const location of writer.locations) {
+      const tree = bundles.find(
+        (bundle) =>
+          bundle.kind === 'bundle' &&
+          bundle.locations.some(
+            ({ entry, destination }) =>
+              containsPath(entry, location.destination) ||
+              containsPath(destination, location.destination),
+          ),
+      );
+      if (tree === undefined) continue;
+      if (matchesBundleMember(writer.content, location, paths, staged)) {
+        const entries = shared.get(writer) ?? new Set<string>();
+        entries.add(location.destination.identity);
+        shared.set(writer, entries);
+      }
+    }
+  }
+  return shared;
+}
+
+function createOutputStage(parent: string): string {
+  const directory = path.join(parent, '.aipm-stage-' + randomUUID());
+  fs.mkdirSync(directory, { mode: 0o700 });
+  return directory;
+}
+
+/** Mirror pending destinations under their nearest existing directory. */
+class OutputStaging {
+  private readonly roots = new Map<string, string>();
+
+  constructor(
+    private readonly paths: OutputPathResolver,
+    private readonly guard?: SourceIdentityGuard,
+  ) {}
+
+  file(destination: PathEntry, claimDirectory?: (file: string) => void): string {
+    const parts = [path.basename(destination.path)];
+    let parent = this.paths.locate(path.dirname(destination.path)).destination;
+    while (parent.stat === undefined) {
+      parts.unshift(path.basename(parent.path));
+      parent = this.paths.locate(path.dirname(parent.path)).destination;
+    }
+    let root = this.roots.get(parent.identity);
+    if (root === undefined) {
+      this.guard?.checkCreateParent(parent.path);
+      root = createOutputStage(parent.path);
+      this.roots.set(parent.identity, root);
+    }
+    let directory = root;
+    for (const part of parts.slice(0, -1)) {
+      directory = path.join(directory, part);
+      if (claimDirectory !== undefined) claimDirectory(directory);
+      else fs.mkdirSync(directory, { recursive: true });
+    }
+    return path.join(directory, parts.at(-1) ?? '');
+  }
+
+  isStage(file: string): boolean {
+    if (!path.basename(file).startsWith('.aipm-stage-')) return false;
+    const parent = this.paths.locate(path.dirname(file)).destination;
+    return path.basename(this.roots.get(parent.identity) ?? '') === path.basename(file);
+  }
+
+  remove(): void {
+    for (const root of this.roots.values()) fs.rmSync(root, { recursive: true, force: true });
+    this.roots.clear();
+  }
+}
+
+/** Stage plugin outputs and check their ownership before emission. */
+async function buildWithPreflight(
+  targetPath: string,
+  discovery: Discovery,
+  inventory: ReturnType<typeof inventoryOutputPaths>,
+  configCache: ConfigCache,
+  makeStagingDirectory: () => string,
+  bundlesOnDisk: OutputStaging,
+  guard: SourceIdentityGuard,
+  opts: BuildOptions | undefined,
+): Promise<BuildResult[]> {
+  const { repoRoot, pluginDirs, distDir } = discovery;
+  const pluginBuilds: PlannedPlugin[] = [];
+  for (const pluginDir of pluginDirs) {
+    const start = performance.now();
+    const { targets } = await loadPluginConfig(pluginDir, configCache);
+    const bundles = computeDistBundles(pluginDir, distDir, targets);
+    pluginBuilds.push({
+      pluginDir,
+      hooks: [],
+      bundles,
+      targets,
+      durationMs:
+        performance.now() -
+        start +
+        (inventory.sources.find(({ dir }) => dir === pluginDir)?.durationMs ?? 0),
+    });
+  }
+  const paths = new OutputPathResolver();
+  protectTempInputs(
+    pluginBuilds.flatMap(({ bundles }) =>
+      bundles.map(({ destDir }) =>
+        inventoryAccess(destDir, () => paths.locate(destDir).destination),
+      ),
+    ),
+  );
+  const workspaceCandidate = hasWorkspaceConfig(repoRoot, false);
+  const manifestPath = rootManifestPath(repoRoot);
+  const priorTracked = workspaceCandidate
+    ? inventoryAccess(manifestPath, () => readRootManifestPaths(repoRoot, true))
+    : [];
+  for (const rel of priorTracked) {
+    const file = path.join(repoRoot, rel);
+    inventoryAccess(file, () => paths.locate(file, false));
+  }
+  const selective = path.resolve(targetPath) !== repoRoot;
+  const single = selective ? pluginBuilds[0] : undefined;
+  const { sources } = inventory;
+  const writers: PlannedWriter[] = [];
+
+  const files = new Map<PluginHookArtifact, FileWriter>();
+  const registerFile = (file: Parameters<typeof files.set>[0], writer: FileWriter): void => {
+    files.set(file, writer);
+    writers.push(writer);
+  };
+
+  const bundleInputs: OutputPath[] = [];
+  const stagedHooks = new Map<string, StagedHook>();
+  const staged = {
+    parents: new Map<string, Set<string>>(),
+    bundles: new Map<string, StagedBundleEntry | null>(),
+  };
+  const stageName = (absPath: string): void => {
+    let child = absPath;
+    while (child !== path.dirname(child)) {
+      const parent = paths.locate(path.dirname(child)).destination;
+      const names = staged.parents.get(parent.identity) ?? new Set<string>();
+      names.add(path.basename(child));
+      staged.parents.set(parent.identity, names);
+      if (parent.stat !== undefined) break;
+      child = parent.path;
+    }
+  };
+  const source = new BundleSource(
+    (src, optional) => {
+      let location: OutputPath;
+      try {
+        location = paths.locate(src, true, staged);
+      } catch (error) {
+        if (
+          optional &&
+          !fs.existsSync(src) &&
+          (error instanceof SymlinkLoopError ||
+            hasErrorCode(error, 'EACCES', 'EPERM', 'ENAMETOOLONG', 'ENOTDIR', 'ELOOP'))
+        )
+          return undefined;
+        throw error;
+      }
+      if (!optional) bundleInputs.push(location);
+      const { destination, blockedBy, entry } = location;
+      if (blockedBy !== undefined) {
+        if (optional) return undefined;
+        return { path: src };
+      }
+      const hook = stagedHooks.get(destination.identity);
+      return {
+        path:
+          destination.staged === null
+            ? path.join(makeStagingDirectory(), 'missing')
+            : (destination.staged?.source ?? src),
+        ...(entry.staged === null && staged.bundles.has(entry.identity) ? { removed: true } : {}),
+        ...(destination.virtualDirectory ? { directory: [] } : {}),
+        ...(destination.staged?.directory === undefined
+          ? {}
+          : {
+              directory: [...destination.staged.directory.names()],
+            }),
+        ...(hook === undefined ? {} : { hook }),
+      };
+    },
+    (dir) => {
+      const destination = paths.locate(dir, true, staged).destination;
+      return destination.staged === undefined
+        ? (staged.parents.get(destination.identity) ?? [])
+        : [];
+    },
+    (file) => bundlesOnDisk.isStage(file),
+  );
+
+  const bundleClaims = new Map<string, string>();
+  const stagedBundles = new Map<DistBundle, StagedBundle>();
+  const stamped: StampedArtifact[] = [];
+  const version = getGeneratorVersion();
+  for (const plan of pluginBuilds) {
+    const start = performance.now();
+    const { pluginDir, targets, bundles } = plan;
+    const plugin = path.basename(pluginDir);
+    const hooks = computePluginHookArtifacts(pluginDir, targets, version, source);
+    assertHookArtifactsInsidePlugin(pluginDir, hooks);
+    assertClaudeHooksFileOwned(pluginDir, hooks);
+    stamped.push(...collectStampedArtifacts(repoRoot, pluginDir, hooks));
+    plan.hooks = hooks;
+    for (const hook of hooks) {
+      const location = paths.locate(hook.absPath);
+      const { destination } = location;
+      stageName(destination.path);
+      stagedHooks.set(destination.identity, {
+        content: hook.expectedContent,
+        mode: hook.executable
+          ? 0o755
+          : destination.stat === undefined
+            ? undefined
+            : Number(destination.stat.mode),
+      });
+      const sidecar =
+        hook.absPath === sidecarPath(path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME));
+      const unchanged =
+        sidecar &&
+        destination.stat !== undefined &&
+        fs.readFileSync(destination.path, 'utf-8') === hook.expectedContent;
+      const replacement = sidecar && !unchanged;
+      registerFile(hook, {
+        kind: 'hook',
+        ...(unchanged ? { unchanged: true } : {}),
+        ...(replacement ? { replacement: true } : {}),
+        plugin: plan,
+        content: Buffer.from(hook.expectedContent),
+        emit: () => {
+          if (unchanged) return;
+          if (replacement) {
+            writeHookMarker(hook.absPath, hook.expectedContent, repoRoot);
+          } else {
+            writeFileEnsuringDir(hook.absPath, hook.expectedContent);
+          }
+          if (hook.executable) fs.chmodSync(hook.absPath, 0o755);
+        },
+        contributor: `${hook.target} hook output from plugin '${plugin}'`,
+        locations: [location],
+      });
+    }
+    for (const bundle of bundles) {
+      const location = paths.locate(bundle.destDir);
+      const contributor = `${bundle.target} bundle from plugin '${plugin}'`;
+      const writer: BundleWriter = {
+        kind: 'bundle',
+        plugin: plan,
+        contributor,
+        locations: [location],
+      };
+      assertOutsidePluginSources(writer, location, sources);
+      if (location.blockedBy !== undefined) {
+        throw new Error(
+          `Cannot emit ${contributor} at '${location.path}': '${location.blockedBy}' is not a directory.`,
+        );
+      }
+      writers.push(writer);
+      const into = path.join(makeStagingDirectory(), String(stagedBundles.size));
+      const preview = (source: string, name: string): StagedBundleEntry => ({
+        name,
+        source: output.pathFor(source),
+        ...(fs.lstatSync(output.pathFor(source)).isDirectory()
+          ? {
+              directory: {
+                names: () => output.entries(source).map(({ name }) => name),
+                lookup: (name: string) => {
+                  const child = path.join(source, name);
+                  return fs.existsSync(output.pathFor(child)) ? preview(child, name) : undefined;
+                },
+              },
+            }
+          : {}),
+      });
+      const name = path.basename(location.entry.path);
+      const output = new BundleOutput(into, true, () => {
+        if (staged.bundles.get(location.entry.identity) !== null) return;
+        staged.bundles.set(location.entry.identity, preview(into, name));
+        stageName(location.entry.path);
+      });
+      staged.bundles.set(location.entry.identity, null);
+      bundle.regenerate(output, source);
+      let installed: BundleOutput | undefined;
+      if (fs.existsSync(into)) {
+        const parent = path.dirname(location.entry.path);
+        if (!fs.existsSync(parent)) {
+          guard.checkCreateParent(parent);
+          fs.mkdirSync(parent, { recursive: true });
+        }
+        // The parent may have been created while staging an earlier bundle.
+        const local = bundlesOnDisk.file(paths.locate(bundle.destDir, false).entry);
+        try {
+          fs.mkdirSync(local);
+          bundleClaims.set(paths.locate(local).entry.identity, contributor);
+        } catch (error) {
+          if (!hasErrorCode(error, 'EEXIST')) throw error;
+          const first = bundleClaims.get(paths.locate(local).entry.identity);
+          if (first === undefined) throw error;
+          throw new Error(
+            `Build output collision at '${location.path}': ${first} and ${contributor}.`,
+          );
+        }
+        stageBundle(output, local, location, contributor);
+        installed = new BundleOutput(local);
+        const members = installedBundle(local, name);
+        staged.bundles.set(location.entry.identity, members);
+        staged.bundles.set(paths.locate(bundle.destDir, false).entry.identity, members);
+        stageName(location.entry.path);
+      }
+      stagedBundles.set(bundle, { output: installed, location, contributor });
+    }
+    plan.durationMs += performance.now() - start;
+  }
+
+  assertGeneratorNotDowngraded(version, stamped, opts?.forceDowngrade);
+
+  const siblingDiscoveryStart = performance.now();
+  const siblingDirs = (dirs: readonly string[]): string[] => {
+    if (single === undefined) return [];
+    const selected = paths.locate(single.pluginDir).destination.identity;
+    return dirs.filter(
+      (dir) => dir !== single.pluginDir && paths.locate(dir).destination.identity !== selected,
+    );
+  };
+  const reserve = (pluginDir: string, bundle: DistBundle, location: OutputPath): BundleWriter => ({
+    kind: 'bundle',
+    reserved: true,
+    contributor: `${bundle.target} bundle from plugin '${path.basename(pluginDir)}'`,
+    locations: [location],
+  });
+  const selectedLocations = writers.flatMap((writer) =>
+    writer.kind === 'bundle' ? writer.locations : [],
+  );
+  for (const pluginDir of siblingDirs(sources.map(({ dir }) => dir))) {
+    const candidates = computeDistBundles(pluginDir, distDir, SINGLE_ARTIFACT_HOSTS).flatMap(
+      (bundle) => {
+        const location = inventory.bundles.get(bundle.destDir);
+        if (location === undefined) return [];
+        const overlaps = selectedLocations.some(
+          ({ entry }) =>
+            pathsOverlap(entry, location.entry) ||
+            pathsOverlap(entry, location.destination) ||
+            [...location.links, ...location.ascendedDirectories].some((step) =>
+              containsPath(entry, step),
+            ),
+        );
+        return overlaps ? [{ bundle, location }] : [];
+      },
+    );
+    if (candidates.length === 0) continue;
+    // This read is only for bundle ownership. Workspace collection loads sibling configs
+    // against installed artifacts using the build's config cache.
+    const { targets } = await loadPluginConfig(pluginDir, createConfigCache()).catch(
+      (error: unknown) => {
+        if (!(error instanceof ConfigLoadError)) throw error;
+        return { targets: SINGLE_ARTIFACT_HOSTS };
+      },
+    );
+    writers.unshift(
+      ...candidates
+        .filter(({ bundle }) => targets.some((target) => target === bundle.target))
+        .map(({ bundle, location }) => reserve(pluginDir, bundle, location)),
+    );
+  }
+  if (single !== undefined) single.durationMs += performance.now() - siblingDiscoveryStart;
+
+  planOutputCleanup(writers, [], sources, bundleInputs, paths, staged);
+
+  // Look up each spelling again once earlier writers have created their entries.
+  const emitted = new Map<string, FileWriter>();
+  const emit = (writer: FileWriter | undefined, resolver = paths): void => {
+    if (writer === undefined) return;
+    for (const location of writer.locations) {
+      const { destination } = resolver.locate(location.path);
+      if (destination.stat !== undefined) {
+        const previous = emitted.get(destination.identity);
+        if (previous !== undefined) {
+          if (!differentOutput(previous, writer)) continue;
+          throw new Error(
+            `Build output collision at '${location.path}': ${previous.contributor} and ${writer.contributor}.`,
+          );
+        }
+        if (location.destination.stat === undefined) {
+          throw new Error(`Build output collision at '${location.path}': ${writer.contributor}.`);
+        }
+      }
+      guard.check(location.path, writer.kind === 'hook' ? location.path : undefined);
+      if (writer.kind !== 'hook') guard.checkCreateParent(path.dirname(location.path));
+      writer.emit(location.path);
+      emitted.set(resolver.locate(location.path).destination.identity, writer);
+    }
+  };
+  const plannedBundles = [...stagedBundles.values()].map(({ location }) => location);
+  let stagedRoot: RootArtifacts | undefined;
+  let workspaceDirs: string[] = [];
+  if (workspaceCandidate) {
+    workspaceDirs = selective ? (await discoverPlugins(repoRoot)).pluginDirs : pluginDirs;
+    if (workspaceDirs.every((dir) => configCache.has(dir))) {
+      stagedRoot = computeRootArtifacts(
+        repoRoot,
+        await collectRegistryPlugins(repoRoot, workspaceDirs, configCache),
+        source,
+      );
+    }
+  }
+  const deferredPaths = workspaceCandidate
+    ? bundlesReachedFromWorkspace(repoRoot, paths, plannedBundles, stagedRoot?.files, () => {
+        const inputs = bundleInputs.length;
+        try {
+          return workspaceDirs.flatMap(
+            (dir) =>
+              computeRootArtifacts(
+                repoRoot,
+                [
+                  {
+                    name: path.basename(dir),
+                    source: path.relative(repoRoot, dir),
+                    envelope: configCache.get(dir)?.targets ?? SINGLE_ARTIFACT_HOSTS,
+                  },
+                ],
+                source,
+                true,
+              ).files,
+          );
+        } finally {
+          // Actual workspace contributors will be resolved when their envelopes are loaded.
+          bundleInputs.length = inputs;
+        }
+      })
+    : { native: new Set<string>(), registries: new Set<string>() };
+  const deferred = new Set(
+    [...stagedBundles.values()].filter(
+      ({ location }) =>
+        deferredPaths.native.has(location.path) || deferredPaths.registries.has(location.path),
+    ),
+  );
+  const nativeRoot = deferredPaths.native.size > 0 ? stagedRoot : undefined;
+  if (nativeRoot !== undefined) {
+    // An agreeing member can be installed before loading workspace config, which may read it.
+    const native = planRootArtifacts(repoRoot, nativeRoot, [], priorTracked, paths);
+    if (native.conflicts.length === 0) {
+      for (const bundle of deferred) {
+        if (deferredPaths.registries.has(bundle.location.path)) continue;
+        const entry = bundle.location.entry;
+        const compatible = native.files.every((file) =>
+          file.locations.every(
+            (location) =>
+              !workspacePathOverlapsBundle(location, entry) ||
+              (containsPath(entry, location.destination) &&
+                ![...location.links, ...location.ascendedDirectories].some((step) =>
+                  containsPath(entry, step),
+                ) &&
+                matchesBundleMember(file.content, location, paths, staged)),
+          ),
+        );
+        if (compatible) deferred.delete(bundle);
+      }
+    }
+  }
+  for (const plan of pluginBuilds) {
+    const start = performance.now();
+    for (const hook of plan.hooks) emit(files.get(hook));
+    for (const bundle of plan.bundles) {
+      const stagedBundle = stagedBundles.get(bundle);
+      if (stagedBundle === undefined || deferred.has(stagedBundle)) continue;
+      emitBundle(stagedBundle, guard);
+      staged.bundles.delete(stagedBundle.location.entry.identity);
+    }
+    plan.durationMs += performance.now() - start;
+  }
+  stagedHooks.clear();
+  if (deferred.size === 0) bundlesOnDisk.remove();
+  let workspaceArtifacts: GeneratedFile[] = [];
+  const workspace = await loadWorkspaceConfig(repoRoot);
+  if (workspace !== undefined) {
+    const installedPaths = new OutputPathResolver();
+    const installedPluginDirs = selective
+      ? (await discoverPlugins(repoRoot)).pluginDirs
+      : pluginDirs;
+    const installedPlugins = await collectRegistryPlugins(
+      repoRoot,
+      installedPluginDirs,
+      configCache,
+    );
+    const output = planWorkspaceOutput(
+      repoRoot,
+      installedPlugins,
+      installedPaths,
+      workspace,
+      priorTracked,
+      nativeRoot ??
+        (deferred.size === 0
+          ? undefined
+          : computeRootArtifacts(repoRoot, installedPlugins, source)),
+    );
+    assertBuildValidation([...output.conflicts, ...(opts?.failFast ? output.findings : [])]);
+    const installedWriters: PlannedWriter[] = writers.flatMap((writer): PlannedWriter[] => {
+      if (writer.kind === 'bundle' && writer.reserved) return [];
+      const locations = writer.locations.map(({ path }) => installedPaths.locate(path));
+      return [
+        writer.kind === 'bundle'
+          ? { ...writer, locations, reserved: true }
+          : { ...writer, locations, unchanged: true },
+      ];
+    });
+    const installedSiblings = new Set(siblingDirs(installedPluginDirs));
+    for (const plugin of installedPlugins) {
+      const pluginDir = path.resolve(repoRoot, plugin.source);
+      if (!installedSiblings.has(pluginDir)) continue;
+      for (const bundle of computeDistBundles(pluginDir, distDir, plugin.envelope)) {
+        try {
+          installedWriters.push(reserve(pluginDir, bundle, installedPaths.locate(bundle.destDir)));
+        } catch (error) {
+          if (!(error instanceof SymlinkLoopError) && !hasErrorCode(error, 'ENOTDIR', 'ENOENT'))
+            throw error;
+        }
+      }
+    }
+    const workspaceWriters = [
+      ...output.files,
+      ...(output.manifest === undefined ? [] : [output.manifest]),
+    ];
+    const shared = sharedBundleMembers(workspaceWriters, installedWriters, installedPaths, staged);
+    const cleanup = planOutputCleanup(
+      [...installedWriters, ...workspaceWriters],
+      output.orphans,
+      sources,
+      bundleInputs,
+      installedPaths,
+      staged,
+      shared,
+    );
+    const workspaceOnDisk = new OutputStaging(installedPaths, guard);
+    const duplicates = new Set<OutputPath>();
+    try {
+      const claimed = new Map<string, { writer: FileWriter; location: OutputPath }>();
+      const identity = (file: string): string => installedPaths.locate(file).entry.identity;
+      for (const writer of workspaceWriters) {
+        for (const location of writer.locations) {
+          if (shared.get(writer)?.has(location.destination.identity)) continue;
+          const directoryConflict = (file: string): never => {
+            const first = claimed.get(identity(file));
+            throw new Error(
+              `Build output collision at '${first?.location.path ?? location.path}': ${first?.writer.contributor ?? 'output directory'} and ${writer.contributor}.`,
+            );
+          };
+          let stagedFile: string;
+          try {
+            stagedFile = workspaceOnDisk.file(location.destination, (directory) => {
+              try {
+                fs.mkdirSync(directory);
+                claimed.set(identity(directory), { writer, location });
+              } catch (error) {
+                if (!hasErrorCode(error, 'EEXIST')) throw error;
+                if (!fs.lstatSync(directory).isDirectory()) directoryConflict(directory);
+              }
+            });
+          } catch (error) {
+            if (
+              !hasErrorCode(error, 'EACCES', 'EPERM', 'EROFS') ||
+              !fs.lstatSync(location.path, { throwIfNoEntry: false })?.isFile()
+            )
+              throw error;
+            // An existing output can still be updated when its directory rejects staging.
+            continue;
+          }
+          try {
+            fs.writeFileSync(stagedFile, writer.content, { flag: 'wx' });
+            claimed.set(identity(stagedFile), { writer, location });
+          } catch (error) {
+            if (!hasErrorCode(error, 'EEXIST', 'EISDIR')) throw error;
+            if (fs.lstatSync(stagedFile).isDirectory()) directoryConflict(stagedFile);
+            const first = claimed.get(identity(stagedFile));
+            if (first === undefined) throw error;
+            if (differentOutput(first.writer, writer)) {
+              const rel = path.relative(repoRoot, first.location.path).split(path.sep).join('/');
+              assertBuildValidation([
+                {
+                  severity: 'hard',
+                  code: 'root-artifact-collision',
+                  message: `Cannot emit '${rel}': ${first.writer.contributor} and ${writer.contributor} produce different bytes.`,
+                },
+              ]);
+            }
+            duplicates.add(location);
+          }
+        }
+      }
+    } finally {
+      workspaceOnDisk.remove();
+    }
+    for (const bundle of deferred) emitBundle(bundle, guard);
+
+    const emitWorkspace = (writer: FileWriter | undefined): void => {
+      if (writer === undefined) return;
+      const entries = shared.get(writer);
+      const locations = writer.locations.filter(
+        (location) => !entries?.has(location.destination.identity) && !duplicates.has(location),
+      );
+      emit({ ...writer, locations }, installedPaths);
+    };
+    for (const writer of output.files) emitWorkspace(writer);
+    for (const orphan of cleanup) {
+      guard.checkTree(orphan);
+      fs.rmSync(orphan);
+    }
+    emitWorkspace(output.manifest);
+    workspaceArtifacts = output.artifacts;
+  } else {
+    for (const bundle of deferred) emitBundle(bundle, guard);
+  }
+  const results = pluginBuilds.map((plugin) => buildOnePlugin(plugin, stagedBundles));
+  for (const result of results) result.artifacts.push(...workspaceArtifacts);
+  const validation = await runValidate(
+    targetPath,
+    {
+      skipFreshness: true,
+      skipPublishedSurfaceBoundary: true,
+    },
+    discovery,
+  );
+  if (opts?.failFast) assertBuildValidation(validation.findings);
+  return results;
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,159 +2444,47 @@ async function collectStampedArtifacts(
  * Build one plugin or every plugin under a repo root (§8.1). `targetPath` is detected as a single
  * plugin directory (contains `aipm.config.ts`) or a repo root (contains a `plugins/` directory).
  *
- * After emitting artifacts, runs `runValidate(targetPath, { skipFreshness: true })` per §5.4. When
- * `opts.failFast` is set and validation reports hard findings, throws an Error summarizing them;
- * otherwise the build results are returned and the caller (CLI) decides the exit code.
+ * When `opts.failFast` is set, throws an Error summarizing hard validation findings.
+ * Validation runs against installed output.
+ * By default, validation findings do not reject the build.
  *
  * @param targetPath - Absolute path to a plugin directory or repo root.
  * @param opts - Build options.
  * @returns One `BuildResult` per built plugin (length-1 for single-plugin input).
  * @throws {Error} If `targetPath` is neither a plugin nor a repo root, a config fails to load,
- *   a transform fails, or (when `failFast`) post-build validation reports hard findings.
+ *   a transform fails, outputs conflict with each other or with a plugin source, or (when `failFast`)
+ *   validation reports hard findings.
  */
 export async function runBuild(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
-  const { repoRoot, pluginDirs, distDir } = await discoverPlugins(targetPath);
-
-  // One per-invocation config memo shared across the build loop and registry collection, so each
-  // plugin's aipm.config.ts is transpiled once rather than reloaded per phase (see ConfigCache).
-  const configCache = createConfigCache();
-
-  // ── Generator-version downgrade guard (§4.3.1) ────────────────────────────
-  // BEFORE writing anything, refuse to build if the installed generator is OLDER than the version
-  // stamped into an existing committed artifact — otherwise the build would silently revert those
-  // files to the older generator's output. The guard is all-or-nothing: on a refusal nothing is
-  // written, so even sentinel-less artifacts (dist/**, registries) are protected from the stale
-  // toolkit. Equal-or-newer installs, unstamped/first-time trees, and `--force-downgrade` proceed.
-  const stampedArtifacts = await collectStampedArtifacts(repoRoot, pluginDirs, configCache);
-  assertGeneratorNotDowngraded(getGeneratorVersion(), stampedArtifacts, opts?.forceDowngrade);
-
-  const results: BuildResult[] = [];
-  for (const pluginDir of pluginDirs) {
-    results.push(await buildOnePlugin(pluginDir, distDir, configCache));
-  }
-
-  // ── Marketplace registries (opt-in via aipm.workspace.ts at the repo root) ──
-  // When the repo has opted into registry generation, the three marketplace.json files are
-  // GENERATED here (subsuming the hand-authored registries + validateMarketplaceRegistration).
-  // Registries are repo-level, so we compute them from EVERY plugin under the repo root — not just
-  // the one a single-plugin `targetPath` named — so a partial build never drops sibling entries.
-  // Re-discovering from `repoRoot` (rather than reusing `pluginDirs`, which holds only the named
-  // plugin for single-plugin input) is what makes the registry repo-complete. When no
-  // `aipm.workspace.ts` is present, generation does nothing and the registries stay hand-authored.
-  const workspace = await loadWorkspaceConfig(repoRoot);
-  if (workspace !== undefined) {
-    // For repo-root input, pluginDirs already covers the whole repo — reuse it (and the warm
-    // config cache) instead of re-discovering and reloading. Only single-plugin input needs a
-    // repo-wide re-scan to make the registry repo-complete.
-    const isRepoRoot = path.resolve(targetPath) === repoRoot;
-    const allPluginDirs = isRepoRoot ? pluginDirs : (await discoverPlugins(repoRoot)).pluginDirs;
-    const registryPlugins = await collectRegistryPlugins(repoRoot, allPluginDirs, configCache);
-    const registries = computeRegistryArtifacts(repoRoot, registryPlugins, workspace);
-    // Split vendor-subdirectory registries (written + orphan-swept here, unchanged) from repo-root
-    // registries (open-plugins), whose writing/orphan-removal is collision-guarded via the
-    // generated-root sidecar below (OP-D5/VT-4) so a foreign root marketplace.json is never touched.
-    const vendorRegistries = registries.filter((r) => !isRootRegistryTarget(r.target));
-    const rootRegistries = registries.filter((r) => isRootRegistryTarget(r.target));
-    const vendorExpectedPaths = new Set(vendorRegistries.map((r) => r.absPath));
-    for (const registry of vendorRegistries) {
-      writeFileEnsuringDir(registry.absPath, registry.expectedContent);
-    }
-    // Remove ORPHANED vendor registries: a managed vendor `marketplace.json` for a target no longer
-    // declared by any plugin (e.g. the last `claude` plugin was dropped). Only the toolkit-managed
-    // vendor registry paths are ever touched — repo-root registries are handled by the sidecar path.
-    for (const orphan of managedVendorRegistryPaths(repoRoot)) {
-      if (!vendorExpectedPaths.has(orphan) && fs.existsSync(orphan)) {
-        fs.rmSync(orphan);
-      }
-    }
-    // Record the generated vendor registries as repo-level artifacts on every built plugin's result
-    // so they surface in BuildResult regardless of which plugin a single-plugin build targeted.
-    // (Root registries are recorded below, once the collision guard confirms they were emitted.)
-    for (const result of results) {
-      for (const registry of vendorRegistries) {
-        result.artifacts.push({ path: registry.absPath, target: registry.target });
-      }
-    }
-
-    // ── Repo-root native emission (gemini / kiro + repo-root registries) ────────
-    // Single-artifact hosts install ONE extension/power per repo from the repo ROOT; repo-root
-    // registries (open-plugins) put their `marketplace.json` at the root too. Both are repo-level and
-    // computed from EVERY plugin (the N=1 gate / registry membership sees the whole repo). The emit is
-    // safety-guarded: bundling happens in temp (never against repoRoot), a single collision guard
-    // refuses to overwrite non-generated root files (OP-D5), and orphan removal is bounded to the
-    // prior tracked set recorded in the committed sidecar manifest. Merging the root registries into
-    // the same tracked set (option (a)) unifies every repo-root file the toolkit owns.
-    const priorTracked = readRootManifestPaths(repoRoot);
-    const root = mergeRootArtifacts(
-      computeRootArtifacts(repoRoot, registryPlugins, workspace),
-      rootRegistryArtifactFiles(repoRoot, rootRegistries),
+  return withBuildTemp(async () => {
+    const discovery = await discoverPlugins(targetPath);
+    const { repoRoot } = discovery;
+    const inventory = inventoryOutputPaths(discovery);
+    const guard = inventoryAccess(
+      repoRoot,
+      () => new SourceIdentityGuard(inventory.sources.map(({ dir }) => dir)),
     );
-    const { collidedOwners } = detectRootCollisions(repoRoot, root, priorTracked);
 
-    // The tracked set is only the paths we actually WRITE — files of a collided (suppressed) owner
-    // are neither written nor tracked, so orphan removal can never delete an author-owned collider.
-    const writtenTracked = new Set<string>();
-    const emittedOwners = new Set<TargetId>();
-    for (const file of root.files) {
-      if (collidedOwners.has(file.owner)) continue;
-      const abs = path.join(repoRoot, ...file.relPath.split('/'));
-      fs.mkdirSync(path.dirname(abs), { recursive: true });
-      fs.writeFileSync(abs, file.content);
-      writtenTracked.add(file.relPath);
-      emittedOwners.add(file.owner);
-      for (const result of results) {
-        result.artifacts.push({ path: abs, target: file.owner });
-      }
+    const configCache = createConfigCache();
+    let stagingDirectory: string | undefined;
+    const bundlesOnDisk = new OutputStaging(new OutputPathResolver(), guard);
+    try {
+      return await buildWithPreflight(
+        targetPath,
+        discovery,
+        inventory,
+        configCache,
+        () => (stagingDirectory ??= makeBuildTempDir(repoRoot, 'aipm-build-')),
+        bundlesOnDisk,
+        guard,
+        opts,
+      );
+    } finally {
+      bundlesOnDisk.remove();
+      if (stagingDirectory !== undefined)
+        fs.rmSync(stagingDirectory, { recursive: true, force: true });
     }
-
-    // Orphan removal: any path in the PRIOR tracked set that is no longer generated this run is a
-    // path the toolkit previously created and now owns the right to delete (e.g. the gemini plugin
-    // was dropped, or a second gemini plugin disabled emission via the N=1 gate). Bounded strictly
-    // to `priorTracked` — we never delete a file we did not previously record as generated.
-    for (const rel of priorTracked) {
-      if (writtenTracked.has(rel)) continue;
-      const abs = path.join(repoRoot, ...rel.split('/'));
-      if (fs.existsSync(abs)) fs.rmSync(abs);
-    }
-
-    // Write/update the sidecar manifest (itself a generated, freshness-checked artifact). When the
-    // tracked set is empty AND no sidecar existed, skip writing so a repo that never used these
-    // hosts stays free of an empty `.aipm/` dir; otherwise keep it in sync (including emptying it).
-    const manifestAbs = rootManifestPath(repoRoot);
-    const trackedSorted = [...writtenTracked].sort();
-    if (trackedSorted.length > 0 || fs.existsSync(manifestAbs)) {
-      writeFileEnsuringDir(manifestAbs, serializeRootManifest(trackedSorted));
-      // The sidecar spans every emitted owner (gemini/kiro/open-plugins), so it has no single
-      // owning target — record it as `'shared'` rather than attributing it to one of the owners.
-      // Only when something was emitted this run: when the manifest is being emptied via orphan
-      // removal, nothing produced it this run, so it isn't recorded as an artifact.
-      if (emittedOwners.size > 0) {
-        for (const result of results) {
-          result.artifacts.push({ path: manifestAbs, target: 'shared' });
-        }
-      }
-    }
-  }
-
-  // §5.4: build runs validate before returning success. Skip freshness here — we just wrote the
-  // artifacts, so they are fresh by construction; running it would be redundant work.
-  // The published-surface boundary check is skipped too: it concerns contributor files outside the
-  // plugins, which is `validate`'s business, not a reason for a build to fail.
-  const validation = await runValidate(targetPath, {
-    skipFreshness: true,
-    skipPublishedSurfaceBoundary: true,
   });
-  if (opts?.failFast && !validation.passed) {
-    const hardFindings = validation.findings.filter((f) => f.severity === 'hard');
-    const summary = hardFindings
-      .map((f) => `  [${f.plugin ?? '?'}] ${f.code}: ${f.message}`)
-      .join('\n');
-    throw new Error(
-      `Build produced ${String(hardFindings.length)} hard validation finding(s):\n${summary}`,
-    );
-  }
-
-  return results;
 }
 
 /**
@@ -1299,8 +2492,14 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
  * responsible for removing it. Used by the freshness check (§10.5) to byte-compare against the
  * on-disk bundle without disturbing it.
  */
-export function regenerateBundleToTemp(bundle: DistBundle): string {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-freshness-'));
-  bundle.regenerate(tempDir);
-  return tempDir;
+export function regenerateBundleToTemp(bundle: DistBundle, repoRoot: string): BundleOutput {
+  const tempDir = makeBuildTempDir(repoRoot, 'aipm-freshness-');
+  try {
+    const output = new BundleOutput(tempDir, true);
+    bundle.regenerate(output);
+    return output;
+  } catch (error) {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    throw error;
+  }
 }

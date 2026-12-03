@@ -301,7 +301,21 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         // Resolve the target from the first non-flag positional so `aipm build --force-downgrade`
         // does not mistake the flag for a path.
         const target = rest.find((a) => !a.startsWith('-')) ?? process.cwd();
-        const results = await build(target, { forceDowngrade });
+        let results;
+        try {
+          results = await build(target, { forceDowngrade, failFast: true });
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !('code' in error) ||
+            error.code !== 'AIPM_BUILD_VALIDATION' ||
+            !('findings' in error) ||
+            !Array.isArray(error.findings)
+          )
+            throw error;
+          reportValidation({ passed: false, findings: error.findings as Finding[] }, out);
+          return 1;
+        }
         const artifactCount = results.reduce((n, r) => n + r.artifacts.length, 0);
         // §5.4: build runs validate before reporting success. The success summary is written
         // only when validate passes — printing it unconditionally would put a "Built N

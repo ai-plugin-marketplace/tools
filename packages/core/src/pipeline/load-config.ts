@@ -25,6 +25,8 @@ import { fileURLToPath } from 'node:url';
 
 import { createJiti } from 'jiti';
 
+import { inventoryAccess } from './output-path.js';
+
 import { defineConfig, defineRepoConfig, defineWorkspace } from '../config.js';
 import type {
   AipmConfig,
@@ -114,12 +116,7 @@ async function importDefaultExport(configPath: string, filename: string): Promis
     // `moduleCache: false` so a config rewritten in-process (tests, freshness re-reads) is
     // re-evaluated rather than served stale from jiti's in-memory, path-keyed module cache.
     moduleCache: false,
-    // `fsCache: true` (jiti's default) caches the expensive *transpile* on disk, keyed by a hash
-    // of the source — so it is correctness-safe across rewrites (changed content → new key →
-    // recompile) while letting the many identical config loads in one run skip re-transpiling.
-    // This is the dominant per-load cost; caching it keeps the (jiti-heavy) test suite from
-    // pegging a worker long enough to trip vitest's birpc heartbeat ("Timeout calling onTaskUpdate").
-    fsCache: true,
+    fsCache: false,
   });
 
   let mod: Record<string, unknown>;
@@ -254,8 +251,10 @@ export async function loadRepoConfig(repoRoot: string): Promise<ResolvedRepoConf
 }
 
 /** True iff `repoRoot` contains an `aipm.workspace.ts` (i.e. registry generation is opted in). */
-export function hasWorkspaceConfig(repoRoot: string): boolean {
-  return fs.existsSync(path.join(repoRoot, AIPM_WORKSPACE_CONFIG_FILENAME));
+export function hasWorkspaceConfig(repoRoot: string, followLeaf = true): boolean {
+  const file = path.join(repoRoot, AIPM_WORKSPACE_CONFIG_FILENAME);
+  if (followLeaf) return fs.existsSync(file);
+  return inventoryAccess(file, () => fs.lstatSync(file, { throwIfNoEntry: false })) !== undefined;
 }
 
 /**

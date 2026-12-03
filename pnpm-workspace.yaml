@@ -7,3 +7,6 @@ packages:
 onlyBuiltDependencies:
   - nx
   - esbuild
+
+patchedDependencies:
+  '@ai-plugin-marketplace/normalizer@0.3.0': patches/@ai-plugin-marketplace__normalizer@0.3.0.patch

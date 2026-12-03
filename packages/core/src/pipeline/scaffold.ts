@@ -531,38 +531,57 @@ function fillMissingJsonFields(
     : 'lossy';
 }
 
-/** Top-level directories a plugin may carry that no target validator reads; not copied for the pre-write check. */
-const UNVALIDATED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist']);
+/**
+ * Top-level directories no target validator reads. The pre-write check's copy links to them
+ * instead of copying them.
+ */
+const UNCOPIED_DIRS: ReadonlySet<string> = new Set(['node_modules', '.git', 'dist']);
 
 /**
- * Copy `src` to `dst` with every symlink resolved: links become regular files and directories
- * holding what they point to, so the copy reads the same bytes as the plugin and nothing written
- * into it can reach a file outside it. A directory reached twice through links is copied once.
- * Entries that are neither files nor directories are left out.
- *
- * @throws Error when an entry (a dangling link, say) cannot be read.
+ * The first part of `rel` under `pluginDir` that is a symlink, or the file itself when it exists
+ * and is not a regular file; `undefined` when writing `rel` can only create or replace a regular
+ * file inside the plugin.
  */
-function copyResolved(src: string, dst: string, seen: Set<string>, top: boolean): void {
-  const stat = fs.statSync(src);
-  if (stat.isFile()) {
-    fs.writeFileSync(dst, fs.readFileSync(src));
-    return;
+function unsafeWritePath(pluginDir: string, rel: string): string | undefined {
+  const parts = rel.split('/');
+  for (let i = 1; i <= parts.length; i++) {
+    const sub = parts.slice(0, i).join('/');
+    const stat = fs.lstatSync(path.join(pluginDir, sub), { throwIfNoEntry: false });
+    if (stat === undefined) return undefined;
+    if (stat.isSymbolicLink() || (i === parts.length && !stat.isFile())) return sub;
   }
-  if (!stat.isDirectory()) return;
-  const real = fs.realpathSync(src);
-  if (seen.has(real)) return;
-  seen.add(real);
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src)) {
-    if (top && UNVALIDATED_DIRS.has(entry)) continue;
-    copyResolved(path.join(src, entry), path.join(dst, entry), seen, false);
+  return undefined;
+}
+
+/**
+ * Re-point every link copied from `from` into `to` (except the linked top-level directories) so
+ * it resolves to the same place: a target inside the plugin becomes the same path inside the
+ * copy, and a target outside the plugin stays where it is. Links that escape the plugin and links
+ * within it therefore look to a validator exactly as they do in the plugin.
+ */
+function retargetLinks(dir: string, from: string, to: string): void {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    if (dir === to && UNCOPIED_DIRS.has(entry.name)) continue;
+    if (entry.isSymbolicLink()) {
+      const original = path.join(from, path.relative(to, abs));
+      const resolved = path.resolve(path.dirname(original), fs.readlinkSync(abs));
+      // The plugin may be named through a link of its own (macOS /tmp is /private/tmp).
+      const rel = [from, fs.realpathSync(from)]
+        .map((base) => path.relative(base, resolved))
+        .find((r) => r === '' || (!r.startsWith('..') && !path.isAbsolute(r)));
+      fs.unlinkSync(abs);
+      fs.symlinkSync(rel !== undefined ? path.join(to, rel) : resolved, abs);
+    } else if (entry.isDirectory()) {
+      retargetLinks(abs, from, to);
+    }
   }
 }
 
 /**
  * The hard findings `target`'s validator would report because of the shared files (root
  * `plugin.json`, `mcp.json`, `.mcp.json`) as `runAddTarget` would leave them. The plugin is
- * copied, with symlinks resolved, to a temporary directory with `toWrite` applied and validated, then validated again with
+ * copied (links as links) to a temporary directory with `toWrite` applied and validated, then validated again with
  * each shared file replaced by the target's own scaffold (or removed when the target scaffolds
  * none). Findings present only in the first run come from the shared files' existing content.
  * Both runs use the same path, so findings that name a path compare equal.
@@ -576,13 +595,22 @@ function sharedFileHardFindings(
   const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-add-target-'));
   try {
     const staged = path.join(stageRoot, path.basename(pluginDir));
+    // Links are copied as links, so the validator judges the copy as it judges the plugin.
+    // runAddTarget refuses before this when a write would pass through a link, so every write
+    // below lands inside the copy.
     try {
-      copyResolved(pluginDir, staged, new Set(), true);
+      fs.mkdirSync(staged);
+      for (const entry of fs.readdirSync(pluginDir)) {
+        const from = path.join(pluginDir, entry);
+        const to = path.join(staged, entry);
+        if (UNCOPIED_DIRS.has(entry)) fs.symlinkSync(from, to);
+        else fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+      }
+      retargetLinks(staged, path.resolve(pluginDir), staged);
     } catch (e) {
       throw new Error(
-        `Cannot add target '${target}': the plugin could not be read to check it for '${target}' ` +
-          `(${e instanceof Error ? e.message : String(e)}). Fix or remove the entry, then add ` +
-          'the target again.',
+        `Cannot add target '${target}': the plugin could not be copied to check it for ` +
+          `'${target}' (${e instanceof Error ? e.message : String(e)}).`,
       );
     }
     for (const file of toWrite) writeFileEnsuringDir(path.join(staged, file.path), file.content);
@@ -594,8 +622,9 @@ function sharedFileHardFindings(
     for (const shared of SHARED_SCAFFOLD_FILES) {
       const abs = path.join(staged, shared);
       const own = scaffold.find((f) => f.path === shared);
+      // Remove first, so a link is replaced rather than written through.
+      fs.rmSync(abs, { recursive: true, force: true });
       if (own !== undefined) writeFileEnsuringDir(abs, own.content);
-      else fs.rmSync(abs, { force: true });
     }
     const key = (f: Finding): string => `${f.code}\0${f.message}`;
     const baseline = new Set(hardFindings().map(key));
@@ -732,6 +761,19 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
     }
     if (filled === 'unchanged') preserved.push(file.path);
     else toWrite.push({ path: file.path, content: filled.content });
+  }
+
+  // Every write must create or replace a regular file inside the plugin, never go through a
+  // link (a shared manifest that links elsewhere is the author's to merge), so refuse first.
+  for (const file of toWrite) {
+    const unsafe = unsafeWritePath(pluginDir, file.path);
+    if (unsafe !== undefined) {
+      throw new Error(
+        `Cannot add target '${target}': it would write ${file.path}, but ${unsafe} is a symlink ` +
+          'or not a regular file. Replace it with a regular file or directory, or make the ' +
+          'change yourself, then add the target again.',
+      );
+    }
   }
 
   // Declare the target only when the shared files, as this call leaves them, are valid for it

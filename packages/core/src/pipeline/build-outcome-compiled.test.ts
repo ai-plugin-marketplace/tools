@@ -1012,6 +1012,87 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
   );
 
   it.skipIf(process.platform === 'win32')(
+    'uses the caller locale when Git lists repository skills',
+    async () => {
+      if (mainCore === undefined) throw new Error(mainEntryHint);
+      repo = synthRegistryRepo([]);
+      const root = repo.repoRoot;
+      await exec('git', ['init', '--quiet', root]);
+      fs.mkdirSync(path.join(root, 'plugins'));
+      const skill = 'scratch/guide/SKILL.md';
+      fs.mkdirSync(path.dirname(path.join(root, skill)), { recursive: true });
+      fs.writeFileSync(path.join(root, skill), '---\nname: guide\ndescription: Guide\n---\n');
+
+      const excludes = path.join(root, 'excludes');
+      fs.writeFileSync(excludes, 'scratch/\n');
+      const bin = path.join(root, 'bin');
+      fs.mkdirSync(bin);
+      fs.writeFileSync(
+        path.join(bin, 'git'),
+        `#!/bin/sh
+PATH="$AIPM_TEST_GIT_PATH"
+if [ "$1" = ls-files ] && [ "$LC_ALL" = C ]; then
+  exec git -c "core.excludesFile=$AIPM_TEST_GIT_EXCLUDES" "$@"
+fi
+exec git "$@"
+`,
+        { mode: 0o755 },
+      );
+      const gitPath = process.env['PATH'] ?? '/usr/bin:/bin';
+      const env = {
+        ...process.env,
+        AIPM_TEST_GIT_PATH: gitPath,
+        AIPM_TEST_GIT_EXCLUDES: excludes,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        XDG_CONFIG_HOME: bin,
+        PATH: bin + path.delimiter + gitPath,
+        LC_ALL: 'C.UTF-8',
+      };
+      const args = [
+        'ls-files',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+        '-z',
+        '--',
+        ':(glob,icase)**/SKILL.md',
+      ];
+      expect((await exec('git', args, { cwd: root, env })).stdout).toBe(skill + '\0');
+      expect((await exec('git', args, { cwd: root, env: { ...env, LC_ALL: 'C' } })).stdout).toBe(
+        '',
+      );
+
+      const validate = {
+        result: {
+          passed: false,
+          findings: [
+            {
+              severity: 'hard',
+              code: 'unpublished-skill-installable',
+              message:
+                "scratch/guide/SKILL.md: skill 'guide' is not part of any published plugin, but is installable by anyone through channels that scan the repository for SKILL.md files (e.g. `npx skills add`).",
+              hint: "Decide who this skill is for. If it is for contributors to this repository, add a `metadata:` block containing `internal: true` to the frontmatter of scratch/guide/SKILL.md. If it is for users of the published plugin, move it into that plugin's `skills/` directory instead.",
+            },
+          ],
+        },
+      };
+      const expected = { build: { result: [] }, validate };
+      expect(await commandSnapshot(root, mainCore, 'build', undefined, true, env)).toStrictEqual(
+        expected,
+      );
+      expect(await commandSnapshot(root, core, 'validate', undefined, true, env)).toStrictEqual({
+        validate,
+      });
+      for (const failFast of [false, true]) {
+        expect(
+          await commandSnapshot(root, core, 'buildWithOutcome', undefined, failFast, env),
+        ).toStrictEqual(expected);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
     'keeps ignored skills out of a Git listing with large stderr output',
     async () => {
       if (mainCore === undefined) throw new Error(mainEntryHint);

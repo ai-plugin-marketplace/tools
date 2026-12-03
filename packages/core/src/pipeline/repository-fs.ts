@@ -380,7 +380,6 @@ function listGitFilesWithWarnings(repoRoot: string, args: string[]) {
   }>((resolve) => {
     const git = spawn('git', args, {
       cwd: repoRoot,
-      env: { ...process.env, LC_ALL: 'C' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     const listing: Buffer[] = [];
@@ -420,6 +419,22 @@ function listGitFilesWithWarnings(repoRoot: string, args: string[]) {
       });
     });
   });
+}
+
+function isMissingGitRepository(repoRoot: string, args: string[], stderr: string): boolean {
+  const missingRepository = 'fatal: not a git repository';
+  if (stderr.startsWith(missingRepository)) return true;
+
+  // Check the diagnostic in Git's C locale after a failed listing. The caller's
+  // environment determines the listing, and validation still uses the filesystem walk.
+  const diagnostic = spawnSync('git', args, {
+    cwd: repoRoot,
+    env: { ...process.env, LC_ALL: 'C' },
+    encoding: 'utf-8',
+    stdio: ['ignore', 'ignore', 'pipe'],
+    maxBuffer: GIT_STDERR_LIMIT,
+  });
+  return diagnostic.status === 128 && diagnostic.stderr.startsWith(missingRepository);
 }
 
 function createRepositoryFs(io?: RepositoryIo) {
@@ -667,7 +682,7 @@ function createRepositoryFs(io?: RepositoryIo) {
     // Git is optional and repositories outside a worktree use the filesystem walk.
     if (
       repositoryErrorCode(error) === 'ENOENT' ||
-      (status === 128 && stderr.startsWith('fatal: not a git repository'))
+      (status === 128 && isMissingGitRepository(repoRoot, args, stderr))
     ) {
       return optionalResult(undefined);
     }

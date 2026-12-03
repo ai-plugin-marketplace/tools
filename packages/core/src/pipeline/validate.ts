@@ -25,7 +25,6 @@ import {
   validateOpenPluginsPlugin,
   validateVercelPlugin,
 } from '@ai-plugin-marketplace/normalizer';
-import type { BundleOutput } from './bundle-output.js';
 import {
   collectFilesRelative,
   collectRegistryPlugins,
@@ -1466,10 +1465,10 @@ export function checkFreshness(
   for (const bundle of computeDistBundles(pluginDir, distDir, envelope)) {
     let tempDir: string | undefined;
     try {
-      const staged = regenerateBundleToTemp(bundle, repoRoot);
-      tempDir = staged.root;
+      const staged = regenerateBundleToTemp(bundle, pluginDir, repoRoot);
+      tempDir = staged.directory;
       const paths = new OutputPathResolver();
-      const drift = compareTrees(bundle.destDir, staged, paths);
+      const drift = compareTrees(bundle.destDir, staged.output, paths);
       for (const rel of drift) {
         const distRel = path.relative(distDir, path.join(bundle.destDir, rel));
         // A drifted path that isn't on disk at all was never built (e.g. first build hasn't run
@@ -1747,18 +1746,14 @@ export async function checkRootArtifactFreshness(
  * Compare two directory trees and return the relative paths that differ (present in only one
  * side, or present in both with differing bytes). An empty result means the trees are identical.
  */
-function compareTrees(
-  actualDir: string,
-  expected: BundleOutput,
-  paths: OutputPathResolver,
-): string[] {
+function compareTrees(actualDir: string, expected: string, paths: OutputPathResolver): string[] {
   const locate = (file: string) => paths.locate(file, false).entry;
   const actualFiles = new Map(
     collectFilesRelative(actualDir).map((rel) => [locate(path.join(actualDir, rel)).identity, rel]),
   );
   const matched = new Set<string>();
   const drift = new Set<string>();
-  for (const rel of collectFilesRelative(expected.root, expected)) {
+  for (const rel of collectFilesRelative(expected)) {
     const { identity, stat } = locate(path.join(actualDir, rel));
     const actual = stat !== undefined ? actualFiles.get(identity) : undefined;
     if (actual === undefined) {
@@ -1766,7 +1761,7 @@ function compareTrees(
       continue;
     }
     matched.add(identity);
-    const source = expected.pathFor(path.join(expected.root, rel));
+    const source = path.join(expected, rel);
     if (!fs.readFileSync(path.join(actualDir, actual)).equals(fs.readFileSync(source))) {
       drift.add(actual);
     }

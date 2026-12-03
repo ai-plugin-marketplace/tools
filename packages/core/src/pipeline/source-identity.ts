@@ -1,6 +1,13 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+import {
+  hasErrorCode,
+  OutputPathResolver,
+  protectTempInputs,
+  SymlinkLoopError,
+} from './output-path.js';
+
 /** Keep lookups under PATH_MAX when a readable relative link expands to a long spelling. */
 function lookup<T>(file: string, operation: (spelling: string) => T): T {
   if (process.platform !== 'linux' || Buffer.byteLength(file) < 4096) return operation(file);
@@ -24,41 +31,69 @@ export class SourceIdentityGuard {
   private readonly sourceEntries = new Set<string>();
 
   constructor(pluginDirs: readonly string[]) {
+    const paths = new OutputPathResolver();
     for (const pluginDir of pluginDirs) {
       const plugin = path.basename(pluginDir);
-      const record = (file: string): fs.BigIntStats => {
-        const stat = lookup(file, (spelling) => fs.lstatSync(spelling, { bigint: true }));
+      const visited = new Set<string>();
+      const record = (file: string, stat: fs.BigIntStats, source = false): string => {
         const key = `${String(stat.dev)}:${String(stat.ino)}`;
         const owners = this.entries.get(key) ?? [];
-        owners.push({ plugin, path: file });
-        this.entries.set(key, owners);
-        return stat;
+        if (!owners.some((owner) => owner.plugin === plugin && owner.path === file)) {
+          owners.push({ plugin, path: file });
+          this.entries.set(key, owners);
+        }
+        if (source) this.sourceEntries.add(key);
+        return key;
       };
-      for (
-        let ancestor = path.resolve(pluginDir);
-        ancestor !== path.dirname(ancestor);
-        ancestor = path.dirname(ancestor)
-      ) {
-        record(ancestor);
-      }
-      record(path.parse(pluginDir).root);
-      const visit = (directory: string): void => {
-        for (const name of lookup(directory, (spelling) => fs.readdirSync(spelling))) {
-          const child = path.join(directory, name);
-          const stat = record(child);
-          this.sourceEntries.add(`${String(stat.dev)}:${String(stat.ino)}`);
-          if (stat.isDirectory()) visit(child);
+      const recordRoute = (file: string): void => {
+        let parent = path.dirname(file);
+        for (;;) {
+          record(
+            parent,
+            lookup(parent, (spelling) => fs.lstatSync(spelling, { bigint: true })),
+          );
+          const next = path.dirname(parent);
+          if (next === parent) return;
+          parent = next;
         }
       };
-      // A configured plugin path may itself be a link. Record its target as well.
-      const target = fs.statSync(pluginDir, { bigint: true });
-      const targetKey = `${String(target.dev)}:${String(target.ino)}`;
-      this.entries.set(targetKey, [
-        ...(this.entries.get(targetKey) ?? []),
-        { plugin, path: pluginDir },
-      ]);
-      this.sourceEntries.add(targetKey);
-      visit(pluginDir);
+      const visit = (file: string, stat: fs.BigIntStats, owner = file): void => {
+        const key = record(owner, stat, true);
+        if (!stat.isDirectory() || visited.has(key)) return;
+        visited.add(key);
+        for (const name of lookup(file, (spelling) => fs.readdirSync(spelling))) {
+          const child = path.join(file, name);
+          const entry = lookup(child, (spelling) => fs.lstatSync(spelling, { bigint: true }));
+          if (entry.isSymbolicLink()) {
+            record(child, entry, true);
+            follow(child);
+          } else visit(child, entry);
+        }
+      };
+      const follow = (file: string): void => {
+        let location;
+        try {
+          location = paths.locate(file);
+        } catch (error) {
+          if (
+            error instanceof SymlinkLoopError ||
+            hasErrorCode(error, 'ENOENT', 'ENOTDIR', 'ENAMETOOLONG', 'ELOOP')
+          )
+            return;
+          throw error;
+        }
+        const { destination, links, ascendedDirectories, entry } = location;
+        if (entry.stat !== undefined) record(file, entry.stat, true);
+        for (const step of [...links, ...ascendedDirectories]) {
+          recordRoute(step.path);
+          if (step.stat !== undefined) record(step.path, step.stat);
+        }
+        if (destination.stat === undefined) return;
+        recordRoute(destination.path);
+        if (destination.stat.isDirectory()) protectTempInputs([destination]);
+        visit(destination.path, destination.stat, file);
+      };
+      follow(path.resolve(pluginDir));
     }
   }
 

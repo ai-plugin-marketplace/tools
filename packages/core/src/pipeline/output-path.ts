@@ -62,10 +62,14 @@ export function protectTempInputs(inputs: PathEntry[]): void {
   tempInputs.getStore()?.push(...inputs);
 }
 
-export function makeBuildTempDir(repoRoot: string, prefix: string): string {
+export function makeBuildTempDir(
+  repoRoot: string,
+  prefix: string,
+  parents = [os.tmpdir(), ...(process.platform === 'win32' ? [] : ['/tmp'])],
+): string {
   const resolver = new OutputPathResolver();
   const protectedPaths = tempInputs.getStore() ?? [];
-  for (const parent of new Set([os.tmpdir(), ...(process.platform === 'win32' ? [] : ['/tmp'])])) {
+  for (const parent of new Set(parents)) {
     try {
       const { destination } = resolver.locate(path.resolve(parent));
       if (!destination.stat?.isDirectory()) continue;

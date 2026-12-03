@@ -4,11 +4,6 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
-patchedDependencies:
-  '@ai-plugin-marketplace/normalizer@0.3.0':
-    hash: f04fff47a495eb156a728b9907ef39cc989ca451672597b3d006ffc2d09e5ea4
-    path: patches/@ai-plugin-marketplace__normalizer@0.3.0.patch
-
 importers:
 
   .:
@@ -91,7 +86,7 @@ importers:
     dependencies:
       '@ai-plugin-marketplace/normalizer':
         specifier: ^0.3.0
-        version: 0.3.0(patch_hash=f04fff47a495eb156a728b9907ef39cc989ca451672597b3d006ffc2d09e5ea4)
+        version: 0.3.0
       jiti:
         specifier: ^2.7.0
         version: 2.7.0
@@ -111,9 +106,6 @@ importers:
       '@types/semver':
         specifier: ^7.7.1
         version: 7.7.1
-      esbuild:
-        specifier: ^0.27.7
-        version: 0.27.7
 
 packages:
 
@@ -2578,7 +2570,7 @@ packages:
 
 snapshots:
 
-  '@ai-plugin-marketplace/normalizer@0.3.0(patch_hash=f04fff47a495eb156a728b9907ef39cc989ca451672597b3d006ffc2d09e5ea4)':
+  '@ai-plugin-marketplace/normalizer@0.3.0':
     dependencies:
       yaml: 2.9.1
       zod: 4.3.6

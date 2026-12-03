@@ -249,12 +249,13 @@ async function invoke(
     listArtifacts?: boolean;
     bindMounts?: [string, string, string];
     checkout?: string;
+    bin?: string;
   } = {},
 ) {
   fs.rmSync(trace, { force: true });
   const args =
     entry === 'CLI'
-      ? [BIN, operation, target]
+      ? [options.bin ?? BIN, operation, target]
       : [
           '--input-type=module',
           '-e',
@@ -432,6 +433,104 @@ syncBuiltinESMExports();
 `,
   );
 }
+
+it.skipIf(process.platform !== 'linux')(
+  'guards bundle members from the packed CLI with the published normalizer',
+  async () => {
+    const consumer = path.join(scratch, 'consumer');
+    fs.mkdirSync(consumer);
+    const runPnpm = async (args: string[], cwd: string): Promise<void> => {
+      const result = await command('pnpm', args, { cwd }, 35_000);
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+    };
+    for (const dir of [path.join(CLI_DIR, '../core'), CLI_DIR]) {
+      await runPnpm(['pack', '--pack-destination', consumer], dir);
+    }
+    const tarballs = fs.readdirSync(consumer).filter((name) => name.endsWith('.tgz'));
+    expect(tarballs).toHaveLength(2);
+    const coreTarball = tarballs.find((name) => name.startsWith('ai-plugin-marketplace-core-'));
+    expect(coreTarball).toBeDefined();
+    fs.writeFileSync(
+      path.join(consumer, 'package.json'),
+      JSON.stringify({
+        name: 'packed-cli-fixture',
+        private: true,
+        pnpm: {
+          overrides: {
+            '@ai-plugin-marketplace/core': 'file:./' + String(coreTarball),
+            '@ai-plugin-marketplace/normalizer': '0.3.0',
+          },
+        },
+      }),
+    );
+    await runPnpm(['add', '--ignore-scripts', ...tarballs.map((name) => './' + name)], consumer);
+    const installed = createRequire(path.join(consumer, 'package.json'));
+    const core = installed.resolve('@ai-plugin-marketplace/core/package.json');
+    const normalizer = createRequire(core)('@ai-plugin-marketplace/normalizer/package.json') as {
+      version: string;
+    };
+    expect(normalizer.version).toBe('0.3.0');
+    const cli = installed.resolve('@ai-plugin-marketplace/cli/package.json');
+    expect(createRequire(cli).resolve('@ai-plugin-marketplace/core/package.json')).toBe(core);
+    const bin = path.join(path.dirname(cli), 'dist/bin.js');
+
+    const plugin = gemini();
+    const first = 'skills/demo/Note.txt';
+    const second = 'skills/demo/note.txt';
+    const bundle = 'dist/gemini/gem/';
+    write(plugin + '/' + first, 'First member\n');
+    write(plugin + '/' + second, 'Second member\n');
+    write(bundle + 'GEMINI.md', 'Previous bundle\n');
+    modelBundleLookup('case');
+    const loader = path.join(scratch, 'normalizer-loader.mjs');
+    const calls = path.join(scratch, 'normalizer-calls');
+    fs.writeFileSync(
+      loader,
+      String.raw`
+export async function resolve(specifier, context, nextResolve) {
+  const result = await nextResolve(specifier, context);
+  if (specifier !== '@ai-plugin-marketplace/normalizer') return result;
+  const source = JSON.stringify(result.url);
+  const wrapper = [
+    'export * from ' + source,
+    'import { bundleGeminiPlugin as bundle } from ' + source,
+    "import { appendFileSync } from 'node:fs'",
+    'export function bundleGeminiPlugin(...args) {',
+    '  appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + "\\n");',
+    '  return bundle(...args);',
+    '}',
+  ].join('\n');
+  return { url: 'data:text/javascript,' + encodeURIComponent(wrapper), shortCircuit: true };
+}
+`,
+    );
+    fs.appendFileSync(
+      preload,
+      `if (require('node:worker_threads').isMainThread) require('node:module').register(${JSON.stringify(pathToFileURL(loader).href)});\n`,
+    );
+
+    const result = await invoke('CLI', 'build', root, { bin });
+
+    expectBuildError(
+      'CLI',
+      result,
+      `Build output collision at '${path.join(root, bundle, first)}': gemini bundle from plugin 'gem' contains '${first}' and '${second}'.`,
+    );
+    expect(fs.readFileSync(trace + '.exclusive', 'utf-8')).toBe('First member\n');
+    expect(read(bundle + 'GEMINI.md')).toBe('Previous bundle\n');
+    expect(fs.existsSync(path.join(root, bundle, first))).toBe(false);
+    expect(read(plugin + '/' + first)).toBe('First member\n');
+    expect(read(plugin + '/' + second)).toBe('Second member\n');
+    const [inputs, ...remaining] = fs.readFileSync(calls, 'utf-8').trim().split('\n');
+    expect(remaining).toEqual([]);
+    const args = JSON.parse(inputs ?? '[]') as string[];
+    expect(args).toHaveLength(2);
+    expect(path.dirname(args[0] ?? '')).toBe(path.dirname(args[1] ?? ''));
+    expect(path.basename(args[1] ?? '')).toBe('output');
+    expect(fs.existsSync(path.dirname(args[1] ?? ''))).toBe(false);
+  },
+  ACCEPTANCE_TIMEOUT,
+);
 
 it(
   'exposes the BuildOptions used by the public build API',
@@ -1878,6 +1977,83 @@ export default { marketplace: { name: manifest.name } };
     ACCEPTANCE_TIMEOUT,
   );
 
+  it.skipIf(process.platform !== 'linux' || process.getuid?.() === 0).each([false, true])(
+    'rejects case-equivalent contributor names in a read-only root (different bytes: %s)',
+    async (different) => {
+      const plugin = gemini();
+      write('aipm.workspace.ts', WORKSPACE);
+      const first = 'GEMINI.md';
+      const second = 'steering/gemini.md';
+      write(
+        plugin + '/aipm.config.ts',
+        "export default { version: '0.0.1', targets: ['gemini', 'kiro'] };\n",
+      );
+      write(plugin + '/plugin.json', kiroManifest('gem', 'Demo plugin'));
+      write(plugin + '/' + second, CONTEXT);
+      fs.symlinkSync('.', path.join(root, 'steering'), 'dir');
+      expectPass(await invoke(entry, 'build'));
+      fs.unlinkSync(path.join(root, second));
+      fs.appendFileSync(
+        preload,
+        `
+const alternates = [path.join(root, 'gemini.md'), path.join(root, 'steering/gemini.md')];
+const canonical = path.join(root, 'GEMINI.md');
+for (const method of ['lstatSync', 'statSync', 'existsSync', 'readFileSync', 'writeFileSync']) {
+  const original = fs[method];
+  fs[method] = (file, ...args) => original(alternates.includes(file) ? canonical : file, ...args);
+}
+syncBuiltinESMExports();
+`,
+      );
+      write(plugin + '/' + first, 'Updated context\n');
+      const steering = different ? 'Updated steering\n' : 'Updated context\n';
+      write(plugin + '/' + second, steering);
+      fs.chmodSync(root, 0o555);
+      try {
+        expectBuildError(
+          entry,
+          await invoke(entry, 'build'),
+          `Build output collision at '${path.join(root, first)}': both '${path.join(root, first)}' and '${path.join(root, second)}' name the same entry.`,
+        );
+        expect(read(first)).toBe(CONTEXT);
+        expect(read('gemini-extension.json')).toBe(MANIFEST);
+        expect(read(plugin + '/' + first)).toBe('Updated context\n');
+        expect(read(plugin + '/' + second)).toBe(steering);
+      } finally {
+        fs.chmodSync(root, 0o755);
+      }
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
+  it.skipIf(process.platform === 'win32').each([false, true])(
+    'protects a file reached through a nested source symlink (linked output: %s)',
+    async (linkedOutput) => {
+      gemini();
+      claude('plugins/other', 'other');
+      write('aipm.workspace.ts', WORKSPACE);
+      write('shared/nested/author.md', '# Authored context\n');
+      fs.symlinkSync('../../shared', path.join(root, 'plugins/other/resources'), 'dir');
+      fs.symlinkSync('..', path.join(root, 'shared/nested/loop'), 'dir');
+      expectPass(await invoke(entry, 'build'));
+      const destination = path.join(root, 'GEMINI.md');
+      fs.unlinkSync(destination);
+      const hardLink = linkedOutput ? path.join(root, 'shared-output.md') : destination;
+      fs.linkSync(path.join(root, 'shared/nested/author.md'), hardLink);
+      if (linkedOutput) fs.symlinkSync('shared-output.md', destination);
+
+      expectBuildError(
+        entry,
+        await invoke(entry, 'build'),
+        `Cannot change '${hardLink}': it belongs to plugin 'other'.`,
+      );
+      expect(read('shared/nested/author.md')).toBe('# Authored context\n');
+      expect(read('plugins/other/resources/nested/author.md')).toBe('# Authored context\n');
+      expect(read('GEMINI.md')).toBe('# Authored context\n');
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
   it.skipIf(process.platform === 'win32')(
     'refuses competing writes through root hard links',
     async () => {
@@ -1926,7 +2102,7 @@ export default { marketplace: { name: manifest.name } };
   );
 
   it.skipIf(process.platform === 'win32')(
-    'omits a resource linked to its previous bundle member',
+    'preserves a bundle member reached through a source symlink',
     async () => {
       gemini();
       const context = path.join(root, 'plugins/gem/GEMINI.md');
@@ -1938,14 +2114,16 @@ export default { marketplace: { name: manifest.name } };
       const beforeRebuild = tree(sources);
       const result = await invoke(entry, 'build');
 
-      expectPass(result);
-      expect(result.output).toContain('1 artifact(s)');
-      expect(fs.readdirSync(path.join(root, bundle))).toEqual(['gemini-extension.json']);
-      expect(read(bundle + 'gemini-extension.json')).toBe(MANIFEST);
-      expect(writes(result, bundle + 'gemini-extension.json')).toBe(1);
-      expect(writes(result, bundle + 'GEMINI.md')).toBe(0);
+      expectBuildError(
+        entry,
+        result,
+        `Cannot change '${path.join(root, 'dist/gemini/gem')}': it belongs to plugin 'gem'.`,
+      );
+      expect(fs.readdirSync(path.join(root, bundle))).toEqual(['GEMINI.md']);
+      expect(read(bundle + 'GEMINI.md')).toBe('Previous context\n');
+      expect(read('plugins/gem/GEMINI.md')).toBe('Previous context\n');
+      expect(result.mutations).toEqual([]);
       expect(tree(sources)).toEqual(beforeRebuild);
-      expectPass(await invoke(entry, 'validate'));
     },
     ACCEPTANCE_TIMEOUT,
   );

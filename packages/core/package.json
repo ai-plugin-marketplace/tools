@@ -19,8 +19,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc --build && pnpm run build:normalizer-bundles && api-extractor run --local",
-    "build:normalizer-bundles": "esbuild src/pipeline/normalizer-bundles.ts --bundle --platform=node --format=esm --sourcemap --target=node20 --external:yaml --external:zod --outfile=dist/pipeline/normalizer-bundles.js",
+    "build": "tsc --build && api-extractor run --local",
     "check": "nx run-many --targets=check:typecheck,check:lint-ts,check:api-report,test --projects=@ai-plugin-marketplace/core",
     "check:typecheck": "tsc --build",
     "check:lint-ts": "eslint src",
@@ -40,8 +39,7 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
-    "@types/semver": "^7.7.1",
-    "esbuild": "^0.27.7"
+    "@types/semver": "^7.7.1"
   },
   "publishConfig": {
     "access": "public"

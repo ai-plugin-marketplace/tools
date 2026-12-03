@@ -44,7 +44,7 @@ const filesystem = vi.hoisted(() => ({
   normalizedRoot: '',
   caseInsensitiveRoot: '',
   canonicalCaseRoot: '',
-  insensitiveScratch: false,
+  insensitiveScratch: '',
   unlistableDirectory: '',
   unsearchableDirectory: '',
 }));
@@ -54,7 +54,11 @@ vi.mock('node:fs', async (importOriginal) => {
   // Model canonical-equivalent lookups, on Linux.
   const fold = (name: string): string => name.toLowerCase().replaceAll('ς', 'σ');
   const spelling = (file: unknown): unknown => {
-    if (typeof file === 'string' && filesystem.insensitiveScratch) {
+    if (
+      typeof file === 'string' &&
+      filesystem.insensitiveScratch !== '' &&
+      file.startsWith(filesystem.insensitiveScratch + path.sep)
+    ) {
       const parts = file.split(path.sep);
       const scratch = parts.findIndex((part) => /^aipm-(build|root|freshness)-/.test(part));
       if (scratch !== -1) {
@@ -142,7 +146,10 @@ vi.mock('node:fs', async (importOriginal) => {
       new Proxy(lookup(fs.lstatSync), {
         apply(target, receiver, args: unknown[]) {
           if (cannotSearch(args[0]))
-            throw Object.assign(new Error('EACCES: cannot search directory'), { code: 'EACCES' });
+            throw Object.assign(new Error('EACCES: cannot search directory'), {
+              code: 'EACCES',
+              path: args[0],
+            });
           return Reflect.apply(target, receiver, args) as ReturnType<typeof target>;
         },
       }),
@@ -632,7 +639,7 @@ describe('runBuild — output ownership across phases', () => {
     }
   });
 
-  it('copies an earlier bundle resource on a clean build and on rebuild', async () => {
+  it('copies an earlier bundle resource and protects it on rebuild', async () => {
     repo = synthRegistryRepo([geminiPlugin('gem'), kiroPlugin('kir')], WORKSPACE);
     const root = repo.repoRoot;
     const pluginRoot = path.join(root, 'plugins');
@@ -640,29 +647,31 @@ describe('runBuild — output ownership across phases', () => {
     fs.mkdirSync(steering);
     fs.symlinkSync('../../../dist/gemini/gem/GEMINI.md', path.join(steering, 'context.md'), 'file');
     const before = snapshotTree(pluginRoot);
-    for (const bytes of ['# gem\n', '# Updated Gemini context\n']) {
-      if (bytes !== '# gem\n') {
-        fs.writeFileSync(path.join(pluginRoot, 'gem', 'GEMINI.md'), bytes);
-      }
-      await build(root, { failFast: true });
-      for (const file of [
-        'dist/gemini/gem/GEMINI.md',
-        'dist/kiro/kir/steering/context.md',
-        'steering/context.md',
-      ]) {
-        expect(fs.readFileSync(path.join(root, file), 'utf-8')).toBe(bytes);
-      }
-      expect(readSidecarPaths(root)).toEqual([
-        'GEMINI.md',
-        'commands/hello.toml',
-        'gemini-extension.json',
-        'mcp.json',
-        'plugin.json',
-        'steering/context.md',
-      ]);
-      expect((await runValidate(root, { ci: true })).findings).toEqual([]);
-      if (bytes === '# gem\n') expect(snapshotTree(pluginRoot)).toEqual(before);
+    await build(root, { failFast: true });
+    for (const file of [
+      'dist/gemini/gem/GEMINI.md',
+      'dist/kiro/kir/steering/context.md',
+      'steering/context.md',
+    ]) {
+      expect(fs.readFileSync(path.join(root, file), 'utf-8')).toBe('# gem\n');
     }
+    expect(readSidecarPaths(root)).toEqual([
+      'GEMINI.md',
+      'commands/hello.toml',
+      'gemini-extension.json',
+      'mcp.json',
+      'plugin.json',
+      'steering/context.md',
+    ]);
+    expect((await runValidate(root, { ci: true })).findings).toEqual([]);
+    expect(snapshotTree(pluginRoot)).toEqual(before);
+
+    fs.writeFileSync(path.join(pluginRoot, 'gem', 'GEMINI.md'), '# Updated Gemini context\n');
+    await expect(build(root, { failFast: true })).rejects.toThrow(
+      `Cannot change '${path.join(root, 'dist/gemini/gem')}': it belongs to plugin 'kir'.`,
+    );
+    expect(fs.readFileSync(path.join(steering, 'context.md'), 'utf-8')).toBe('# gem\n');
+    expect(fs.readFileSync(path.join(root, 'steering/context.md'), 'utf-8')).toBe('# gem\n');
   });
 
   it('refuses the selected plugin when its container cannot be inventoried', async () => {
@@ -1237,7 +1246,7 @@ describe('runBuild — staged bundle destinations and inputs', () => {
     vi.unstubAllEnvs();
     filesystem.caseInsensitiveRoot = '';
     filesystem.canonicalCaseRoot = '';
-    filesystem.insensitiveScratch = false;
+    filesystem.insensitiveScratch = '';
     filesystem.normalizedRoot = '';
     filesystem.unlistableDirectory = '';
     filesystem.unsearchableDirectory = '';
@@ -1355,16 +1364,23 @@ describe('runBuild — staged bundle destinations and inputs', () => {
       const root = repo.repoRoot;
       const plugins = path.join(root, 'plugins');
       const before = tree(plugins);
-      filesystem.insensitiveScratch = true;
-      repositoryMutations(root);
-      await build(root, { failFast: true });
-      for (const [rel, bytes] of Object.entries(authored)) {
-        const file = path.join(root, 'dist', 'gemini', 'gem', rel);
-        expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
-        expect(writeCount(file)).toBe(1);
+      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-folding-scratch-'));
+      filesystem.insensitiveScratch = scratch;
+      vi.stubEnv('TMPDIR', scratch);
+      try {
+        repositoryMutations(root);
+        await build(root, { failFast: true });
+        for (const [rel, bytes] of Object.entries(authored)) {
+          const file = path.join(root, 'dist', 'gemini', 'gem', rel);
+          expect(fs.readFileSync(file, 'utf-8')).toBe(bytes);
+          expect(writeCount(file)).toBe(1);
+        }
+        expect(tree(plugins)).toEqual(before);
+        expect((await runValidate(root, { ci: true })).findings).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(scratch, { recursive: true, force: true });
       }
-      expect(tree(plugins)).toEqual(before);
-      expect((await runValidate(root, { ci: true })).findings).toEqual([]);
     },
   );
 
@@ -1596,7 +1612,7 @@ describe('runBuild — staged bundle destinations and inputs', () => {
   );
 
   it.skipIf(process.platform === 'win32')(
-    'keeps a linked bundle input regenerated at the same path',
+    'protects a linked bundle input from replacement',
     async () => {
       repo = synthRegistryRepo([geminiPlugin('gem'), kiroPlugin('kir')]);
       const root = repo.repoRoot;
@@ -1615,19 +1631,14 @@ describe('runBuild — staged bundle destinations and inputs', () => {
       const before = tree(root, ['dist']);
       repositoryMutations(root);
 
-      const results = await build(root, { failFast: true });
-
-      expect(results.map(({ plugin, artifacts }) => [plugin, artifacts.length])).toEqual([
-        ['gem', 3],
-        ['kir', 2],
-      ]);
-      expect([power, context].map(writeCount)).toEqual([1, 1]);
+      await expect(build(root, { failFast: true })).rejects.toThrow(
+        `Cannot change '${path.dirname(power)}': it belongs to plugin 'gem'.`,
+      );
+      expect([power, context].map(writeCount)).toEqual([0, 0]);
       expect(fs.readFileSync(power, 'utf-8')).toBe(bytes);
-      expect(fs.readFileSync(context, 'utf-8')).toBe(bytes);
       expect(fs.readFileSync(input, 'utf-8')).toBe(bytes);
-      expect(fs.existsSync(marker)).toBe(false);
+      expect(fs.readFileSync(marker, 'utf-8')).toBe('previous bundle\n');
       expect(tree(root, ['dist'])).toEqual(before);
-      expect((await runValidate(root, { ci: true })).findings).toEqual([]);
     },
   );
 
@@ -1798,32 +1809,39 @@ describe('runBuild — staged bundle destinations and inputs', () => {
     );
   });
 
-  it('lists the parent of an earlier bundle before emission on clean builds and rebuilds', async () => {
+  it('lists a pending bundle through a source symlink and protects the directory on rebuild', async () => {
     repo = synthRegistryRepo([geminiPlugin('gem'), kiroPlugin('kir')]);
     const root = repo.repoRoot;
     const plugins = path.join(root, 'plugins');
     fs.symlinkSync('../../dist/gemini', path.join(plugins, 'kir', 'steering'), 'dir');
-    for (const bytes of ['# gem\n', '# New context\n']) {
-      fs.writeFileSync(path.join(plugins, 'gem', 'GEMINI.md'), bytes);
-      const authored = tree(plugins);
-      repositoryMutations(root);
-      await build(root, { failFast: true });
-      const steering = path.join(root, 'dist', 'kiro', 'kir', 'steering', 'gem');
-      for (const [rel, expected] of [
-        ['GEMINI.md', bytes],
-        ['gemini-extension.json', '{\n  "name": "gem",\n  "version": "0.0.1"\n}\n'],
-        ['commands/hello.toml', 'description = "hi"\n'],
-      ] as const) {
-        const file = path.join(steering, rel);
-        expect(fs.readFileSync(file, 'utf-8')).toBe(expected);
-        expect(writeCount(file)).toBe(1);
-      }
-      expect(tree(plugins)).toEqual(authored);
-      expect((await runValidate(root, { ci: true })).findings).toEqual([]);
+    const authored = tree(plugins);
+    repositoryMutations(root);
+    await build(root, { failFast: true });
+    const steering = path.join(root, 'dist', 'kiro', 'kir', 'steering', 'gem');
+    for (const [rel, expected] of [
+      ['GEMINI.md', '# gem\n'],
+      ['gemini-extension.json', '{\n  "name": "gem",\n  "version": "0.0.1"\n}\n'],
+      ['commands/hello.toml', 'description = "hi"\n'],
+    ] as const) {
+      const file = path.join(steering, rel);
+      expect(fs.readFileSync(file, 'utf-8')).toBe(expected);
+      expect(writeCount(file)).toBe(1);
     }
+    expect(tree(plugins)).toEqual(authored);
+    expect((await runValidate(root, { ci: true })).findings).toEqual([]);
+
+    fs.writeFileSync(path.join(plugins, 'gem', 'GEMINI.md'), '# New context\n');
+    const updated = tree(plugins);
+    await expect(build(root, { failFast: true })).rejects.toThrow(
+      `Cannot create output in '${path.join(root, 'dist/gemini')}': it belongs to plugin 'kir'.`,
+    );
+    expect(fs.readFileSync(path.join(plugins, 'kir/steering/gem/GEMINI.md'), 'utf-8')).toBe(
+      '# gem\n',
+    );
+    expect(tree(plugins)).toEqual(updated);
   });
 
-  it('plans hooks from the current earlier bundle on clean builds and rebuilds', async () => {
+  it('plans hooks from the current earlier bundle and protects the linked input on rebuild', async () => {
     const gem = geminiPlugin('gem');
     const empty = 'schemaVersion: "0.1.0"\nhooks: {}\n';
     repo = synthRegistryRepo([
@@ -1841,43 +1859,44 @@ describe('runBuild — staged bundle destinations and inputs', () => {
     fs.mkdirSync(hookDir);
     const inputLink = path.join(hookDir, 'claude.yaml');
     fs.symlinkSync('../../../dist/gemini/gem/skills/demo/hooks.yaml', inputLink, 'file');
-    for (const [yaml, json] of [
-      [empty, EMPTY_CLAUDE_HOOKS_JSON],
-      [
-        'hooks:\n  PostToolUse:\n    - matcher: Bash\n      hooks:\n        - { type: command, command: echo rebuilt }\n',
-        '{\n  "hooks": {\n    "PostToolUse": [\n      {\n        "matcher": "Bash",\n        "hooks": [\n          {\n            "type": "command",\n            "command": "echo rebuilt"\n          }\n        ]\n      }\n    ]\n  }\n}\n',
-      ],
-    ] as const) {
-      fs.writeFileSync(authoredFile, yaml);
-      const gemBefore = tree(path.join(plugins, 'gem'));
-      const linkBefore = tree(inputLink);
-      const mutations = repositoryMutations(root);
-      await expect(build(root, { failFast: true })).rejects.toThrow(
-        '[zed] schema-invalid: hooks/hooks.json was generated from hooks/claude.yaml',
-      );
-      const output = path.join(hookDir, 'hooks.json');
-      expect(fs.readFileSync(output, 'utf-8')).toBe(json);
-      expect(writeCount(output)).toBe(1);
-      expect(fs.readFileSync(output + '.generated', 'utf-8')).toBe(
-        '# Generated by @ai-plugin-marketplace/cli. Do not edit directly.\n' +
-          '# Edit the source file listed in the sentinel and run `aipm build`.\n' +
-          '# source: hooks/claude.yaml\n' +
-          `# version: ${getGeneratorVersion()}\n`,
-      );
-      expect(
-        mutations().filter((file) => file === 'plugins/zed/hooks/hooks.json.generated'),
-      ).toHaveLength(yaml === empty ? 1 : 0);
-      expect(tree(path.join(plugins, 'gem'))).toEqual(gemBefore);
-      expect(tree(inputLink)).toEqual(linkBefore);
-      const { findings } = await runValidate(root, { ci: true });
-      expect(findings.map(({ code }) => code)).toEqual(['schema-invalid']);
-      expect(findings[0]?.message).toContain(
-        'hooks/hooks.json was generated from hooks/claude.yaml',
-      );
-    }
+    const gemBefore = tree(path.join(plugins, 'gem'));
+    const linkBefore = tree(inputLink);
+    const mutations = repositoryMutations(root);
+    await expect(build(root, { failFast: true })).rejects.toThrow(
+      '[zed] schema-invalid: hooks/hooks.json was generated from hooks/claude.yaml',
+    );
+    const output = path.join(hookDir, 'hooks.json');
+    expect(fs.readFileSync(output, 'utf-8')).toBe(EMPTY_CLAUDE_HOOKS_JSON);
+    expect(writeCount(output)).toBe(1);
+    expect(fs.readFileSync(output + '.generated', 'utf-8')).toBe(
+      '# Generated by @ai-plugin-marketplace/cli. Do not edit directly.\n' +
+        '# Edit the source file listed in the sentinel and run `aipm build`.\n' +
+        '# source: hooks/claude.yaml\n' +
+        `# version: ${getGeneratorVersion()}\n`,
+    );
+    expect(
+      mutations().filter((file) => file === 'plugins/zed/hooks/hooks.json.generated'),
+    ).toHaveLength(1);
+    expect(tree(path.join(plugins, 'gem'))).toEqual(gemBefore);
+    expect(tree(inputLink)).toEqual(linkBefore);
+    const { findings } = await runValidate(root, { ci: true });
+    expect(findings.map(({ code }) => code)).toEqual(['schema-invalid']);
+    expect(findings[0]?.message).toContain('hooks/hooks.json was generated from hooks/claude.yaml');
+
+    fs.writeFileSync(
+      authoredFile,
+      'hooks:\n  PostToolUse:\n    - matcher: Bash\n      hooks:\n        - { type: command, command: echo rebuilt }\n',
+    );
+    const rebuildMutations = repositoryMutations(root);
+    await expect(build(root, { failFast: true })).rejects.toThrow(
+      `Cannot change '${path.join(root, 'dist/gemini/gem')}': it belongs to plugin 'zed'.`,
+    );
+    expect(fs.readFileSync(inputLink, 'utf-8')).toBe(empty);
+    expect(fs.readFileSync(output, 'utf-8')).toBe(EMPTY_CLAUDE_HOOKS_JSON);
+    expect(rebuildMutations()).toEqual([]);
   });
 
-  it('skips optional resources behind a directory that cannot be searched', async () => {
+  it('refuses a source symlink whose target cannot be inventoried', async () => {
     const gem = geminiPlugin('gem');
     repo = synthRegistryRepo([gem]);
     const root = repo.repoRoot;
@@ -1891,16 +1910,12 @@ describe('runBuild — staged bundle destinations and inputs', () => {
     const authored = tree(plugin);
     const privateBefore = tree(inaccessible);
     filesystem.unsearchableDirectory = inaccessible;
-    repositoryMutations(root);
-    await build(root, { failFast: true });
-    const output = path.join(root, 'dist', 'gemini', 'gem');
-    expect(fs.existsSync(path.join(output, 'GEMINI.md'))).toBe(false);
-    const manifest = path.join(output, 'gemini-extension.json');
-    expect(fs.readFileSync(manifest, 'utf-8')).toBe(
-      '{\n  "name": "gem",\n  "version": "0.0.1"\n}\n',
+    const mutations = repositoryMutations(root);
+    await expect(build(root, { failFast: true })).rejects.toThrow(
+      `Cannot determine build output ownership at '${path.join(inaccessible, 'context.md')}': access denied.`,
     );
-    expect(writeCount(manifest)).toBe(1);
-    expect((await runValidate(root, { ci: true })).findings).toEqual([]);
+    expect(mutations()).toEqual([]);
+    expect(fs.existsSync(path.join(root, 'dist'))).toBe(false);
     filesystem.unsearchableDirectory = '';
     expect(tree(plugin)).toEqual(authored);
     expect(tree(inaccessible)).toEqual(privateBefore);

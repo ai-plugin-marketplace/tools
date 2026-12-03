@@ -18,6 +18,7 @@
 
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
@@ -28,6 +29,8 @@ import {
   CURSOR_SHIM_RUNNER_SOURCE,
   PAYLOAD_ADAPTER_FILENAME,
   PAYLOAD_ADAPTER_SOURCE,
+  bundleGeminiPlugin,
+  bundleKiroPlugin,
   convertClaudeHooksYamlToCursorJson,
   cursorDocHasGatingHook,
   parseClaudeHooksYaml,
@@ -36,9 +39,7 @@ import {
 
 import type { AipmWorkspace } from '../config.js';
 
-import { BundleOutput } from './bundle-output.js';
-import { BundleSource } from './bundle-source.js';
-import { bundleGeminiPlugin, bundleKiroPlugin } from './normalizer-bundles.js';
+import { BundleInputCollision, BundleSource } from './bundle-source.js';
 import { discoverPlugins } from './discover.js';
 import { SourceIdentityGuard } from './source-identity.js';
 import type { Discovery } from './discover.js';
@@ -290,11 +291,11 @@ export function computePluginHookArtifacts(
  * the byte-parity freshness compare (§10.5). Bundles are sentinel-less by design.
  */
 export interface DistBundle {
-  target: TargetId;
+  target: 'gemini' | 'kiro';
   /** Absolute destination directory under `dist/`. */
   destDir: string;
   /** Rebuild the bundle into the output directory, clearing it first. */
-  regenerate: (output: BundleOutput, source?: BundleSource) => void;
+  regenerate: (output: string, source?: string) => void;
 }
 
 /**
@@ -314,8 +315,8 @@ export function computeDistBundles(
     bundles.push({
       target: 'gemini',
       destDir: path.join(distDir, 'gemini', pluginName),
-      regenerate: (output, source = new BundleSource()) => {
-        bundleGeminiPlugin(pluginDir, output.root, source, output);
+      regenerate: (output, source = pluginDir) => {
+        bundleGeminiPlugin(source, output);
       },
     });
   }
@@ -324,13 +325,41 @@ export function computeDistBundles(
     bundles.push({
       target: 'kiro',
       destDir: path.join(distDir, 'kiro', pluginName),
-      regenerate: (output, source = new BundleSource()) => {
-        bundleKiroPlugin(pluginDir, output.root, source, output);
+      regenerate: (output, source = pluginDir) => {
+        bundleKiroPlugin(source, output);
       },
     });
   }
 
   return bundles;
+}
+
+/** Keep the bundler's input and output inside an exclusively allocated directory. */
+function transformBundle(
+  repoRoot: string,
+  prefix: string,
+  regenerate: (directory: string) => void,
+): { directory: string; output: string } {
+  const run = (parents?: string[]): { directory: string; output: string } => {
+    const directory = makeBuildTempDir(repoRoot, prefix, parents);
+    const output = path.join(directory, 'output');
+    try {
+      regenerate(output);
+      return { directory, output };
+    } catch (error) {
+      fs.rmSync(directory, { recursive: true, force: true });
+      throw error;
+    }
+  };
+  try {
+    return run();
+  } catch (error) {
+    if (!(error instanceof BundleInputCollision) || process.platform === 'win32') throw error;
+    const parents = ['/tmp', ...(process.platform === 'linux' ? ['/dev/shm'] : [])];
+    const alternatives = parents.filter((parent) => parent !== os.tmpdir());
+    if (alternatives.length === 0) throw error;
+    return run(alternatives);
+  }
 }
 
 // TODO(spec §4.3): sidecar sentinels for strict-schema dist artifacts (Gemini
@@ -709,7 +738,7 @@ function singleArtifactHostFinding(
 export function computeRootArtifacts(
   repoRoot: string,
   plugins: readonly RegistryPluginInfo[],
-  source = new BundleSource(),
+  source?: BundleSource,
   allowEmpty = false,
 ): RootArtifacts {
   const files: RootArtifactFile[] = [];
@@ -735,27 +764,32 @@ export function computeRootArtifacts(
     // `source` is `./<rel>` POSIX from the repo root; resolve to the absolute plugin dir.
     const pluginDir = path.resolve(repoRoot, declarer.source);
 
-    const tempDir = makeBuildTempDir(repoRoot, `aipm-root-${host}-`);
+    const { directory, output: bundleDir } = transformBundle(
+      repoRoot,
+      `aipm-root-${host}-`,
+      (bundleDir) => {
+        try {
+          const input = (source ?? new BundleSource()).materialize(
+            pluginDir,
+            path.join(path.dirname(bundleDir), 'source'),
+            host,
+          );
+          const bundle = host === 'gemini' ? bundleGeminiPlugin : bundleKiroPlugin;
+          bundle(input, bundleDir);
+        } catch (error) {
+          // An unbuilt plugin may have no resources for a host under consideration.
+          if (
+            !allowEmpty ||
+            !hasErrorCode(error, 'ENOENT') ||
+            (error as NodeJS.ErrnoException).path !== bundleDir
+          ) {
+            throw error;
+          }
+        }
+      },
+    );
     try {
-      const bundleDir = path.join(tempDir, 'bundle');
-      const output = new BundleOutput(bundleDir, true);
-      try {
-        if (host === 'gemini') {
-          bundleGeminiPlugin(pluginDir, bundleDir, source, output);
-        } else {
-          bundleKiroPlugin(pluginDir, bundleDir, source, output);
-        }
-      } catch (error) {
-        // An unbuilt plugin may have no resources for a host under consideration.
-        if (
-          !allowEmpty ||
-          !hasErrorCode(error, 'ENOENT') ||
-          (error as NodeJS.ErrnoException).path !== bundleDir
-        ) {
-          throw error;
-        }
-      }
-      for (const rel of collectFilesRelative(bundleDir, output)) {
+      for (const rel of collectFilesRelative(bundleDir)) {
         // Tracked set is POSIX-separated (stable across platforms; the freshness oracle and
         // sidecar compare against this exact form).
         const relPosix = rel.split(path.sep).join('/');
@@ -763,11 +797,11 @@ export function computeRootArtifacts(
           relPath: relPosix,
           owner: host,
           plugin: declarer.name,
-          content: fs.readFileSync(output.pathFor(path.join(bundleDir, rel))),
+          content: fs.readFileSync(path.join(bundleDir, rel)),
         });
       }
     } finally {
-      fs.rmSync(tempDir, { recursive: true, force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
     }
   }
 
@@ -807,6 +841,7 @@ export function planRootArtifacts(
   files: PlannedRootFile[];
   findings: Finding[];
   conflicts: Finding[];
+  conflictingLocations: OutputPath[];
   records: RootArtifactFile[];
 } {
   const priorEntries = new Set(
@@ -889,8 +924,12 @@ export function planRootArtifacts(
   }
 
   const files: PlannedRootFile[] = [];
+  const conflictingLocations: OutputPath[] = [];
   for (const group of groups.values()) {
-    if (group.some(({ file }) => conflictingFiles.has(file))) continue;
+    if (group.some(({ file }) => conflictingFiles.has(file))) {
+      conflictingLocations.push(...group.map(({ location }) => location));
+      continue;
+    }
     const eligible = group.filter(({ file }) => !collidedOwners.has(file.owner));
     const writer = eligible[0];
     if (writer === undefined) continue;
@@ -904,7 +943,7 @@ export function planRootArtifacts(
   const records = [...artifacts.files, ...registryFiles].filter(
     (file) => !collidedOwners.has(file.owner) && !conflictingFiles.has(file),
   );
-  return { files, findings, conflicts, records };
+  return { files, findings, conflicts, conflictingLocations, records };
 }
 
 /**
@@ -951,12 +990,12 @@ export function readRootManifestPaths(repoRoot: string, checkAccess = false): st
 }
 
 /** Collect every file path under `dir`, relative to `dir`. Returns `[]` if `dir` is absent. */
-export function collectFilesRelative(dir: string, output = new BundleOutput(dir)): string[] {
-  if (!fs.existsSync(output.pathFor(dir))) return [];
+export function collectFilesRelative(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
   const out: string[] = [];
-  for (const entry of output.entries(dir)) {
-    if (entry.directory) {
-      for (const sub of collectFilesRelative(path.join(dir, entry.name), output)) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      for (const sub of collectFilesRelative(path.join(dir, entry.name))) {
         out.push(path.join(entry.name, sub));
       }
     } else {
@@ -1111,7 +1150,7 @@ function differentOutput(first: FileWriter, second: FileWriter): boolean {
 }
 
 interface StagedBundle {
-  output: BundleOutput | undefined;
+  output: string | undefined;
   location: OutputPath;
   contributor: string;
 }
@@ -1408,20 +1447,20 @@ function planOutputCleanup(
 
 /** Install bundle members in an empty directory on the output filesystem. */
 function stageBundle(
-  output: BundleOutput,
+  output: string,
   destination: string,
   location: OutputPath,
   contributor: string,
 ): void {
   const contributors = new Map<bigint, string>();
   const copy = (directory: string, parent: string): void => {
-    for (const member of output.entries(directory)) {
+    for (const member of fs.readdirSync(directory, { withFileTypes: true })) {
       const logical = path.join(directory, member.name);
-      const source = output.pathFor(logical);
+      const source = logical;
       const into = path.join(parent, member.name);
-      const relative = path.relative(output.root, logical);
+      const relative = path.relative(output, logical);
       try {
-        if (member.directory) fs.mkdirSync(into);
+        if (member.isDirectory()) fs.mkdirSync(into);
         else fs.copyFileSync(source, into, fs.constants.COPYFILE_EXCL);
         contributors.set(fs.lstatSync(into, { bigint: true }).ino, relative);
       } catch (error) {
@@ -1433,16 +1472,16 @@ function stageBundle(
           new Error(
             `Build output collision at '${path.join(location.path, first)}': ${contributor} contains '${first}' and '${relative}'.`,
           );
-        if (member.directory !== existing.isDirectory()) throw conflict();
-        if (!member.directory) {
+        if (member.isDirectory() !== existing.isDirectory()) throw conflict();
+        if (!member.isDirectory()) {
           if (!fs.readFileSync(into).equals(fs.readFileSync(source))) throw conflict();
           continue;
         }
       }
-      if (member.directory) copy(logical, into);
+      if (member.isDirectory()) copy(logical, into);
     }
   };
-  copy(output.root, destination);
+  copy(output, destination);
 }
 
 /** Describe a bundle using its staged directory entries and native lookups. */
@@ -1464,7 +1503,7 @@ function installedBundle(source: string, name: string): StagedBundleEntry {
 }
 
 function copyBundle(
-  output: BundleOutput,
+  output: string,
   destination: string,
   contributor: string,
   guard: SourceIdentityGuard,
@@ -1481,14 +1520,14 @@ function copyBundle(
       guard.checkCreateParent(path.dirname(destination));
       fs.mkdirSync(destination, { recursive: true });
     }
-    for (const member of output.entries(directory)) {
+    for (const member of fs.readdirSync(directory, { withFileTypes: true })) {
       const stagedPath = path.join(directory, member.name);
       const file = path.join(destination, member.name);
-      if (member.directory) {
+      if (member.isDirectory()) {
         copy(stagedPath, file);
         continue;
       }
-      const source = output.pathFor(stagedPath);
+      const source = stagedPath;
       const entry = fs.lstatSync(file, { throwIfNoEntry: false });
       if (entry === undefined) {
         guard.checkCreateParent(path.dirname(file));
@@ -1499,7 +1538,7 @@ function copyBundle(
     }
   };
 
-  if (fs.existsSync(output.root)) copy(output.root, destination);
+  if (fs.existsSync(output)) copy(output, destination);
 }
 
 function emitBundle(
@@ -1596,6 +1635,7 @@ interface WorkspaceOutput {
   orphans: string[];
   findings: Finding[];
   conflicts: Finding[];
+  conflictingLocations: OutputPath[];
   artifacts: GeneratedFile[];
 }
 
@@ -1661,6 +1701,7 @@ function planWorkspaceOutput(
     artifacts,
     findings: root.findings,
     conflicts: root.conflicts,
+    conflictingLocations: root.conflictingLocations,
     orphans: [
       ...priorTracked.map((rel) => path.join(repoRoot, rel)),
       ...managedVendorRegistryPaths(repoRoot),
@@ -1956,6 +1997,7 @@ async function buildWithPreflight(
       child = parent.path;
     }
   };
+  let currentBundle: { location: OutputPath; output: string } | undefined;
   const source = new BundleSource(
     (src, optional) => {
       let location: OutputPath;
@@ -1973,6 +2015,10 @@ async function buildWithPreflight(
       }
       if (!optional) bundleInputs.push(location);
       const { destination, blockedBy, entry } = location;
+      if (currentBundle !== undefined && containsPath(currentBundle.location.entry, destination)) {
+        const relative = path.relative(currentBundle.location.entry.path, destination.path);
+        return { path: path.join(currentBundle.output, relative), pending: true };
+      }
       if (blockedBy !== undefined) {
         if (optional) return undefined;
         return { path: src };
@@ -2069,56 +2115,49 @@ async function buildWithPreflight(
         );
       }
       writers.push(writer);
-      const into = path.join(makeStagingDirectory(), String(stagedBundles.size));
-      const preview = (source: string, name: string): StagedBundleEntry => ({
-        name,
-        source: output.pathFor(source),
-        ...(fs.lstatSync(output.pathFor(source)).isDirectory()
-          ? {
-              directory: {
-                names: () => output.entries(source).map(({ name }) => name),
-                lookup: (name: string) => {
-                  const child = path.join(source, name);
-                  return fs.existsSync(output.pathFor(child)) ? preview(child, name) : undefined;
-                },
-              },
-            }
-          : {}),
-      });
       const name = path.basename(location.entry.path);
-      const output = new BundleOutput(into, true, () => {
-        if (staged.bundles.get(location.entry.identity) !== null) return;
-        staged.bundles.set(location.entry.identity, preview(into, name));
-        stageName(location.entry.path);
-      });
       staged.bundles.set(location.entry.identity, null);
-      bundle.regenerate(output, source);
-      let installed: BundleOutput | undefined;
-      if (fs.existsSync(into)) {
-        const parent = path.dirname(location.entry.path);
-        if (!fs.existsSync(parent)) {
-          guard.checkCreateParent(parent);
-          fs.mkdirSync(parent, { recursive: true });
-        }
-        // The parent may have been created while staging an earlier bundle.
-        const local = bundlesOnDisk.file(paths.locate(bundle.destDir, false).entry);
+      const transform = transformBundle(repoRoot, 'aipm-build-', (into) => {
+        currentBundle = { location, output: into };
         try {
-          fs.mkdirSync(local);
-          bundleClaims.set(paths.locate(local).entry.identity, contributor);
-        } catch (error) {
-          if (!hasErrorCode(error, 'EEXIST')) throw error;
-          const first = bundleClaims.get(paths.locate(local).entry.identity);
-          if (first === undefined) throw error;
-          throw new Error(
-            `Build output collision at '${location.path}': ${first} and ${contributor}.`,
+          bundle.regenerate(
+            into,
+            source.materialize(pluginDir, path.join(path.dirname(into), 'source'), bundle.target),
           );
+        } finally {
+          currentBundle = undefined;
         }
-        stageBundle(output, local, location, contributor);
-        installed = new BundleOutput(local);
-        const members = installedBundle(local, name);
-        staged.bundles.set(location.entry.identity, members);
-        staged.bundles.set(paths.locate(bundle.destDir, false).entry.identity, members);
-        stageName(location.entry.path);
+      });
+      let installed: string | undefined;
+      try {
+        if (fs.existsSync(transform.output)) {
+          const parent = path.dirname(location.entry.path);
+          if (!fs.existsSync(parent)) {
+            guard.checkCreateParent(parent);
+            fs.mkdirSync(parent, { recursive: true });
+          }
+          // The parent may have been created while staging an earlier bundle.
+          const local = bundlesOnDisk.file(paths.locate(bundle.destDir, false).entry);
+          try {
+            fs.mkdirSync(local);
+            bundleClaims.set(paths.locate(local).entry.identity, contributor);
+          } catch (error) {
+            if (!hasErrorCode(error, 'EEXIST')) throw error;
+            const first = bundleClaims.get(paths.locate(local).entry.identity);
+            if (first === undefined) throw error;
+            throw new Error(
+              `Build output collision at '${location.path}': ${first} and ${contributor}.`,
+            );
+          }
+          stageBundle(transform.output, local, location, contributor);
+          installed = local;
+          const members = installedBundle(local, name);
+          staged.bundles.set(location.entry.identity, members);
+          staged.bundles.set(paths.locate(bundle.destDir, false).entry.identity, members);
+          stageName(location.entry.path);
+        }
+      } finally {
+        fs.rmSync(transform.directory, { recursive: true, force: true });
       }
       stagedBundles.set(bundle, { output: installed, location, contributor });
     }
@@ -2178,13 +2217,14 @@ async function buildWithPreflight(
   if (single !== undefined) single.durationMs += performance.now() - siblingDiscoveryStart;
 
   planOutputCleanup(writers, [], sources, bundleInputs, paths, staged);
+  for (const { location } of stagedBundles.values()) guard.checkTree(location.path);
 
   // Look up each spelling again once earlier writers have created their entries.
   const emitted = new Map<string, FileWriter>();
   const emit = (writer: FileWriter | undefined, resolver = paths): void => {
     if (writer === undefined) return;
     for (const location of writer.locations) {
-      const { destination } = resolver.locate(location.path);
+      const { destination, entry } = resolver.locate(location.path);
       if (destination.stat !== undefined) {
         const previous = emitted.get(destination.identity);
         if (previous !== undefined) {
@@ -2198,6 +2238,7 @@ async function buildWithPreflight(
         }
       }
       guard.check(location.path, writer.kind === 'hook' ? location.path : undefined);
+      if (entry.stat?.isSymbolicLink()) guard.check(destination.path);
       if (writer.kind !== 'hook') guard.checkCreateParent(path.dirname(location.path));
       writer.emit(location.path);
       emitted.set(resolver.locate(location.path).destination.identity, writer);
@@ -2306,6 +2347,40 @@ async function buildWithPreflight(
           ? undefined
           : computeRootArtifacts(repoRoot, installedPlugins, source)),
     );
+    const workspaceOnDisk = new OutputStaging(installedPaths, guard);
+    const existingClaims = new Map<string, string>();
+    const claimExistingOutput = (location: OutputPath, error: unknown): boolean => {
+      if (!hasErrorCode(error, 'EACCES', 'EPERM', 'EROFS')) return false;
+      const entry = fs.lstatSync(location.path, { bigint: true, throwIfNoEntry: false });
+      if (!entry?.isFile()) return false;
+      guard.check(location.path);
+      const parent = installedPaths.locate(path.dirname(location.path)).destination;
+      const key = `${parent.identity}/${String(entry.dev)}:${String(entry.ino)}`;
+      const first = existingClaims.get(key);
+      if (first !== undefined && path.basename(first) !== path.basename(location.path)) {
+        throw new Error(
+          `Build output collision at '${first}': both '${first}' and '${location.path}' name the same entry.`,
+        );
+      }
+      existingClaims.set(key, location.path);
+      return true;
+    };
+    if (output.conflicts.length > 0) {
+      try {
+        for (const location of output.conflictingLocations) {
+          if (!location.entry.stat?.isFile()) continue;
+          try {
+            workspaceOnDisk.file(location.destination);
+          } catch (error) {
+            if (hasErrorCode(error, 'EACCES', 'EPERM', 'EROFS')) {
+              claimExistingOutput(location, error);
+            }
+          }
+        }
+      } finally {
+        workspaceOnDisk.remove();
+      }
+    }
     assertBuildValidation([...output.conflicts, ...(opts?.failFast ? output.findings : [])]);
     const installedWriters: PlannedWriter[] = writers.flatMap((writer): PlannedWriter[] => {
       if (writer.kind === 'bundle' && writer.reserved) return [];
@@ -2343,7 +2418,6 @@ async function buildWithPreflight(
       staged,
       shared,
     );
-    const workspaceOnDisk = new OutputStaging(installedPaths, guard);
     const duplicates = new Set<OutputPath>();
     try {
       const claimed = new Map<string, { writer: FileWriter; location: OutputPath }>();
@@ -2369,12 +2443,7 @@ async function buildWithPreflight(
               }
             });
           } catch (error) {
-            if (
-              !hasErrorCode(error, 'EACCES', 'EPERM', 'EROFS') ||
-              !fs.lstatSync(location.path, { throwIfNoEntry: false })?.isFile()
-            )
-              throw error;
-            // An existing output can still be updated when its directory rejects staging.
+            if (!claimExistingOutput(location, error)) throw error;
             continue;
           }
           try {
@@ -2492,14 +2561,19 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
  * responsible for removing it. Used by the freshness check (§10.5) to byte-compare against the
  * on-disk bundle without disturbing it.
  */
-export function regenerateBundleToTemp(bundle: DistBundle, repoRoot: string): BundleOutput {
-  const tempDir = makeBuildTempDir(repoRoot, 'aipm-freshness-');
-  try {
-    const output = new BundleOutput(tempDir, true);
-    bundle.regenerate(output);
-    return output;
-  } catch (error) {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-    throw error;
-  }
+export function regenerateBundleToTemp(
+  bundle: DistBundle,
+  pluginDir: string,
+  repoRoot: string,
+): { directory: string; output: string } {
+  return transformBundle(repoRoot, 'aipm-freshness-', (output) => {
+    bundle.regenerate(
+      output,
+      new BundleSource().materialize(
+        pluginDir,
+        path.join(path.dirname(output), 'source'),
+        bundle.target,
+      ),
+    );
+  });
 }

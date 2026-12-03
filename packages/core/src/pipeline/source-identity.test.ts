@@ -113,7 +113,7 @@ describe('source identity across built entry points', () => {
       },
     );
 
-    it.skipIf(process.platform === 'win32')(
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
       `${entry} updates existing root outputs without directory write access`,
       async () => {
         const repo = synthRegistryRepo([gemini('gem')], { name: 'Fixture' });
@@ -129,8 +129,13 @@ describe('source identity across built entry points', () => {
               encoding: 'utf8',
             });
             expect(result.status).toBe(0);
+            expect(result.stdout).toBe('Built 1 plugin(s), 5 artifact(s).\nOK — no findings.\n');
+            expect(result.stderr).toBe('');
           }
           expect(fs.readFileSync(file, 'utf8')).toBe('# updated\n');
+          expect(fs.readFileSync(path.join(repo.repoRoot, 'gemini-extension.json'), 'utf8')).toBe(
+            '{"name":"gem","version":"0.0.1"}\n',
+          );
           expect(
             fs.readFileSync(path.join(repo.repoRoot, 'dist', 'gemini', 'gem', 'GEMINI.md'), 'utf8'),
           ).toBe('# updated\n');

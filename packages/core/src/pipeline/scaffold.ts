@@ -480,9 +480,10 @@ function numbersRoundTrip(json: string): boolean {
 }
 
 /** Whether a shared manifest lacks a top-level `version` that the scaffold would supply. */
-function lacksScaffoldVersion(existingJson: string, scaffoldJson: string): boolean {
+export function lacksScaffoldVersion(existingJson: RepositoryText, scaffoldJson: string): boolean {
+  const text = repositoryText(existingJson);
   try {
-    const existing: unknown = JSON.parse(existingJson);
+    const existing: unknown = JSON.parse(text);
     const scaffold: unknown = JSON.parse(scaffoldJson);
     const has = (v: unknown): boolean =>
       typeof v === 'object' && v !== null && !Array.isArray(v) && 'version' in v;
@@ -513,17 +514,18 @@ const SHARED_SCAFFOLD_FILES: ReadonlySet<string> = new Set([
  * Existing values are never changed. A missing `version`
  * takes `version` (the version the plugin's config resolves to), never the scaffold's starter.
  */
-function fillMissingJsonFields(
-  existingJson: string,
+export function fillMissingJsonFields(
+  existingJson: RepositoryText,
   scaffoldJson: string,
   version: string | undefined,
 ): { readonly content: string } | 'unchanged' | 'lossy' {
+  const text = repositoryText(existingJson);
   const isObject = (v: unknown): v is Record<string, unknown> =>
     typeof v === 'object' && v !== null && !Array.isArray(v);
   let existing: unknown;
   let scaffold: unknown;
   try {
-    existing = JSON.parse(existingJson);
+    existing = JSON.parse(text);
     scaffold = JSON.parse(scaffoldJson);
   } catch {
     return 'unchanged';
@@ -549,9 +551,7 @@ function fillMissingJsonFields(
     }
   }
   if (!changed) return 'unchanged';
-  return numbersRoundTrip(existingJson)
-    ? { content: `${JSON.stringify(merged, null, 2)}\n` }
-    : 'lossy';
+  return numbersRoundTrip(text) ? { content: `${JSON.stringify(merged, null, 2)}\n` } : 'lossy';
 }
 
 /**
@@ -789,7 +789,7 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
     // Plugins, say) gets the fields this target needs and lacks; existing values never change.
     let filled: { readonly content: string } | 'unchanged' | 'lossy' = 'unchanged';
     if (SHARED_SCAFFOLD_FILES.has(file.path)) {
-      const existing = repositoryText(fs.readFileSync(abs, 'utf-8'));
+      const existing = fs.readFileSync(abs, 'utf-8');
       const version = lacksScaffoldVersion(existing, file.content)
         ? await resolveEnvelopeVersion(file.path)
         : undefined;

@@ -408,9 +408,43 @@ function createRepositoryFs(io?: RepositoryIo) {
     return present;
   }
 
+  function checkNormalizerLookup<T>(file: string, lookup: () => T): T | undefined {
+    try {
+      return observe(file, lookup, true);
+    } catch {
+      // The normalizer still makes its own lookup and determines whether to reject.
+      return undefined;
+    }
+  }
+
+  function checkNormalizerSource(source: string): void {
+    const ancestors = new Set<string>();
+    function visit(file: string): void {
+      const entry = checkNormalizerLookup(file, () => nodeFs.lstatSync(file, { bigint: true }));
+      const stat = entry?.isSymbolicLink()
+        ? checkNormalizerLookup(file, () => nodeFs.statSync(file, { bigint: true }))
+        : entry;
+      if (!stat?.isDirectory()) return;
+
+      // Follow directory aliases while stopping links back into the current path.
+      const identity = `${String(stat.dev)}:${String(stat.ino)}`;
+      if (ancestors.has(identity)) return;
+      ancestors.add(identity);
+      const names = checkNormalizerLookup(file, () => nodeFs.readdirSync(file));
+      if (names?.length === 0) {
+        // An empty directory can be readable without allowing lookups inside it.
+        checkNormalizerLookup(file, () => nodeFs.statSync(file + path.sep + '.'));
+      }
+      for (const name of names ?? []) visit(path.join(file, name));
+      ancestors.delete(identity);
+    }
+    visit(source);
+  }
+
   function runNormalizer<T>(operation: () => T, source: string, destination?: string): T {
     if (io === undefined) return operation();
 
+    checkNormalizerSource(source);
     try {
       return operation();
     } catch (error) {

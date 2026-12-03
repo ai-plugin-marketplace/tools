@@ -73,10 +73,10 @@ Repeated failures at the same path with the same error code produce one finding.
 operation at a shared parent is reported there. Per-child and per-plugin attribution for that
 failure is outside the contract. Sibling findings after a read failure are best effort.
 
-The normalizer supplies target rules, hook transforms, scaffolds, and bundles. It uses Node’s
-filesystem exports directly. Its internal reads, subprocess reads such as Git reading
-`.gitignore`, and config-loader reads are outside the reader’s scope. Read failures surfaced
-by these calls make the build reject or produce a hard finding. The reader can use a native
+The normalizer supplies target rules, hook transforms, scaffolds, and bundles. Before it validates
+or bundles a plugin, the reader checks the source tree and follows symlinks to detect lookup errors.
+The normalizer uses Node’s filesystem exports directly. Read failures surfaced by the normalizer,
+subprocesses such as Git, or the config loader make the build reject or produce a hard finding. The reader can use a native
 copy exception and a separate source read to distinguish a bundle input error from an output
 write error. Compiled parity covers main’s Open Plugins root `plugin.json` requirement and
 Kiro’s migration advisory for a legacy `POWER.md`. It compares generated bundle trees,

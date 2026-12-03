@@ -20,8 +20,9 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  * as hard `freshness-io` findings. Native presence checks can report absence, and optional
  * reads can return no entry. Both retain their usual fallback. Other findings after a read
  * failure are best effort. The reader checks absent lookups for I/O errors and preserves the
- * native presence decision. The normalizer supplies target findings, including the migration
- * advisory for a legacy Kiro power.
+ * native presence decision. Before a normalizer validator or bundler runs, the reader checks the
+ * plugin source tree for lookup errors, including through symlinks. The normalizer supplies
+ * target findings, including the migration advisory for a legacy Kiro power.
  *
  * Filesystem findings name the path passed to the reader and have no plugin field.
  * Repeated failures with the same path and error code produce one finding. When a native

@@ -25,7 +25,11 @@ import type { blankLiteralRegions } from '../src/lint/rules/plugin-self-containm
 import { collectBodyLinks } from '../src/lint/rules/plugin-self-containment.js';
 import { hasRepoConfig, hasWorkspaceConfig } from '../src/pipeline/load-config.js';
 import { generatedArtifactMatches, parseRepositorySentinel } from '../src/pipeline/sentinel.js';
-import { parseDeclaredTargets } from '../src/pipeline/scaffold.js';
+import {
+  fillMissingJsonFields,
+  lacksScaffoldVersion,
+  parseDeclaredTargets,
+} from '../src/pipeline/scaffold.js';
 import { decideManagedFile } from '../src/pipeline/scaffold-refresh.js';
 
 type InvalidReaderMethods<Reader> = {
@@ -73,6 +77,12 @@ parseFrontmatterDocument(file, text);
 parseRepositorySentinel(text, 'sidecar');
 generatedArtifactMatches(text, '{}', 'json-field');
 collectBodyLinks(text);
+lacksScaffoldVersion(text, '{"version":"0.0.1"}');
+fillMissingJsonFields(text, '{"version":"0.0.1"}', '1.0.0');
+// @ts-expect-error Existing manifest contents come from the repository reader.
+lacksScaffoldVersion('{}', '{"version":"0.0.1"}');
+// @ts-expect-error Existing manifest contents come from the repository reader.
+fillMissingJsonFields('{}', '{"version":"0.0.1"}', '1.0.0');
 // @ts-expect-error On-disk contents come from the repository reader.
 generatedArtifactMatches('{}', '{}', 'json-field');
 // @ts-expect-error Markdown text comes from the repository reader.

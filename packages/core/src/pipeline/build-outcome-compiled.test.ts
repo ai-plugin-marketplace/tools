@@ -2716,7 +2716,7 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
   );
 
   it.skipIf(requiresPermissions)(
-    'skips a blocked rule symlink during directory entry selection',
+    'reports a blocked rule symlink and the inaccessible sibling entry',
     async () => {
       repo = synthRegistryRepo(cursorPlugins);
       const root = repo.repoRoot;
@@ -2738,7 +2738,22 @@ export default { marketplace: { name: statSync(${JSON.stringify(context)}).mode 
     `,
       );
       expect(legacy.validation).toEqual({ findings: [], passed: true });
-      expect(outcome.validation).toEqual(legacy.validation);
+      const rule = path.join(hidden, 'rule.mdc');
+      expect(outcome.validation).toStrictEqual({
+        passed: false,
+        findings: [
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `EACCES: permission denied, stat '${alias}' ('${alias}')`,
+          },
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `EACCES: permission denied, lstat '${rule}' ('${rule}')`,
+          },
+        ],
+      });
     },
   );
 
@@ -3732,6 +3747,67 @@ it.skipIf(requiresPermissions).each(['aipm.workspace.ts', 'plugins/demo/hooks/cl
       });
     } finally {
       fs.chmodSync(concealed, 0o700);
+    }
+  },
+);
+
+it.skipIf(requiresPermissions).each([
+  {
+    target: 'kiro',
+    directory: 'steering',
+    files: {
+      'plugin.json':
+        '{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"demo","version":"0.0.1","description":"Demo power","author":{"name":"Demo"},"keywords":[]}',
+    },
+  },
+  {
+    target: 'cursor',
+    directory: 'rules',
+    files: { '.cursor-plugin/plugin.json': '{"name":"demo","version":"0.0.1"}' },
+  },
+] as const)(
+  'reports a denied $target $directory lookup before normalization',
+  async ({ target, directory, files }) => {
+    repo = synthRegistryRepo([{ name: 'demo', targets: [target], files }], {
+      name: 'workspace',
+    });
+    const root = repo.repoRoot;
+    const input = path.join(root, 'plugins/demo', directory);
+    const parent = path.join(root, 'node_modules/private');
+    const source = path.join(parent, directory);
+    fs.mkdirSync(source, { recursive: true });
+    fs.symlinkSync(source, input, 'dir');
+    fs.symlinkSync('.', path.join(root, 'plugins/demo/source-alias'), 'dir');
+    fs.chmodSync(parent, 0o600);
+    try {
+      expect(fs.existsSync(input)).toBe(false);
+      expect(() => fs.statSync(input)).toThrow(`EACCES: permission denied, stat '${input}'`);
+      const legacy = await commandSnapshot(root, mainCore ?? core, 'build');
+      expect(legacy.validate?.result).toStrictEqual({ passed: true, findings: [] });
+      expect(await commandSnapshot(root, core, 'build')).toStrictEqual(legacy);
+
+      const outcomes = [];
+      for (const failFast of [false, true]) {
+        outcomes.push(await commandSnapshot(root, core, 'buildWithOutcome', undefined, failFast));
+      }
+      const expected = {
+        build: legacy.build,
+        validate: {
+          result: {
+            passed: false,
+            findings: [
+              {
+                severity: 'hard',
+                code: 'freshness-io',
+                message: `EACCES: permission denied, stat '${input}' ('${input}')`,
+              },
+            ],
+          },
+        },
+      };
+      expect(outcomes).toStrictEqual([expected, expected]);
+    } finally {
+      fs.chmodSync(parent, 0o700);
     }
   },
 );

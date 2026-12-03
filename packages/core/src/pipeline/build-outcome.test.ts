@@ -11,7 +11,7 @@ import * as path from 'node:path';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { build, buildWithOutcome, validate } from '../index.js';
+import { build, buildWithOutcome, validate, type BuildOutcome } from '../index.js';
 import {
   synthRegistryRepo,
   type SynthRegistryPlugin,
@@ -756,15 +756,29 @@ it
     expect(validation.findings.find(({ code }) => code === 'freshness-io')?.message).toContain(
       'ELOOP',
     );
-  } else {
+  } else if (relative === 'plugins/loop') {
     expect(validation).toEqual({ passed: true, findings: [] });
+  } else {
+    expect(validation).toStrictEqual({
+      passed: false,
+      findings: [
+        {
+          severity: 'hard',
+          code: 'freshness-io',
+          message: `ELOOP: too many symbolic links encountered, stat '${file}' ('${file}')`,
+        },
+      ],
+    });
   }
   expect((await buildWithOutcome(repo.repoRoot, { failFast: true })).validation).toEqual(
     validation,
   );
 });
 
-async function expectBuildArtifacts(root: string) {
+async function expectBuildArtifacts(
+  root: string,
+  expectedValidation: BuildOutcome['validation'] = { passed: true, findings: [] },
+) {
   const legacy = await build(root, { failFast: true });
   expect(await validate(root)).toEqual({ passed: true, findings: [] });
   const snapshot = (results: typeof legacy) =>
@@ -776,7 +790,7 @@ async function expectBuildArtifacts(root: string) {
 
   const { results, validation } = await buildWithOutcome(root, { failFast: true });
   expect(snapshot(results)).toEqual(artifacts);
-  expect(validation).toEqual({ passed: true, findings: [] });
+  expect(validation).toStrictEqual(expectedValidation);
 }
 
 it
@@ -801,7 +815,17 @@ it
 
     fs.chmodSync(source, 0o111);
     try {
-      await expectBuildArtifacts(target);
+      const directory = path.resolve(target);
+      await expectBuildArtifacts(target, {
+        passed: false,
+        findings: [
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `EACCES: permission denied, scandir '${directory}' ('${directory}')`,
+          },
+        ],
+      });
       expect(fs.readFileSync(path.join(source, 'hooks/hooks.json'), 'utf-8')).toBe(
         '{\n  "hooks": {}\n}\n',
       );
@@ -1033,6 +1057,17 @@ it.each([
   );
 });
 
+it('documents lookup checks and sibling findings in the changeset', () => {
+  const changeset = fs.readFileSync(
+    new URL('../../../../.changeset/build-validation-outcome.md', import.meta.url),
+    'utf-8',
+  );
+  expect(changeset).toContain('Sibling findings are best effort after a read failure.');
+  expect(changeset).toContain(
+    'Before a normalizer validator or bundler runs, core checks the plugin source tree, including symlink targets, for failed lookups.',
+  );
+});
+
 it('keeps caller-owned options out of public validation state', async () => {
   repo = claudeRepo();
   const outcomeFindings = [
@@ -1098,7 +1133,7 @@ it
 it.skipIf(process.platform === 'win32').each([
   ['loop', 'broken.mdc'],
   ['dangling link', 'missing.mdc'],
-])('skips a Cursor rule %s during directory entry selection', async (_kind, target) => {
+])('checks a Cursor rule %s before directory entry selection', async (kind, target) => {
   repo = synthRegistryRepo([
     {
       name: 'test',
@@ -1112,7 +1147,17 @@ it.skipIf(process.platform === 'win32').each([
   fs.symlinkSync(target, link);
   expect(await validate(repo.repoRoot)).toEqual({ findings: [], passed: true });
   const { validation } = await buildWithOutcome(repo.repoRoot);
-  expect(validation).toEqual({ passed: true, findings: [] });
+  const findings =
+    kind === 'loop'
+      ? [
+          {
+            severity: 'hard',
+            code: 'freshness-io',
+            message: `ELOOP: too many symbolic links encountered, stat '${link}' ('${link}')`,
+          },
+        ]
+      : [];
+  expect(validation).toStrictEqual({ passed: kind === 'dangling link', findings });
 });
 
 it.skipIf(process.platform === 'win32').each(['name: false\ndescription: false', 'name: ['])(

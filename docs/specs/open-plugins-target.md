@@ -57,12 +57,13 @@ Where this section and later sections disagree, this section wins.
 >   non-`./` component-path advisories are removed, since Agent Plugins has neither a metadata
 >   directory nor component-path fields.
 
-Known gap: Kiro's `mcp.json` schema is strict and rejects the `$schema` and `type` keys Agent
-Plugins requires, so one root `mcp.json` cannot currently satisfy both `kiro` and `open-plugins`. An Agent
-Plugins-shaped file fails Kiro's schema (hard `schema-invalid`); a Kiro-shaped file passes with
-only a soft `schema-invalid`, and Open Plugins hosts then load no MCP servers. Until the Kiro schema
-or a per-target projection resolves this, a plugin with MCP servers declares one of the two
-targets. Author-facing guidance says so.
+Resolved gap: Kiro's legacy `mcp.json` schema rejects the `$schema` and `type` keys Agent Plugins
+requires, so a legacy `POWER.md` power and `open-plugins` cannot share one root `mcp.json`. Since
+`@ai-plugin-marketplace/normalizer` 0.3, a Kiro plugin with a root `plugin.json` uses the Agent
+Plugins layout, and Kiro validates its `mcp.json` against the Agent Plugins schema, so one root
+`mcp.json` serves both `kiro` and `open-plugins`. Only a legacy power (`POWER.md`, no `plugin.json`)
+keeps Kiro's older shape, and `aipm add-target` refuses to add a target that would write a root
+`plugin.json` over one.
 
 ---
 

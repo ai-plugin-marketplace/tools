@@ -261,6 +261,49 @@ describe('runAddTarget', () => {
     expect(manifest['version']).toBe('2.3.4');
   });
 
+  it('takes the filled version from the evaluated config, not a comment or the starter', async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'plugin.json': `${JSON.stringify({ name: 'fixture-plugin' }, null, 2)}\n`,
+    });
+    fs.writeFileSync(
+      path.join(pluginDir, 'aipm.config.ts'),
+      "import { defineConfig } from '@ai-plugin-marketplace/core';\n\n" +
+        "// Previous release: version: '1.2.3'\n" +
+        "const version = '4.5.6';\n\n" +
+        "export default defineConfig({ version, targets: ['open-plugins'] });\n",
+    );
+
+    await runAddTarget(pluginDir, 'kiro');
+
+    const manifest = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    expect(manifest['version']).toBe('4.5.6');
+  });
+
+  it('refuses, writing nothing, when a version is needed and the config cannot be loaded', async () => {
+    const pluginDir = buildFixture(['open-plugins'], {
+      'plugin.json': `${JSON.stringify({ name: 'fixture-plugin' }, null, 2)}\n`,
+    });
+    const config = path.join(pluginDir, 'aipm.config.ts');
+    fs.writeFileSync(config, `${read(pluginDir, 'aipm.config.ts')}\nthrow new Error('boom');\n`);
+    const before = read(pluginDir, 'plugin.json');
+    const configBefore = read(pluginDir, 'aipm.config.ts');
+
+    await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/could not be loaded/);
+    expect(read(pluginDir, 'plugin.json')).toBe(before);
+    expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+  });
+
+  it('leaves a shared manifest holding an integer beyond JS precision untouched', async () => {
+    const raw =
+      '{\n  "name": "fixture-plugin",\n  "version": "0.1.0",\n  "id": 9007199254740993\n}\n';
+    const pluginDir = buildFixture(['open-plugins'], { 'plugin.json': raw });
+
+    const outcome = await runAddTarget(pluginDir, 'kiro');
+
+    expect(read(pluginDir, 'plugin.json')).toBe(raw);
+    expect(outcome.preserved).toContain('plugin.json');
+  });
+
   it('refuses to add open-plugins over a legacy Kiro power, writing nothing', async () => {
     const pluginDir = buildFixture(['kiro'], {
       'POWER.md': '---\nname: fixture-plugin\ndescription: A power\n---\n',

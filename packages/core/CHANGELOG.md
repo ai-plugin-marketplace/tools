@@ -1,5 +1,51 @@
 # @ai-plugin-marketplace/core
 
+## 0.12.0
+
+### Minor Changes
+
+- [#123](https://github.com/ai-plugin-marketplace/tools/pull/123) [`a2bf182`](https://github.com/ai-plugin-marketplace/tools/commit/a2bf182c00b05a8759c9a9de13f051cee39c06aa) Thanks [@mike-north](https://github.com/mike-north)! - Write Claude hooks to the auto-loaded `hooks/hooks.json` instead of `hooks/claude.json`.
+
+  The Claude desktop app refuses to sync a plugin to remote (SSH) hosts when its `.claude-plugin/plugin.json` has a `hooks` field, and it drops `hooks/hooks.json` from the sync when that file carries keys other than `$schema`, `description` and `hooks`. Plugins wired as `"hooks": "./hooks/claude.json"` were therefore missing from remote sessions.
+  - `aipm build` now writes Claude's hooks to `hooks/hooks.json`, with its marker in a `hooks/hooks.json.generated` sidecar, and no longer writes `hooks/claude.json`.
+  - `aipm build` no longer writes a Gemini-dialect `hooks/hooks.json` into the plugin directory; Gemini reads the copy in its `dist/gemini/` bundle.
+  - `aipm validate` reports a hard finding for any `hooks` field in `.claude-plugin/plugin.json`, for extra top-level keys in `hooks/hooks.json`, and for a leftover `hooks/claude.json`.
+  - `aipm build` refuses to overwrite a `hooks/hooks.json` or `hooks/hooks.json.generated` it did not write, or either path when it is not a regular file. Port those hooks into `hooks/claude.yaml`, then remove the file and rebuild.
+  - `aipm build` leaves an existing `hooks/claude.json` in place, since another manifest may still point at it; `aipm validate` reports it until it is deleted.
+  - `aipm validate` reports a hard finding when a generated `hooks/hooks.json` remains after its `hooks/claude.yaml` is deleted, when `hooks/hooks.json` is not the object shape Claude Code reads, when it is the Gemini copy an earlier build wrote, and when `.cursor-plugin/plugin.json` points its `hooks` field at `hooks/claude.json`.
+  - A native `hooks/hooks.json` is accepted in Codex-only and Open Plugins-only plugins.
+
+  To migrate a plugin: remove the `hooks` field from `.claude-plugin/plugin.json`, point a Cursor manifest's `hooks` field at `./hooks/cursor.json`, run `aipm build`, check that `hooks/hooks.json` holds the same hooks, then delete `hooks/claude.json` once no manifest references it.
+
+- [#130](https://github.com/ai-plugin-marketplace/tools/pull/130) [`21f8a57`](https://github.com/ai-plugin-marketplace/tools/commit/21f8a570e21aafb08f79b6d5d9038978ef1e2148) Thanks [@mike-north](https://github.com/mike-north)! - Kiro powers follow the Agent Plugins layout, through `@ai-plugin-marketplace/normalizer` 0.3.
+  - A Kiro power's manifest is the plugin root's `plugin.json`, the same file Open Plugins reads, with `version`, `description`, `author.name` and `keywords`. `aipm scaffold` writes it instead of `POWER.md`, and when both `kiro` and `open-plugins` are scaffolded it writes one `plugin.json` with Kiro's fields. Its MCP servers go in the root `mcp.json` in the Agent Plugins shape, so a plugin with MCP servers can now declare both targets.
+  - `POWER.md` still satisfies the `kiro` target when there is no root `plugin.json`, with a soft warning that it is the legacy format. When `plugin.json` exists, Kiro reads it and ignores `POWER.md`. Name and version consistency read whichever file Kiro uses.
+  - `aipm add-target kiro` on a legacy power leaves it as it is, and on a plugin whose root `plugin.json` another target wrote it adds the fields Kiro needs (existing values never change, and a missing `version` is the one `aipm.config.ts` resolves to; the command refuses, changing nothing, if the config cannot be loaded or if rewriting the manifest would alter one of its numbers). Adding a target that writes a root `plugin.json` to a legacy Kiro power is refused with migration steps, since Kiro would read that file instead of `POWER.md`. A leftover `POWER.md` beside `plugin.json` is no longer frontmatter-checked.
+  - `aipm add-target` refuses, changing nothing, when the files the new target shares with the plugin's other targets (root `plugin.json`, `mcp.json`, `.mcp.json`) would not be valid for it, for example an Open Plugins `mcp.json` with a server Kiro rejects. It runs the target's validator on a temporary copy of the plugin first. It also refuses when a shared file is a symlink or not a regular file, or when a file it would write sits under a symlink.
+  - `aipm build` refuses to write a repo-root legacy `POWER.md` under a foreign repo-root `plugin.json`, which Kiro would read instead.
+  - The Kiro bundle and the repo-root Kiro power now carry `plugin.json` instead of `POWER.md`.
+  - `FindingCode` now includes every code the normalizer defines, so it can no longer fall behind the normalizer. This adds `skill-frontmatter-removed`, `skill-frontmatter-unenforced` and `skill-frontmatter-unrecorded`.
+
+  To migrate a Kiro power, move the `POWER.md` frontmatter into a root `plugin.json` with `"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"`, add `author.name` and `keywords`, move any instructions from the `POWER.md` body into a skill, and delete `POWER.md`.
+
+- [#130](https://github.com/ai-plugin-marketplace/tools/pull/130) [`21f8a57`](https://github.com/ai-plugin-marketplace/tools/commit/21f8a570e21aafb08f79b6d5d9038978ef1e2148) Thanks [@mike-north](https://github.com/mike-north)! - The `open-plugins` target now follows the Agent Plugins 1.0.0 package layout.
+  - The manifest is the plugin root's `plugin.json` instead of `.plugin/plugin.json`, and must carry `"$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"`. `aipm scaffold` writes it there, and envelope adherence, name consistency and version consistency read it there. A plugin that declares `open-plugins` and still has only `.plugin/plugin.json` now fails validation until the file is moved.
+  - MCP configuration for `open-plugins` is the plugin root's `mcp.json`, with `"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"` and a `type` on each server. Declaring either `kiro` or `open-plugins` now allows a root `mcp.json`. `.mcp.json` is no longer accepted on behalf of `open-plugins`, since Agent Plugins hosts do not read it: a plugin that declares `open-plugins` but none of `claude`, `codex` or `cursor`, and still has `.mcp.json`, now fails `envelope-adherence`. Alongside one of those native targets, `.mcp.json` stays valid, but Open Plugins hosts ignore it.
+  - Kiro now reads the same root `plugin.json` and `mcp.json` (see the Kiro changeset), so one Agent Plugins-shaped `mcp.json` serves both `kiro` and `open-plugins`.
+  - A leftover `.plugin/` directory is reported as a soft `envelope-adherence` finding, and the missing-manifest finding says to move `.plugin/plugin.json` when that file exists.
+  - `metadata-dir-isolation` is no longer reported. The code stays in `FindingCode` for compatibility.
+  - `FindingCode` gains the normalizer's skill-audience and source-reading codes (`skill-audience-invalid`, `skill-audience-omitted`, `skill-audience-widened`, `skill-audience-reduced`, `skill-audience-unenforced`, `skill-audience-conflict`, `skill-audience-prefix-invalid`, `skill-name-duplicate`, `skill-location-unsupported`, `source-unreadable`) and host-projection codes (`native-form-refuted`, `projection-not-implemented`), so every normalizer finding is a valid `Finding`. Consumers that switch exhaustively over `FindingCode` need to handle them.
+
+  To migrate an `open-plugins` plugin:
+  1. Move `.plugin/plugin.json` to `plugin.json`, replace `schemaVersion` with the manifest `$schema` value above, and delete the empty `.plugin/` directory.
+  2. If the plugin has MCP servers in `.mcp.json`, move them to `mcp.json`, add `"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"`, and give each server a `type` (for example `"stdio"`). Keep `.mcp.json` as well if the plugin also declares `claude`, `codex` or `cursor`.
+
+### Patch Changes
+
+- [#130](https://github.com/ai-plugin-marketplace/tools/pull/130) [`21f8a57`](https://github.com/ai-plugin-marketplace/tools/commit/21f8a570e21aafb08f79b6d5d9038978ef1e2148) Thanks [@mike-north](https://github.com/mike-north)! - Host-specific schemas, validators, hook transforms, scaffolds and bundlers now come from the new `@ai-plugin-marketplace/normalizer` package instead of living inside `core`. The extraction itself leaves the public API and generated output unchanged. Separately, `FindingCode` gains `native-form-refuted` and `projection-not-implemented`; consumers switching exhaustively over the union need to handle them.
+
+  Kiro `mcp.json` validation now follows Kiro's MCP configuration reference: a server is either local (`command`, with `args` and `env`) or remote (`url`, with `headers`, `env` and `oauth`), and both kinds accept `disabled`, `autoApprove`, `disabledTools` and the Kiro CLI options `timeout` and `timeoutMs`. Remote servers and these options used to be reported as `schema-invalid`. A server that sets both `command` and `url` is still rejected, and so are `$schema` and a per-server `type`.
+
 ## 0.11.0
 
 ### Minor Changes

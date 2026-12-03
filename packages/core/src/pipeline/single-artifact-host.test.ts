@@ -173,6 +173,8 @@ vi.mock('node:fs', async (importOriginal) => {
     }),
     renameSync: vi.fn(lookup(fs.renameSync, 2)),
     rmSync: vi.fn(lookup(fs.rmSync)),
+    rmdirSync: vi.fn(lookup(fs.rmdirSync)),
+    unlinkSync: vi.fn(lookup(fs.unlinkSync)),
     statSync: lookup(fs.statSync),
     writeFileSync: vi.fn(lookup(fs.writeFileSync)),
   };
@@ -1285,6 +1287,8 @@ describe('runBuild — staged bundle destinations and inputs', () => {
       [fs.openSync, 0],
       [fs.renameSync, 1],
       [fs.rmSync, 0],
+      [fs.rmdirSync, 0],
+      [fs.unlinkSync, 0],
       [fs.writeFileSync, 0],
     ] as const;
     for (const [fn] of writes) vi.mocked(fn).mockClear();
@@ -1542,7 +1546,11 @@ describe('runBuild — staged bundle destinations and inputs', () => {
         expect(fs.readFileSync(path.join(bundle, 'gemini-extension.json'), 'utf-8')).toBe(
           '{\n  "name": "gem",\n  "version": "0.0.1"\n}\n',
         );
-        expect(mutations().filter((file) => /\/gem\/gemini\.md$/i.test(file))).toHaveLength(1);
+        const installedContexts = vi.mocked(fs.copyFileSync).mock.calls.filter(([, dest]) => {
+          const parent = path.dirname(dest);
+          return path.dirname(parent) === host && /gemini\.md/i.test(path.basename(dest));
+        });
+        expect(installedContexts).toHaveLength(1);
         expect((await runValidate(root, { ci: true })).findings).toEqual([]);
       }
       expect(tree(path.join(root, 'plugins'))).toEqual(authored);

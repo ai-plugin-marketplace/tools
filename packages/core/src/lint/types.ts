@@ -6,6 +6,7 @@
 
 import type { AipmWorkspace } from '../config.js';
 import type { ConfigCache } from '../pipeline/load-config.js';
+import type { SourceIdentityGuard } from '../pipeline/source-identity.js';
 import type { FindingCode, TargetId } from '../pipeline/types.js';
 import type { Document } from './document.js';
 
@@ -131,6 +132,7 @@ export interface InternalRuleContext extends RuleContext {
    * `validate()`'s orchestrator already warmed rather than re-transpiling every config.
    */
   readonly configCache?: ConfigCache;
+  readonly sourceGuard?: SourceIdentityGuard;
 }
 
 /**

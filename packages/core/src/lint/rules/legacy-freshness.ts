@@ -33,7 +33,14 @@ export const pluginFreshnessRule: Rule = {
   },
   check(ctx: InternalRuleContext): Diagnostic[] {
     if (ctx.skipFreshness) return [];
-    const findings = checkFreshness(ctx.pluginDir, ctx.distDir, ctx.envelope, ctx.ci, ctx.repoRoot);
+    const findings = checkFreshness(
+      ctx.pluginDir,
+      ctx.distDir,
+      ctx.envelope,
+      ctx.ci,
+      ctx.repoRoot,
+      ctx.allPluginDirs,
+    );
     return findings.map((f) =>
       findingToDiagnostic(f, FRESHNESS_ID, 'correctness', docsUrlFor(FRESHNESS_ID)),
     );
@@ -93,6 +100,7 @@ export const rootArtifactFreshnessRule: Rule = {
       ctx.ci,
       ctx.skipFreshness,
       ctx.configCache,
+      ctx.sourceGuard,
     );
     return findings.map((f) =>
       findingToDiagnostic(f, ROOT_ARTIFACT_ID, 'correctness', docsUrlFor(ROOT_ARTIFACT_ID)),

@@ -9,21 +9,27 @@ import {
 } from './output-path.js';
 import type { PathEntry } from './output-path.js';
 
+type EntryPath = string | Buffer;
+
 /** Keep lookups under PATH_MAX when a readable relative link expands to a long spelling. */
-function lookup<T>(file: string, operation: (spelling: string) => T): T {
+function lookup<T>(file: EntryPath, operation: (spelling: EntryPath) => T): T {
   if (process.platform !== 'linux' || Buffer.byteLength(file) < 4096) return operation(file);
-  let end = file.lastIndexOf(path.sep);
-  while (end > 0 && Buffer.byteLength(file.slice(0, end)) >= 4096) {
-    end = file.lastIndexOf(path.sep, end - 1);
-  }
+  const bytes = typeof file === 'string' ? Buffer.from(file) : file;
+  const end = bytes.lastIndexOf(0x2f, 4095);
   if (end < 1) return operation(file);
-  const fd = fs.openSync(file.slice(0, end), 0o10000000 | fs.constants.O_DIRECTORY);
+  const fd = fs.openSync(bytes.subarray(0, end), 0o10000000 | fs.constants.O_DIRECTORY);
   try {
-    const spelling = `/proc/${String(process.pid)}/fd/${String(fd)}${file.slice(end)}`;
-    return spelling.length < file.length ? lookup(spelling, operation) : operation(spelling);
+    const prefix = Buffer.from(`/proc/${String(process.pid)}/fd/${String(fd)}`);
+    const shorter = Buffer.concat([prefix, bytes.subarray(end)]);
+    const spelling = typeof file === 'string' ? shorter.toString() : shorter;
+    return shorter.length < bytes.length ? lookup(spelling, operation) : operation(spelling);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+export function sameEntry(entry: fs.BigIntStats | undefined, expected: fs.BigIntStats): boolean {
+  return entry?.dev === expected.dev && entry.ino === expected.ino;
 }
 
 /** Physical entries belonging to a plugin, including the route to its directory. */
@@ -125,10 +131,30 @@ export class SourceIdentityGuard {
   }
 
   check(file: string, ownGeneratedFile?: string): void {
-    const stat = lookup(file, (spelling) =>
+    const stat = this.readEntry(file);
+    if (stat !== undefined) this.checkEntry(file, stat, ownGeneratedFile);
+  }
+
+  private readEntry(file: EntryPath): fs.BigIntStats | undefined {
+    return lookup(file, (spelling) =>
       fs.lstatSync(spelling, { bigint: true, throwIfNoEntry: false }),
     );
-    if (stat === undefined) return;
+  }
+
+  /** Preserve on-disk names that cannot be represented as UTF-8 strings. */
+  private children(file: EntryPath): EntryPath[] {
+    const names = lookup(file, (spelling) => fs.readdirSync(spelling, { encoding: 'buffer' }));
+    return names.map((name) => {
+      const decoded = name.toString();
+      if (typeof file === 'string' && name.equals(Buffer.from(decoded))) {
+        return path.join(file, decoded);
+      }
+      const parent = typeof file === 'string' ? Buffer.from(file) : file;
+      return Buffer.concat([parent, Buffer.from(path.sep), name]);
+    });
+  }
+
+  private checkEntry(file: EntryPath, stat: fs.BigIntStats, ownGeneratedFile?: string): void {
     const owners = this.entries.get(`${String(stat.dev)}:${String(stat.ino)}`);
     if (owners === undefined) return;
     if (
@@ -137,17 +163,51 @@ export class SourceIdentityGuard {
     )
       return;
     throw new Error(
-      `Cannot change '${file}': it belongs to plugin '${owners[0]?.plugin ?? 'unknown'}'.`,
+      `Cannot change '${String(file)}': it belongs to plugin '${owners[0]?.plugin ?? 'unknown'}'.`,
     );
   }
 
   /** Check every entry before a recursive removal; symbolic links are leaves. */
-  checkTree(file: string): void {
-    const stat = lookup(file, (spelling) => fs.lstatSync(spelling, { throwIfNoEntry: false }));
+  checkTree(file: EntryPath): void {
+    const stat = this.readEntry(file);
     if (stat === undefined) return;
-    this.check(file);
+    this.checkEntry(file, stat);
     if (!stat.isDirectory()) return;
-    for (const name of lookup(file, (spelling) => fs.readdirSync(spelling)))
-      this.checkTree(path.join(file, name));
+    for (const child of this.children(file)) this.checkTree(child);
+  }
+
+  private checkRemoval(file: EntryPath, expected?: fs.BigIntStats): fs.BigIntStats | undefined {
+    const stat = this.readEntry(file);
+    if (stat !== undefined) this.checkEntry(file, stat);
+    if (expected !== undefined && !sameEntry(stat, expected)) {
+      throw new Error(`Cannot remove '${String(file)}': the build output entry changed.`);
+    }
+    return stat;
+  }
+
+  removeFile(file: string, expected?: fs.BigIntStats): void {
+    if (this.checkRemoval(file, expected) !== undefined) {
+      lookup(file, (spelling) => {
+        fs.unlinkSync(spelling);
+      });
+    }
+  }
+
+  /** Check each entry at removal time, including the directory after removing its children. */
+  removeTree(file: EntryPath, staged?: ReadonlyMap<string, fs.BigIntStats>): void {
+    const expected = typeof file === 'string' ? staged?.get(file) : undefined;
+    const stat = this.checkRemoval(file, expected);
+    if (stat === undefined) return;
+    if (!stat.isDirectory()) {
+      lookup(file, (spelling) => {
+        fs.unlinkSync(spelling);
+      });
+      return;
+    }
+    for (const child of this.children(file)) this.removeTree(child, staged);
+    this.checkRemoval(file, stat);
+    lookup(file, (spelling) => {
+      fs.rmdirSync(spelling);
+    });
   }
 }

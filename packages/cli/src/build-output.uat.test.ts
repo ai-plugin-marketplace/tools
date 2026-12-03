@@ -147,7 +147,7 @@ const append = fs.appendFileSync;
 const root = process.env.AIPM_TEST_REPO;
 for (const [method, index] of Object.entries({
   chmodSync: 0, copyFileSync: 1, mkdirSync: 0, openSync: 0,
-  renameSync: 1, rmSync: 0, unlinkSync: 0, writeFileSync: 0,
+  renameSync: 1, rmSync: 0, rmdirSync: 0, unlinkSync: 0, writeFileSync: 0,
 })) {
   const original = fs[method];
   fs[method] = function (...args) {
@@ -852,6 +852,154 @@ syncBuiltinESMExports();
         'hooks.json.generated',
       ]);
       await expectClean(entry);
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
+  it.each(['plugin config', 'another file'])(
+    'preserves %s at the Claude hook marker after a failed write',
+    async (replacement) => {
+      const plugin = 'plugins/gem';
+      const marker = plugin + '/hooks/hooks.json.generated';
+      claude(plugin);
+      write(plugin + '/hooks/claude.yaml', HOOK_SOURCE);
+      const input = replacement === 'plugin config' ? plugin + '/aipm.config.ts' : 'notes.txt';
+      if (replacement === 'another file') write(input, NOTE);
+      const bytes = read(input);
+      fs.appendFileSync(
+        preload,
+        `
+const marker = path.join(root, ${JSON.stringify(marker)});
+const openMarker = fs.openSync;
+const writeMarker = fs.writeFileSync;
+let markerFd;
+fs.openSync = (file, flags, ...args) => {
+  const fd = openMarker(file, flags, ...args);
+  if (file === marker && flags === 'wx') markerFd = fd;
+  return fd;
+};
+fs.writeFileSync = (file, ...args) => {
+  if (markerFd !== undefined && file === markerFd) {
+    fs.renameSync(marker, marker + '.partial');
+    fs.renameSync(path.join(root, ${JSON.stringify(input)}), marker);
+    throw Object.assign(new Error('Could not write Claude hook marker'), { code: 'EIO' });
+  }
+  return writeMarker(file, ...args);
+};
+syncBuiltinESMExports();
+`,
+      );
+
+      const result = await invoke(entry, 'build');
+
+      expect(result.status).toBe(1);
+      expect(read(marker)).toBe(bytes);
+      expect(result.output).toContain(path.join(root, marker));
+    },
+    ACCEPTANCE_TIMEOUT,
+  );
+
+  it.each([
+    'normalizer input',
+    'normalizer output',
+    'bundle stage',
+    'workspace stage',
+    'root bundle stage',
+    'marker stage',
+    'replaced marker stage entry',
+    'published marker stage entry',
+    'replaced stage directory',
+  ])(
+    'preserves the replacement in the %s during cleanup',
+    async (stage) => {
+      const markerStage = stage.includes('marker stage');
+      const plugin = markerStage ? 'plugins/gem' : gemini();
+      const authored = stage.startsWith('replaced') || stage.startsWith('published');
+      const input = authored ? 'notes.txt' : plugin + '/aipm.config.ts';
+      if (authored) write(input, NOTE);
+      if (markerStage) {
+        claude(plugin);
+        write(plugin + '/hooks/claude.yaml', HOOK_SOURCE);
+        write(
+          plugin + '/hooks/hooks.json.generated',
+          HOOK_MARKER.replace(`# version: ${coreVersion}`, '# version: 0.0.0'),
+        );
+      }
+      if (stage === 'workspace stage' || stage === 'root bundle stage') {
+        write('aipm.workspace.ts', WORKSPACE);
+      }
+      const bytes = read(input);
+      const temp = path.join(scratch, 'temp');
+      fs.mkdirSync(temp);
+      fs.appendFileSync(
+        preload,
+        `
+const stage = ${JSON.stringify(stage)};
+const config = path.join(root, ${JSON.stringify(input)});
+const copy = fs.copyFileSync;
+const read = fs.readFileSync;
+const write = fs.writeFileSync;
+const rename = fs.renameSync;
+const replace = (file) => {
+  if (fs.existsSync(file)) rename(file, file + '.partial');
+  rename(config, file);
+  append(process.env.AIPM_TEST_WRITES + '.replacement', file);
+};
+const fail = (file) => {
+  replace(file);
+  throw Object.assign(new Error('Could not stage build output'), { code: 'EIO' });
+};
+fs.copyFileSync = (from, to, ...args) => {
+  if (stage === 'normalizer input' && to.includes(path.sep + 'source' + path.sep)) fail(to);
+  if (stage === 'normalizer output' && path.basename(to) === 'gemini-extension.json' &&
+      path.basename(path.dirname(to)) === 'source') {
+    replace(path.join(path.dirname(to), '..', 'output'));
+  }
+  if (to.includes(path.sep + '.aipm-stage-')) {
+    if (stage === 'bundle stage') fail(to);
+    if (stage === 'replaced stage directory') {
+      const stageDir = path.dirname(path.dirname(to));
+      rename(stageDir, stageDir + '.partial');
+      fs.mkdirSync(stageDir);
+      fail(path.join(stageDir, 'notes.txt'));
+    }
+  }
+  return copy(from, to, ...args);
+};
+fs.readFileSync = (file, ...args) => {
+  if (stage === 'root bundle stage' && typeof file === 'string' &&
+      file.includes(path.sep + 'aipm-root-gemini-') &&
+      path.basename(path.dirname(file)) === 'output') fail(file);
+  return read(file, ...args);
+};
+fs.writeFileSync = (file, ...args) => {
+  if (stage === 'workspace stage' && typeof file === 'string' &&
+      file.includes(path.sep + '.aipm-stage-')) fail(file);
+  return write(file, ...args);
+};
+fs.renameSync = (from, to) => {
+  if (to.endsWith('hooks.json.generated')) {
+    if (stage === 'marker stage' || stage === 'replaced marker stage entry') fail(from);
+    if (stage === 'published marker stage entry') {
+      rename(from, to);
+      replace(from);
+      return;
+    }
+  }
+  return rename(from, to);
+};
+syncBuiltinESMExports();
+`,
+      );
+
+      const result = await invoke(entry, 'build', root, { tmpdir: temp });
+
+      const replacement = fs.readFileSync(trace + '.replacement', 'utf-8');
+      expect(fs.readFileSync(replacement, 'utf-8')).toBe(bytes);
+      expect(result.status).toBe(1);
+      expect(result.output).toContain(
+        stage === 'replaced stage directory' ? path.dirname(replacement) : replacement,
+      );
     },
     ACCEPTANCE_TIMEOUT,
   );
@@ -2323,7 +2471,10 @@ syncBuiltinESMExports();
         preload,
         `
 const skills = path.join(root, 'skills') + path.sep;
-for (const method of ['lstatSync', 'statSync', 'existsSync', 'readFileSync', 'writeFileSync', 'mkdirSync']) {
+for (const method of [
+  'lstatSync', 'statSync', 'existsSync', 'readFileSync', 'writeFileSync',
+  'mkdirSync', 'readdirSync', 'unlinkSync', 'rmdirSync',
+]) {
   const original = fs[method];
   fs[method] = (file, ...args) => {
     const parts = typeof file === 'string' && file.startsWith(skills)

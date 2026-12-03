@@ -41,7 +41,7 @@ import type { AipmWorkspace } from '../config.js';
 
 import { BundleInputCollision, BundleSource } from './bundle-source.js';
 import { discoverPlugins } from './discover.js';
-import { SourceIdentityGuard } from './source-identity.js';
+import { sameEntry, SourceIdentityGuard } from './source-identity.js';
 import type { Discovery } from './discover.js';
 import { BUNDLE_HOSTS, inventoryOutputPaths, sourceOverlap } from './output-inventory.js';
 import type { PluginSourcePath } from './output-inventory.js';
@@ -285,22 +285,16 @@ export function computePluginHookArtifacts(
 }
 
 /**
- * The set of `dist/**` bundle trees a plugin's envelope produces. Each entry names the absolute
- * destination directory and a `regenerate` closure that rebuilds the tree into an arbitrary
- * directory — used both to emit the real bundle (build) and to regenerate into a temp dir for
- * the byte-parity freshness compare (§10.5). Bundles are sentinel-less by design.
+ * The host and destination of a sentinel-less `dist/**` bundle (§10.5).
  */
 export interface DistBundle {
   target: 'gemini' | 'kiro';
   /** Absolute destination directory under `dist/`. */
   destDir: string;
-  /** Rebuild the bundle into the output directory, clearing it first. */
-  regenerate: (output: string, source?: string) => void;
 }
 
 /**
- * Compute the `dist/**` bundles a plugin's envelope produces, **without writing**. Shared by
- * build and freshness stage the bundle in a temporary directory.
+ * Compute the `dist/**` bundles a plugin's envelope produces for build and freshness checks.
  */
 export function computeDistBundles(
   pluginDir: string,
@@ -315,9 +309,6 @@ export function computeDistBundles(
     bundles.push({
       target: 'gemini',
       destDir: path.join(distDir, 'gemini', pluginName),
-      regenerate: (output, source = pluginDir) => {
-        bundleGeminiPlugin(source, output);
-      },
     });
   }
 
@@ -325,29 +316,52 @@ export function computeDistBundles(
     bundles.push({
       target: 'kiro',
       destDir: path.join(distDir, 'kiro', pluginName),
-      regenerate: (output, source = pluginDir) => {
-        bundleKiroPlugin(source, output);
-      },
     });
   }
 
   return bundles;
 }
 
+/** Entries created for a build on the output filesystem or in system temporary storage. */
+class StagingDirectory {
+  private readonly entries = new Map<string, fs.BigIntStats>();
+
+  constructor(
+    readonly directory: string,
+    private readonly guard: SourceIdentityGuard,
+  ) {
+    this.entries.set(directory, fs.lstatSync(directory, { bigint: true }));
+  }
+
+  record(file: string, stat: fs.BigIntStats): void {
+    this.entries.set(file, stat);
+  }
+
+  remove(): void {
+    this.guard.removeTree(this.directory, this.entries);
+  }
+}
+
 /** Keep the bundler's input and output inside an exclusively allocated directory. */
 function transformBundle(
   repoRoot: string,
   prefix: string,
+  guard: SourceIdentityGuard,
   regenerate: (directory: string) => void,
-): { directory: string; output: string } {
-  const run = (parents?: string[]): { directory: string; output: string } => {
-    const directory = makeBuildTempDir(repoRoot, prefix, parents);
-    const output = path.join(directory, 'output');
+): { output: string; remove: () => void } {
+  const run = (parents?: string[]): { output: string; remove: () => void } => {
+    const stage = new StagingDirectory(makeBuildTempDir(repoRoot, prefix, parents), guard);
+    const output = path.join(stage.directory, 'output');
     try {
       regenerate(output);
-      return { directory, output };
+      return {
+        output,
+        remove: () => {
+          stage.remove();
+        },
+      };
     } catch (error) {
-      fs.rmSync(directory, { recursive: true, force: true });
+      stage.remove();
       throw error;
     }
   };
@@ -360,6 +374,24 @@ function transformBundle(
     if (alternatives.length === 0) throw error;
     return run(alternatives);
   }
+}
+
+function regenerateStagedBundle(
+  source: BundleSource,
+  pluginDir: string,
+  output: string,
+  target: 'gemini' | 'kiro',
+  guard: SourceIdentityGuard,
+): void {
+  const input = source.materialize(pluginDir, path.join(path.dirname(output), 'source'), target);
+  guard.check(output);
+  if (fs.lstatSync(output, { throwIfNoEntry: false }) !== undefined) {
+    throw new Error(
+      `Build output collision at '${output}': the bundle staging entry already exists.`,
+    );
+  }
+  const bundle = target === 'gemini' ? bundleGeminiPlugin : bundleKiroPlugin;
+  bundle(input, output);
 }
 
 // TODO(spec §4.3): sidecar sentinels for strict-schema dist artifacts (Gemini
@@ -740,6 +772,7 @@ export function computeRootArtifacts(
   plugins: readonly RegistryPluginInfo[],
   source?: BundleSource,
   allowEmpty = false,
+  guard?: SourceIdentityGuard,
 ): RootArtifacts {
   const files: RootArtifactFile[] = [];
   const findings: Finding[] = [];
@@ -764,18 +797,22 @@ export function computeRootArtifacts(
     // `source` is `./<rel>` POSIX from the repo root; resolve to the absolute plugin dir.
     const pluginDir = path.resolve(repoRoot, declarer.source);
 
-    const { directory, output: bundleDir } = transformBundle(
+    const stagingGuard = (guard ??= new SourceIdentityGuard(
+      plugins.map(({ source }) => path.resolve(repoRoot, source)),
+    ));
+    const { output: bundleDir, remove } = transformBundle(
       repoRoot,
       `aipm-root-${host}-`,
+      stagingGuard,
       (bundleDir) => {
         try {
-          const input = (source ?? new BundleSource()).materialize(
+          regenerateStagedBundle(
+            source ?? new BundleSource(),
             pluginDir,
-            path.join(path.dirname(bundleDir), 'source'),
+            bundleDir,
             host,
+            stagingGuard,
           );
-          const bundle = host === 'gemini' ? bundleGeminiPlugin : bundleKiroPlugin;
-          bundle(input, bundleDir);
         } catch (error) {
           // An unbuilt plugin may have no resources for a host under consideration.
           if (
@@ -801,7 +838,7 @@ export function computeRootArtifacts(
         });
       }
     } finally {
-      fs.rmSync(directory, { recursive: true, force: true });
+      remove();
     }
   }
 
@@ -1080,7 +1117,7 @@ function writeHookMarker(
   absPath: string,
   content: string,
   existing: fs.BigIntStats | undefined,
-  makeStagingDirectory: () => string,
+  makeStagingDirectory: () => StagingDirectory,
   guard: SourceIdentityGuard,
   hookPaths: readonly string[],
 ): void {
@@ -1088,27 +1125,35 @@ function writeHookMarker(
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     const fd = fs.openSync(absPath, 'wx');
     try {
-      fs.writeFileSync(fd, content, 'utf-8');
-    } catch (error) {
+      const created = fs.fstatSync(fd, { bigint: true });
+      try {
+        fs.writeFileSync(fd, content, 'utf-8');
+      } catch (error) {
+        guard.removeFile(absPath, created);
+        throw error;
+      }
+    } finally {
       fs.closeSync(fd);
-      fs.unlinkSync(absPath);
-      throw error;
     }
-    fs.closeSync(fd);
     return;
   }
 
-  const sameEntry = (entry: fs.BigIntStats | undefined): boolean =>
-    entry?.isFile() === true && entry.dev === existing.dev && entry.ino === existing.ino;
   const assertSameEntry = (entry: fs.BigIntStats | undefined): void => {
-    if (!sameEntry(entry)) {
+    if (!sameEntry(entry, existing)) {
       throw new Error(`Build output collision at '${absPath}': the Claude hook marker changed.`);
     }
   };
-  const file = path.join(makeStagingDirectory(), 'hook-marker-' + randomUUID());
+  const stage = makeStagingDirectory();
+  const file = path.join(stage.directory, 'hook-marker-' + randomUUID());
   const mode = Number(existing.mode);
-  fs.writeFileSync(file, content, { flag: 'wx', mode });
-  fs.chmodSync(file, mode);
+  const stagedFd = fs.openSync(file, 'wx', mode);
+  try {
+    stage.record(file, fs.fstatSync(stagedFd, { bigint: true }));
+    fs.writeFileSync(stagedFd, content);
+    fs.fchmodSync(stagedFd, mode);
+  } finally {
+    fs.closeSync(stagedFd);
+  }
   assertSameEntry(fs.lstatSync(absPath, { bigint: true, throwIfNoEntry: false }));
   guard.check(absPath, absPath);
   try {
@@ -1121,7 +1166,7 @@ function writeHookMarker(
   for (const file of hookPaths) {
     if (
       file !== absPath &&
-      sameEntry(fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }))
+      sameEntry(fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }), existing)
     ) {
       throw new Error(
         `Build output collision at '${absPath}': both '${absPath}' and '${file}' name the same entry.`,
@@ -1636,7 +1681,7 @@ function emitBundle(
       throw new Error(`Build output collision at '${location.path}': ${contributor}.`);
     }
     guard.checkTree(location.path);
-    fs.rmSync(location.path, { recursive: true });
+    guard.removeTree(location.path);
   }
   if (output !== undefined) copyBundle(output, location.path, contributor, guard);
 }
@@ -1731,7 +1776,7 @@ function planWorkspaceOutput(
   workspace: AipmWorkspace,
   guard: SourceIdentityGuard,
   priorTracked: readonly string[],
-  rootArtifacts: RootArtifacts = computeRootArtifacts(repoRoot, plugins),
+  rootArtifacts: RootArtifacts = computeRootArtifacts(repoRoot, plugins, undefined, false, guard),
 ): WorkspaceOutput {
   const registryFiles = computeRegistryArtifacts(repoRoot, plugins, workspace).map((registry) => ({
     owner: registry.target,
@@ -1965,15 +2010,15 @@ function sharedBundleMembers(
   return shared;
 }
 
-function createOutputStage(parent: string): string {
+function createOutputStage(parent: string, guard: SourceIdentityGuard): StagingDirectory {
   const directory = path.join(parent, '.aipm-stage-' + randomUUID());
   fs.mkdirSync(directory, { mode: 0o700 });
-  return directory;
+  return new StagingDirectory(directory, guard);
 }
 
 /** Mirror pending destinations under their nearest existing directory. */
 class OutputStaging {
-  private readonly roots = new Map<string, string>();
+  private readonly roots = new Map<string, StagingDirectory>();
 
   constructor(
     private readonly repoRoot: string,
@@ -1992,10 +2037,10 @@ class OutputStaging {
     let root = this.roots.get(parent.identity);
     if (root === undefined) {
       this.guard.checkCreateParent(parent.path);
-      root = createOutputStage(parent.path);
+      root = createOutputStage(parent.path, this.guard);
       this.roots.set(parent.identity, root);
     }
-    let directory = root;
+    let directory = root.directory;
     for (const part of parts.slice(0, -1)) {
       directory = path.join(directory, part);
       if (claimDirectory !== undefined) claimDirectory(directory);
@@ -2007,12 +2052,23 @@ class OutputStaging {
   isStage(file: string): boolean {
     if (!path.basename(file).startsWith('.aipm-stage-')) return false;
     const parent = this.paths.locate(path.dirname(file)).destination;
-    return path.basename(this.roots.get(parent.identity) ?? '') === path.basename(file);
+    return path.basename(this.roots.get(parent.identity)?.directory ?? '') === path.basename(file);
   }
 
   remove(): void {
-    for (const root of this.roots.values()) fs.rmSync(root, { recursive: true, force: true });
+    const failures: unknown[] = [];
+    for (const root of this.roots.values()) {
+      try {
+        root.remove();
+      } catch (error) {
+        failures.push(error);
+      }
+    }
     this.roots.clear();
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) {
+      throw new AggregateError(failures, failures.map(String).join('\n'));
+    }
   }
 }
 
@@ -2022,7 +2078,7 @@ async function buildWithPreflight(
   discovery: Discovery,
   inventory: ReturnType<typeof inventoryOutputPaths>,
   configCache: ConfigCache,
-  makeStagingDirectory: () => string,
+  makeStagingDirectory: () => StagingDirectory,
   bundlesOnDisk: OutputStaging,
   guard: SourceIdentityGuard,
   opts: BuildOptions | undefined,
@@ -2121,7 +2177,7 @@ async function buildWithPreflight(
       return {
         path:
           destination.staged === null
-            ? path.join(makeStagingDirectory(), 'missing')
+            ? path.join(makeStagingDirectory().directory, 'missing')
             : (destination.staged?.source ?? src),
         ...(entry.staged === null && staged.bundles.has(entry.identity) ? { removed: true } : {}),
         ...(destination.virtualDirectory ? { directory: [] } : {}),
@@ -2222,13 +2278,10 @@ async function buildWithPreflight(
       if (!staged.bundles.has(location.entry.identity)) {
         staged.bundles.set(location.entry.identity, null);
       }
-      const transform = transformBundle(repoRoot, 'aipm-build-', (into) => {
+      const transform = transformBundle(repoRoot, 'aipm-build-', guard, (into) => {
         currentBundle = { location, output: into };
         try {
-          bundle.regenerate(
-            into,
-            source.materialize(pluginDir, path.join(path.dirname(into), 'source'), bundle.target),
-          );
+          regenerateStagedBundle(source, pluginDir, into, bundle.target, guard);
         } finally {
           currentBundle = undefined;
         }
@@ -2251,13 +2304,13 @@ async function buildWithPreflight(
             if (!hasErrorCode(error, 'EEXIST')) throw error;
             const first = bundleClaims.get(paths.locate(local).entry.identity);
             if (first?.output === undefined) throw error;
-            const comparison = createOutputStage(path.dirname(local));
+            const comparison = createOutputStage(path.dirname(local), guard);
             try {
               bundleMembers.set(
                 bundle,
-                stageBundle(transform.output, comparison, location, contributor),
+                stageBundle(transform.output, comparison.directory, location, contributor),
               );
-              if (!equalBundleTrees(first.output, comparison)) {
+              if (!equalBundleTrees(first.output, comparison.directory)) {
                 throw new Error(
                   `Build output collision at '${location.path}': ${first.writer.contributor} and ${contributor}.`,
                 );
@@ -2265,7 +2318,7 @@ async function buildWithPreflight(
               owner = first;
               owner.writer.locations = [...owner.writer.locations, location];
             } finally {
-              fs.rmSync(comparison, { recursive: true, force: true });
+              comparison.remove();
             }
           }
           if (owner === publication) {
@@ -2279,7 +2332,7 @@ async function buildWithPreflight(
           stageName(location.entry.path);
         }
       } finally {
-        fs.rmSync(transform.directory, { recursive: true, force: true });
+        transform.remove();
       }
       if (owner === publication) {
         writers.push(writer);
@@ -2381,6 +2434,8 @@ async function buildWithPreflight(
         repoRoot,
         await collectRegistryPlugins(repoRoot, workspaceDirs, configCache),
         source,
+        false,
+        guard,
       );
     }
   }
@@ -2404,6 +2459,7 @@ async function buildWithPreflight(
                 ],
                 source,
                 true,
+                guard,
               ).files,
           );
         } finally {
@@ -2479,7 +2535,7 @@ async function buildWithPreflight(
       nativeRoot ??
         (deferred.size === 0
           ? undefined
-          : computeRootArtifacts(repoRoot, installedPlugins, source)),
+          : computeRootArtifacts(repoRoot, installedPlugins, source, false, guard)),
     );
     const workspaceOnDisk = new OutputStaging(repoRoot, installedPaths, guard);
     const existingClaims = new Map<string, string>();
@@ -2620,8 +2676,7 @@ async function buildWithPreflight(
     for (const writer of output.files) emitWorkspace(writer);
     for (const orphan of cleanup) {
       assertOutputParents(repoRoot, orphan, installedPaths, guard);
-      guard.checkTree(orphan);
-      fs.rmSync(orphan);
+      guard.removeFile(orphan);
     }
     emitWorkspace(output.manifest);
     workspaceArtifacts = output.artifacts;
@@ -2637,6 +2692,7 @@ async function buildWithPreflight(
       skipPublishedSurfaceBoundary: true,
     },
     discovery,
+    guard,
   );
   if (opts?.failFast) assertBuildValidation(validation.findings);
   return results;
@@ -2672,7 +2728,7 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
     );
 
     const configCache = createConfigCache();
-    let stagingDirectory: string | undefined;
+    let stagingDirectory: StagingDirectory | undefined;
     const bundlesOnDisk = new OutputStaging(repoRoot, new OutputPathResolver(), guard);
     try {
       return await buildWithPreflight(
@@ -2680,37 +2736,37 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
         discovery,
         inventory,
         configCache,
-        () => (stagingDirectory ??= makeBuildTempDir(repoRoot, 'aipm-build-')),
+        () =>
+          (stagingDirectory ??= new StagingDirectory(
+            makeBuildTempDir(repoRoot, 'aipm-build-'),
+            guard,
+          )),
         bundlesOnDisk,
         guard,
         opts,
       );
     } finally {
-      bundlesOnDisk.remove();
-      if (stagingDirectory !== undefined)
-        fs.rmSync(stagingDirectory, { recursive: true, force: true });
+      try {
+        bundlesOnDisk.remove();
+      } finally {
+        stagingDirectory?.remove();
+      }
     }
   });
 }
 
 /**
- * Regenerate a dist bundle into a fresh temp directory and return that directory. The caller is
- * responsible for removing it. Used by the freshness check (§10.5) to byte-compare against the
+ * Regenerate a dist bundle into a fresh temp directory. The caller is responsible for calling
+ * the returned cleanup function. Used by the freshness check (§10.5) to byte-compare against the
  * on-disk bundle without disturbing it.
  */
 export function regenerateBundleToTemp(
   bundle: DistBundle,
   pluginDir: string,
   repoRoot: string,
-): { directory: string; output: string } {
-  return transformBundle(repoRoot, 'aipm-freshness-', (output) => {
-    bundle.regenerate(
-      output,
-      new BundleSource().materialize(
-        pluginDir,
-        path.join(path.dirname(output), 'source'),
-        bundle.target,
-      ),
-    );
+  guard: SourceIdentityGuard,
+): { output: string; remove: () => void } {
+  return transformBundle(repoRoot, 'aipm-freshness-', guard, (output) => {
+    regenerateStagedBundle(new BundleSource(), pluginDir, output, bundle.target, guard);
   });
 }

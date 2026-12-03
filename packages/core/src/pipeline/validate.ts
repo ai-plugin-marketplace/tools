@@ -46,6 +46,7 @@ import type { RegistryArtifact } from './build.js';
 import { OutputPathResolver, withBuildTemp } from './output-path.js';
 import { discoverPlugins } from './discover.js';
 import { inventoryOutputPaths } from './output-inventory.js';
+import { SourceIdentityGuard } from './source-identity.js';
 import type { Discovery } from './discover.js';
 import {
   ConfigLoadError,
@@ -1407,6 +1408,7 @@ export function checkFreshness(
   envelope: readonly TargetId[],
   ci: boolean,
   repoRoot: string,
+  pluginDirs: readonly string[] = [pluginDir],
 ): Finding[] {
   const findings: Finding[] = [];
   const pluginName = path.basename(pluginDir);
@@ -1462,11 +1464,11 @@ export function checkFreshness(
   }
 
   // ── dist/** bundle trees (byte-parity via regeneration) ───────────────────
+  let guard: SourceIdentityGuard | undefined;
   for (const bundle of computeDistBundles(pluginDir, distDir, envelope)) {
-    let tempDir: string | undefined;
+    guard ??= new SourceIdentityGuard(pluginDirs);
+    const staged = regenerateBundleToTemp(bundle, pluginDir, repoRoot, guard);
     try {
-      const staged = regenerateBundleToTemp(bundle, pluginDir, repoRoot);
-      tempDir = staged.directory;
       const paths = new OutputPathResolver();
       const drift = compareTrees(bundle.destDir, staged.output, paths);
       for (const rel of drift) {
@@ -1495,9 +1497,7 @@ export function checkFreshness(
         );
       }
     } finally {
-      if (tempDir !== undefined && fs.existsSync(tempDir)) {
-        fs.rmSync(tempDir, { recursive: true });
-      }
+      staged.remove();
     }
   }
 
@@ -1623,6 +1623,7 @@ export async function checkRootArtifactFreshness(
   ci: boolean,
   skipFreshness: boolean,
   cache?: ConfigCache,
+  sourceGuard?: SourceIdentityGuard,
 ): Promise<Finding[]> {
   const priorTracked = readRootManifestPaths(repoRoot);
   let root: ReturnType<typeof planRootArtifacts>;
@@ -1637,7 +1638,7 @@ export async function checkRootArtifactFreshness(
     );
     root = planRootArtifacts(
       repoRoot,
-      computeRootArtifacts(repoRoot, plugins),
+      computeRootArtifacts(repoRoot, plugins, undefined, false, sourceGuard),
       rootRegistryArtifactFiles(repoRoot, rootRegistries),
       priorTracked,
     );
@@ -1800,8 +1801,10 @@ export async function runValidate(
   targetPath: string,
   opts?: ValidateOptions & { ci?: boolean },
   discovery?: Discovery,
+  sourceGuard?: SourceIdentityGuard,
 ): Promise<ValidationResult> {
-  if (discovery !== undefined) return validateWithInventory(targetPath, opts, discovery);
+  if (discovery !== undefined)
+    return validateWithInventory(targetPath, opts, discovery, sourceGuard);
   return withBuildTemp(() => validateWithInventory(targetPath, opts));
 }
 
@@ -1809,6 +1812,7 @@ async function validateWithInventory(
   targetPath: string,
   opts: (ValidateOptions & { ci?: boolean }) | undefined,
   discovery?: Discovery,
+  sourceGuard?: SourceIdentityGuard,
 ): Promise<ValidationResult> {
   const ci = opts?.ci ?? false;
   const skipFreshness = opts?.skipFreshness ?? false;
@@ -1988,6 +1992,7 @@ async function validateWithInventory(
       ci,
       skipFreshness,
       configCache,
+      sourceGuard,
     });
     if (!skipFreshness) {
       findings.push(

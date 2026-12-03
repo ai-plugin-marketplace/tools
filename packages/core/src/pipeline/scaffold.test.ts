@@ -293,15 +293,30 @@ describe('runAddTarget', () => {
     expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
   });
 
-  it('leaves a shared manifest holding an integer beyond JS precision untouched', async () => {
-    const raw =
-      '{\n  "name": "fixture-plugin",\n  "version": "0.1.0",\n  "id": 9007199254740993\n}\n';
-    const pluginDir = buildFixture(['open-plugins'], { 'plugin.json': raw });
+  it.each(['9007199254740993', '1e400', '1e-400'])(
+    'refuses, writing nothing, when filling fields would change the number %s',
+    async (literal) => {
+      const raw = `{\n  "name": "fixture-plugin",\n  "version": "0.1.0",\n  "x": ${literal}\n}\n`;
+      const pluginDir = buildFixture(['open-plugins'], { 'plugin.json': raw });
+      const configBefore = read(pluginDir, 'aipm.config.ts');
+
+      await expect(runAddTarget(pluginDir, 'kiro')).rejects.toThrow(/change one of its numbers/);
+      expect(read(pluginDir, 'plugin.json')).toBe(raw);
+      expect(read(pluginDir, 'aipm.config.ts')).toBe(configBefore);
+    },
+  );
+
+  it('keeps a manifest with such a number untouched when it lacks nothing', async () => {
+    const pluginDir = buildFixture(['open-plugins']);
+    await runAddTarget(pluginDir, 'kiro');
+    const full = JSON.parse(read(pluginDir, 'plugin.json')) as Record<string, unknown>;
+    const raw = `${JSON.stringify(full, null, 2).slice(0, -2)},\n  "x": 1e400\n}\n`;
+    fs.writeFileSync(path.join(pluginDir, 'plugin.json'), raw);
 
     const outcome = await runAddTarget(pluginDir, 'kiro');
 
+    expect(outcome.status).toBe('already-present');
     expect(read(pluginDir, 'plugin.json')).toBe(raw);
-    expect(outcome.preserved).toContain('plugin.json');
   });
 
   it('refuses to add open-plugins over a legacy Kiro power, writing nothing', async () => {

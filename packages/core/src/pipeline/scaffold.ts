@@ -435,13 +435,18 @@ function mergeSharedScaffoldFiles(files: readonly ScaffoldedFile[]): ScaffoldedF
   return [...byPath.values()];
 }
 
-/** Whether `value` holds an integer outside the range a JS number represents exactly. */
-function hasUnsafeInteger(value: unknown): boolean {
-  if (typeof value === 'number') return Number.isInteger(value) && !Number.isSafeInteger(value);
-  if (Array.isArray(value)) return value.some(hasUnsafeInteger);
-  if (typeof value === 'object' && value !== null)
-    return Object.values(value).some(hasUnsafeInteger);
-  return false;
+/**
+ * Whether every number literal in `json` survives a parse-and-serialize round trip unchanged.
+ * Rewriting a file with one that does not (an integer beyond 2^53, `1e400`, `1e-400`, `1.0`)
+ * would change the author's value, so such a file is never rewritten.
+ */
+function numbersRoundTrip(json: string): boolean {
+  const token = /"(?:[^"\\]|\\.)*"|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+  for (const match of json.matchAll(token)) {
+    const literal = match[1];
+    if (literal !== undefined && JSON.stringify(Number(literal)) !== literal) return false;
+  }
+  return true;
 }
 
 /** Whether a shared manifest lacks a top-level `version` that the scaffold would supply. */
@@ -472,16 +477,17 @@ const SHARED_SCAFFOLD_FILES: ReadonlySet<string> = new Set([
 
 /**
  * Add the fields of `scaffoldJson` that `existingJson` lacks, one object level deep (so a present
- * `author` without `name` gains the placeholder name), and return the result, or `undefined` when
- * nothing is missing, either side is not a JSON object, or the existing file holds an integer a
- * JS number cannot represent exactly. Existing values are never changed. A missing `version`
+ * `author` without `name` gains the placeholder name), and return the result; `'unchanged'` when
+ * nothing is missing or either side is not a JSON object; or `'lossy'` when fields are missing
+ * but rewriting the file would change one of its numbers (see {@link numbersRoundTrip}).
+ * Existing values are never changed. A missing `version`
  * takes `version` (the version the plugin's config resolves to), never the scaffold's starter.
  */
 function fillMissingJsonFields(
   existingJson: string,
   scaffoldJson: string,
   version: string | undefined,
-): string | undefined {
+): { readonly content: string } | 'unchanged' | 'lossy' {
   const isObject = (v: unknown): v is Record<string, unknown> =>
     typeof v === 'object' && v !== null && !Array.isArray(v);
   let existing: unknown;
@@ -490,12 +496,9 @@ function fillMissingJsonFields(
     existing = JSON.parse(existingJson);
     scaffold = JSON.parse(scaffoldJson);
   } catch {
-    return undefined;
+    return 'unchanged';
   }
-  if (!isObject(existing) || !isObject(scaffold)) return undefined;
-  // Re-serializing would round an integer JSON cannot carry exactly through a JS number, so a file
-  // holding one is left untouched (preserved) rather than silently altered.
-  if (hasUnsafeInteger(existing)) return undefined;
+  if (!isObject(existing) || !isObject(scaffold)) return 'unchanged';
   if ('version' in scaffold) {
     if (version === undefined) delete scaffold['version'];
     else scaffold['version'] = version;
@@ -515,7 +518,10 @@ function fillMissingJsonFields(
       }
     }
   }
-  return changed ? `${JSON.stringify(merged, null, 2)}\n` : undefined;
+  if (!changed) return 'unchanged';
+  return numbersRoundTrip(existingJson)
+    ? { content: `${JSON.stringify(merged, null, 2)}\n` }
+    : 'lossy';
 }
 
 // ---------------------------------------------------------------------------
@@ -547,6 +553,10 @@ function fillMissingJsonFields(
  * repo-root marketplace registry (§4.4) so adding the target keeps `validate` green. repoRoot is
  * the plugin's grandparent (`<repoRoot>/plugins/<name>`), matching `discoverPlugins`. This is
  * idempotent and safe to run even on the no-op path.
+ *
+ * Not safe to run concurrently on one plugin: two overlapping calls read and rewrite the same
+ * shared manifest and config, and the later write wins. The CLI runs one call per process; library
+ * callers must serialize calls per plugin.
  *
  * @throws Error when `pluginDir` does not exist, the config's targets array cannot be located
  * for the update, or a shared manifest needs a version and `aipm.config.ts` cannot be loaded.
@@ -617,7 +627,7 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
     }
     // A manifest another target already wrote (root plugin.json shared by Kiro and Open
     // Plugins, say) gets the fields this target needs and lacks; existing values never change.
-    let filled: string | undefined;
+    let filled: { readonly content: string } | 'unchanged' | 'lossy' = 'unchanged';
     if (SHARED_SCAFFOLD_FILES.has(file.path)) {
       const existing = fs.readFileSync(abs, 'utf-8');
       const version = lacksScaffoldVersion(existing, file.content)
@@ -625,8 +635,17 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
         : undefined;
       filled = fillMissingJsonFields(existing, file.content, version);
     }
-    if (filled === undefined) preserved.push(file.path);
-    else toWrite.push({ path: file.path, content: filled });
+    if (filled === 'lossy') {
+      // Declaring the target over a manifest that lacks its fields would leave it invalid, so
+      // refuse with nothing changed.
+      throw new Error(
+        `Cannot add target '${target}': ${file.path} lacks fields this target needs, and rewriting ` +
+          'it would change one of its numbers (a value JSON tools cannot carry exactly). Add the ' +
+          `missing fields to ${file.path} yourself, then add the target again.`,
+      );
+    }
+    if (filled === 'unchanged') preserved.push(file.path);
+    else toWrite.push({ path: file.path, content: filled.content });
   }
 
   // Update the envelope BEFORE writing skeleton files, so a config we cannot parse aborts the

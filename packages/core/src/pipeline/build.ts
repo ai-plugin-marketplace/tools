@@ -18,7 +18,6 @@ import { rethrowRepositoryInternalError } from './repository-input.js';
  */
 
 import {
-  isNormalizerError,
   nextRepositoryReadPhase,
   requireRepositoryReader,
   requireObservingRepositoryReader,
@@ -1056,9 +1055,8 @@ async function collectStampedArtifacts(
     let artifacts: readonly PluginHookArtifact[];
     try {
       artifacts = computePluginHookArtifacts(pluginDir, config, fs);
-    } catch (error) {
-      if (isNormalizerError(fs, error)) throw error;
-      // Legacy build surfaces a malformed hooks source when it emits plugin artifacts.
+    } catch {
+      // Keep scanning plugin configs. Artifact generation surfaces malformed hooks sources.
       continue;
     }
     for (const artifact of artifacts) {

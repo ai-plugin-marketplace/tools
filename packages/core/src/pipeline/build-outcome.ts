@@ -42,9 +42,10 @@ import type { BuildOptions, BuildOutcome, BuildResult } from './types.js';
  *
  * With {@link BuildOptions.failFast}, the build phase preserves the original rejection from
  * `build()`. Exceptions that escape the normalizer during either phase reject with the original
- * error in fail-fast mode and produce a hard finding otherwise. Without fail-fast, a read failure
- * that interrupts the build returns completed plugin results and the observed findings. Other
- * failures during standalone validation return the completed results with a hard finding.
+ * error in fail-fast mode and produce a hard finding otherwise. Without fail-fast, if the build
+ * stops after the reader records a failure, the outcome includes completed plugin results,
+ * observed findings, and a finding for any separate build error. Other failures during
+ * standalone validation return the completed results with a hard finding.
  *
  * @public
  */
@@ -57,10 +58,12 @@ export async function buildWithOutcome(
   try {
     await runBuildWithReader(targetPath, fs, opts, results);
   } catch (error) {
-    if (opts?.failFast || isRepositoryWriteError(fs, error) || !isRepositoryReadError(fs, error)) {
-      throw error;
+    if (opts?.failFast || !hasFailures()) throw error;
+    const findings = ioFindings();
+    if (isRepositoryWriteError(fs, error) || !isRepositoryReadError(fs, error)) {
+      findings.push(validationFailure(fs, error, targetPath));
     }
-    return { results, validation: { findings: ioFindings(), passed: false } };
+    return { results, validation: { findings, passed: false } };
   }
   const validationReader = nextRepositoryReadPhase(fs);
 

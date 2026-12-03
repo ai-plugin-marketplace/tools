@@ -1175,22 +1175,30 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     },
   );
 
-  it
-    .skipIf(process.platform !== 'linux')
-    .each(['Claude manifest directory', 'invalid config version'])(
+  const failFastFixtures = [
+    'Claude manifest directory',
+    'invalid config version',
+    'malformed hooks before invalid config',
+  ] as const;
+  it.skipIf(process.platform !== 'linux').each(failFastFixtures)(
     'preserves the fail-fast rejection for %s',
     async (fixture) => {
       if (mainCore === undefined) throw new Error(mainEntryHint);
-      repo = synthRegistryRepo([claude]);
+      const malformedHooks = fixture === 'malformed hooks before invalid config';
+      repo = synthRegistryRepo(
+        malformedHooks
+          ? [
+              { ...claude, name: 'a', files: { ...claude.files, 'hooks/claude.yaml': 'hooks: [' } },
+              { ...claude, name: 'b' },
+            ]
+          : [claude],
+      );
       const root = repo.repoRoot;
-      const config = path.join(root, 'plugins/demo/aipm.config.ts');
+      const config = path.join(root, 'plugins', malformedHooks ? 'b' : 'demo', 'aipm.config.ts');
       const manifest = path.join(root, 'plugins/demo/.claude-plugin/plugin.json');
-      const invalidVersion = fixture === 'invalid config version';
+      const invalidVersion = fixture !== 'Claude manifest directory';
       if (invalidVersion) {
-        fs.writeFileSync(
-          config,
-          "export default { version: 'not-semver', targets: ['claude'] };\n",
-        );
+        fs.writeFileSync(config, "export default { version: 'bad', targets: ['claude'] };\n");
       } else {
         fs.unlinkSync(manifest);
         fs.mkdirSync(manifest);
@@ -1200,7 +1208,7 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
         root,
         `
         import { build } from ${JSON.stringify(mainCore)};
-        import { buildWithOutcome } from ${JSON.stringify(core)};
+        import { build as legacyBuild, buildWithOutcome } from ${JSON.stringify(core)};
         import { ConfigLoadError as MainConfigLoadError } from ${JSON.stringify(new URL('pipeline/load-config.js', mainCore).href)};
         import { ConfigLoadError } from ${JSON.stringify(new URL('pipeline/load-config.js', core).href)};
         const root = process.argv[1];
@@ -1230,6 +1238,7 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
         }
         console.log(JSON.stringify({
           main: await reject(build, MainConfigLoadError.prototype),
+          legacy: await reject(legacyBuild, ConfigLoadError.prototype),
           outcome: await reject(buildWithOutcome, ConfigLoadError.prototype),
         }, (key, value) => key === 'plugin' && value === undefined ? null : value));
         `,
@@ -1264,12 +1273,11 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
               '  [demo] schema-invalid: .claude-plugin/plugin.json is not valid JSON',
             cause: null,
           };
-      const { main, outcome } = JSON.parse(output) as {
-        main: unknown;
-        outcome: unknown;
-      };
-      expect(main).toStrictEqual({ error: expectedError, hasFindings: false });
-      expect(outcome).toStrictEqual(main);
+      expect(JSON.parse(output)).toStrictEqual({
+        main: { error: expectedError, hasFindings: false },
+        legacy: { error: expectedError, hasFindings: false },
+        outcome: { error: expectedError, hasFindings: false },
+      });
     },
   );
 
@@ -1585,9 +1593,9 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
       const rejection = { name: 'ZodError', message };
       expect(JSON.parse(output)).toStrictEqual({
         main: phase === 'build' ? { ...rejection, reads: 2 } : { plugins: ['demo'], reads: 2 },
-        failFast: { ...rejection, reads: phase === 'build' ? 1 : 3 },
+        failFast: { ...rejection, reads: phase === 'build' ? 2 : 3 },
         outcome: {
-          reads: phase === 'build' ? 1 : 3,
+          reads: phase === 'build' ? 2 : 3,
           plugins: phase === 'build' ? [] : ['demo'],
           validation: {
             passed: false,
@@ -4399,6 +4407,69 @@ it.skipIf(process.platform === 'win32')(
     expect(message).toContain('demo: hooks/hooks.json is not a regular file');
     expect(message).toContain('Replace it with a regular file (or remove it) and rebuild.');
     expect(fs.readlinkSync(dest)).toBe('source.json');
+  },
+);
+
+it.skipIf(requiresPermissions)(
+  'reports a denied hooks artifact lookup when the build refuses to replace the symlink',
+  async () => {
+    repo = synthRegistryRepo([claude]);
+    const root = repo.repoRoot;
+    const hooks = path.join(root, 'plugins/demo/hooks');
+    const dest = path.join(hooks, 'hooks.json');
+    const blocked = path.join(hooks, 'blocked');
+    const source = path.join(blocked, 'source.json');
+    fs.mkdirSync(blocked);
+    fs.writeFileSync(source, '{"hooks":{}}');
+    fs.symlinkSync('blocked/source.json', dest);
+    const refused =
+      `demo: ${path.join('hooks', 'hooks.json')} is not a regular file, so aipm build will ` +
+      'not write to it. Replace it with a regular file (or remove it) and rebuild.';
+
+    fs.chmodSync(blocked, 0o000);
+    try {
+      expect(() => fs.statSync(dest)).toThrow(`EACCES: permission denied, stat '${dest}'`);
+      const output = await runProbe(
+        root,
+        `
+        import { buildWithOutcome } from ${JSON.stringify(core)};
+        const root = process.argv[1];
+        const reject = (error) => ({
+          prototype: Object.getPrototypeOf(error).constructor.name,
+          message: error.message,
+          keys: Reflect.ownKeys(error),
+        });
+        console.log(JSON.stringify({
+          failFast: await buildWithOutcome(root, { failFast: true }).catch(reject),
+          outcome: await buildWithOutcome(root).catch(reject),
+        }));
+        `,
+      );
+      const { failFast, outcome } = JSON.parse(output) as { failFast: unknown; outcome: unknown };
+      expect(failFast).toStrictEqual({
+        prototype: 'Error',
+        message: refused,
+        keys: ['stack', 'message'],
+      });
+      expect(outcome).toStrictEqual({
+        results: [],
+        validation: {
+          passed: false,
+          findings: [
+            {
+              severity: 'hard',
+              code: 'freshness-io',
+              message: `EACCES: permission denied, stat '${dest}' ('${dest}')`,
+            },
+            { severity: 'hard', code: 'freshness-io', message: `${refused} ('${root}')` },
+          ],
+        },
+      });
+    } finally {
+      fs.chmodSync(blocked, 0o700);
+    }
+    expect(fs.readlinkSync(dest)).toBe('blocked/source.json');
+    expect(fs.readFileSync(source, 'utf-8')).toBe('{"hooks":{}}');
   },
 );
 

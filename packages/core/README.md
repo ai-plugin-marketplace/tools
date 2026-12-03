@@ -59,8 +59,9 @@ published-surface check. For regular files, directories, and symlinks to them, a
 passing outcome matches the artifact bytes, file modes, entry kinds, symlink targets, and
 findings from compiled `origin/main`’s `build()` followed by `validate()` when both builds use
 the same generator version. A fail-fast build preserves the error from `build()` when it
-rejects. Without fail-fast, a read failure that interrupts the build returns the completed plugin
-results and hard findings. A core output write failure during the build rejects it. Other failures
+rejects. Without fail-fast, a build that stops after a recorded read failure returns completed
+plugin results and hard findings for the failed reads and any separate build error. An output
+write failure during a build with no recorded read failures rejects the build. Other failures
 during standalone validation, such as a failure to create a temporary freshness directory, return
 the completed results with a hard finding. Artifact drift is hard in CI and soft locally.
 

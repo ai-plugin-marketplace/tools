@@ -15,18 +15,20 @@ plugin is passed to the operation by path. A miss keeps the original error.
 
 Lookup can evaluate `aipm.repo.ts` and its imports to read `pluginsRoot`, in
 addition to the config evaluations for the selected path. Lookup uses
-the caller’s config loader, module URLs, and hooks and skips jiti’s
-transpile cache on disk. It releases new entries from Node’s
-`require.cache` after lookup. Ordinary operations use the standard loader
-and its caches.
+the caller’s config loader, module URLs, and hooks. The lookup uses a
+per-call jiti instance and transformer, skips the disk transpile cache,
+and clears the CommonJS cache entries it adds. Ordinary config loading
+keeps its usual cache behavior.
 
-Node can retain native ES modules at their original URLs across awaited
-calls, including ES modules loaded through `createRequire`. After a build
-loads one of these modules, a later build can see the same cached layout
-even if the file has changed. A bare `check-support` can also populate
-that cache during lookup. An explicit `check-support` reads the plugin
-envelope without evaluating `aipm.repo.ts`, so a later build can see an
-edit that the bare-name sequence does not see.
+For programs that call the core API several times in one process, an edit
+to a dependency of `aipm.repo.ts` may still leave the first version in use.
+This applies to ES modules cached by Node during name lookup, whether
+loaded by native `import` or through `createRequire`. For example, a
+bare-name `check-support` can load a layout module before an edit, so the
+next build sees the earlier layout. With an explicit path,
+`check-support` only reads the plugin envelope, and the next build sees
+the edit. Each CLI invocation starts a new process and gets its own
+module cache.
 
 Lookup can emit Node diagnostics for its config evaluation, including
 module loader debug output, warnings, and deprecations under the

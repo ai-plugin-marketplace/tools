@@ -24,6 +24,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createJiti } from 'jiti';
+import type { JitiOptions } from 'jiti';
 
 import { defineConfig, defineRepoConfig, defineWorkspace } from '../config.js';
 import type {
@@ -107,7 +108,7 @@ function configPathFor(pluginDir: string): string {
 async function importDefaultExport(
   configPath: string,
   filename: string,
-  fsCache = true,
+  lookupTransform?: NonNullable<JitiOptions['transform']>,
 ): Promise<unknown> {
   const jiti = createJiti(import.meta.url, {
     alias: { [CORE_PACKAGE_SPECIFIER]: coreConfigEntrypoint() },
@@ -122,7 +123,8 @@ async function importDefaultExport(
     // recompile) while letting the many identical config loads in one run skip re-transpiling.
     // This is the dominant per-load cost; caching it keeps the (jiti-heavy) test suite from
     // pegging a worker long enough to trip vitest's birpc heartbeat ("Timeout calling onTaskUpdate").
-    fsCache,
+    fsCache: lookupTransform === undefined,
+    ...(lookupTransform !== undefined && { transform: lookupTransform }),
   });
 
   let mod: Record<string, unknown>;
@@ -257,9 +259,12 @@ export async function loadRepoConfig(repoRoot: string): Promise<ResolvedRepoConf
 }
 
 /** Load the field used by plugin name lookup without writing a transpile cache. */
-export async function loadPluginsRoot(repoRoot: string): Promise<string> {
+export async function loadPluginsRoot(
+  repoRoot: string,
+  transform: NonNullable<JitiOptions['transform']>,
+): Promise<string> {
   const configPath = path.join(repoRoot, AIPM_REPO_CONFIG_FILENAME);
-  const config = await importDefaultExport(configPath, AIPM_REPO_CONFIG_FILENAME, false);
+  const config = await importDefaultExport(configPath, AIPM_REPO_CONFIG_FILENAME, transform);
   if (typeof config !== 'object' || config === null || Array.isArray(config)) {
     throw new TypeError('Expected a repo config object');
   }

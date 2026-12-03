@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
-import { createRequire } from 'node:module';
+import { Module, createRequire } from 'node:module';
 import * as path from 'node:path';
+import type { TransformOptions, TransformResult } from 'jiti';
 
 import { isPluginDirectory } from './discover.js';
 import {
@@ -106,13 +107,35 @@ function pluginAt(dir: string, pluginsRoot: string, name: string): string | unde
 }
 
 async function readPluginsRoot(dir: string): Promise<string> {
-  const cache = createRequire(import.meta.url).cache;
-  const existing = new Set(Object.keys(cache));
+  const require = createRequire(import.meta.url);
+  const cache = require.cache;
+  const modules = new Map(Object.entries(cache));
+  const { _pathCache: paths } = Module as typeof Module & {
+    _pathCache?: Record<string, string>;
+  };
+  const resolvedPaths = new Set(Object.keys(paths ?? {}));
+  let transform: ((options: TransformOptions) => TransformResult) | undefined;
   try {
-    return await loadPluginsRoot(dir);
+    return await loadPluginsRoot(dir, (options) => {
+      // Use jiti’s transformer without initializing the shared lazy transformer in its entry point.
+      if (transform === undefined) {
+        const jitiRoot = path.dirname(require.resolve('jiti/package.json'));
+        const entry = path.join(jitiRoot, 'lib/jiti.mjs');
+        transform = createRequire(entry)('../dist/babel.cjs') as NonNullable<typeof transform>;
+      }
+      return transform(options);
+    });
   } finally {
     for (const filename of Object.keys(cache)) {
-      if (!existing.has(filename)) Reflect.deleteProperty(cache, filename);
+      if (!modules.has(filename)) Reflect.deleteProperty(cache, filename);
+    }
+    for (const [filename, module] of modules) {
+      cache[filename] = module;
+    }
+    if (paths !== undefined) {
+      for (const key of Object.keys(paths)) {
+        if (!resolvedPaths.has(key)) Reflect.deleteProperty(paths, key);
+      }
     }
   }
 }

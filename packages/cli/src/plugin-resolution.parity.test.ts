@@ -2603,7 +2603,7 @@ it.each(entryPoints)('reads the updated envelope after awaiting add-target (%s)'
   });
 });
 
-it('loads the current plugins root on each awaited lookup', async () => {
+it('loads the current CommonJS layout without retaining lookup caches', async () => {
   function prepare() {
     const root = emptyFixture('lookup-import-cache');
     git(root, 'init', '--quiet');
@@ -2624,13 +2624,23 @@ it('loads the current plugins root on each awaited lookup', async () => {
     const core = pathToFileURL(path.join(revision, 'packages/core/dist/index.js')).href;
     const layout = path.join(root, 'layout.cjs');
     const code = `
+      import assert from 'node:assert/strict';
       import { writeFileSync } from 'node:fs';
-      import { createRequire } from 'node:module';
-      import { addTarget, checkSupport } from ${JSON.stringify(core)};
+      import { Module, createRequire, registerHooks } from 'node:module';
+      import { addTarget, build, checkSupport } from ${JSON.stringify(core)};
       const layout = ${JSON.stringify(layout)};
       const require = createRequire(import.meta.url);
+      const snapshot = () => ({
+        modules: Object.entries(require.cache),
+        resolutions: Object.entries(Module._pathCache),
+        globals: Reflect.ownKeys(globalThis),
+        env: { ...process.env },
+      });
+      const before = snapshot();
       try {
         const { plugin, declared } = await checkSupport(${JSON.stringify(first)});
+        const after = snapshot();
+        for (const key of Object.keys(before)) assert.deepStrictEqual(after[key], before[key], key);
         console.log(JSON.stringify({ plugin, declared, layoutCached: Object.hasOwn(require.cache, layout) }));
       } catch (error) {
         console.log(error.message);
@@ -2639,6 +2649,19 @@ it('loads the current plugins root on each awaited lookup', async () => {
       try {
         const result = await addTarget(${JSON.stringify(second)}, 'claude');
         console.log(result.status);
+        let transformerLoads = 0;
+        const hook = registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (specifier === '../dist/babel.cjs') transformerLoads++;
+            return nextResolve(specifier, context);
+          },
+        });
+        try {
+          await build('../second/demo');
+        } finally {
+          hook.deregister();
+        }
+        console.log('transformer loads: ' + transformerLoads);
       } catch (error) {
         console.log(error.message);
         process.exitCode = 1;
@@ -2665,10 +2688,13 @@ it('loads the current plugins root on each awaited lookup', async () => {
     path.join(root, 'first/demo'),
     path.join(root, 'second/demo'),
   );
+  expect(actual.stdout.toString()).toBe(explicit.stdout.toString());
   expect(actual).toStrictEqual(explicit);
   expect(actual).toMatchObject({
     code: 0,
-    ...streams('{"plugin":"demo","declared":["gemini"],"layoutCached":false}\nadded\n'),
+    ...streams(
+      '{"plugin":"demo","declared":["gemini"],"layoutCached":false}\nadded\ntransformer loads: 1\n',
+    ),
   });
   expect(actual.files['first/demo/.claude-plugin/plugin.json']).toBeUndefined();
   expect(actual.files['second/demo/.claude-plugin/plugin.json']).toStrictEqual({

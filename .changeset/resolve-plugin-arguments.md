@@ -2,10 +2,9 @@
 '@ai-plugin-marketplace/cli': patch
 ---
 
-The CLI looks up bare plugin names for `build`, `validate`, `lint`, `add-target`,
-and `check-support` after the command reports that the plugin path does not exist.
-Existing paths and other errors follow the usual command behavior. The core API
-continues to take paths.
+The CLI accepts plugin names for `build`, `validate`, `lint`, `add-target`, and
+`check-support`. Plugin name lookup runs only when the original command reports its
+plugin-not-found diagnostic for a bare name. The core API continues to take paths.
 
 The CLI runs `git rev-parse --show-toplevel` with the caller’s environment and
 a one-second deadline. It walks from the working directory to that top level

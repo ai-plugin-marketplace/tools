@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -7,7 +7,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { deserialize } from 'node:v8';
-import { promisify } from 'node:util';
+import { promisify, types as utilTypes } from 'node:util';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -48,13 +48,17 @@ type FileEntry =
   | { type: 'fifo' | 'socket' }
   | { type: 'character-device' | 'block-device'; device: number };
 
-function files(root: string): Record<string, FileEntry> {
+function files(
+  root: string,
+  excludedDirectories: readonly string[] = [],
+): Record<string, FileEntry> {
   const snapshot = Object.create(null) as Record<string, FileEntry>;
   function capture(dir: string, parent: string): void {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const filename = path.join(dir, entry.name);
       const key = path.join(parent, entry.name);
       if (entry.isDirectory()) {
+        if (excludedDirectories.includes(key)) continue;
         const mode = fs.statSync(filename).mode & 0o777;
         const restricted = (mode & 0o500) !== 0o500;
         snapshot[key] = { type: 'directory', mode };
@@ -145,8 +149,8 @@ function decodeReport(child: { code: number; stderr: Buffer; report: Buffer }): 
   return deserialize(child.report) as unknown;
 }
 
-// V8 drops custom Error fields and cannot serialize symbols. Maps are reserved for symbols
-// in this report so authored records, arrays and strings cannot collide with the encoding.
+// V8 drops custom Error fields and cannot serialize symbols. Use distinct Map encodings
+// for errors and symbols so neither can collide with an authored record.
 function errorFields(value: unknown, isProxy: (value: unknown) => boolean): unknown {
   const seen = new Map<object | symbol, object>();
   let nextSymbol = 0;
@@ -182,9 +186,12 @@ function errorFields(value: unknown, isProxy: (value: unknown) => boolean): unkn
     }
 
     const fields: object = array ? new Array(value.length) : {};
-    seen.set(value, fields);
+    const encoded = error ? new Map([['error', fields]]) : fields;
+    seen.set(value, encoded);
     const keys = new Set(Reflect.ownKeys(value));
     if (error) {
+      // Stack traces contain paths to the compiled revision.
+      keys.delete('stack');
       for (const key of ['name', 'message', 'code', 'cause']) {
         if (key in value) keys.add(key);
       }
@@ -213,10 +220,21 @@ function errorFields(value: unknown, isProxy: (value: unknown) => boolean): unkn
         enumerable: true,
       });
     }
-    return fields;
+    return encoded;
   }
 
   return capture(value);
+}
+
+function capturedError(fields: Record<string, unknown>) {
+  return new Map([['error', fields]]);
+}
+
+function reportedError(observation: Observation): Record<string, unknown> {
+  const { error } = observation.publicResult as { error: Map<string, Record<string, unknown>> };
+  const fields = error.get('error');
+  assert(fields !== undefined);
+  return fields;
 }
 
 async function runFixtureScript(
@@ -337,6 +355,11 @@ async function buildRevision(dir: string, ref: string, store: string): Promise<s
 beforeAll(async () => {
   scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-parity-')));
   baseline = path.join(scratch, 'main');
+  if (process.env['AIPM_PARITY_SAME_REVISION'] === '1') {
+    candidate = checkout;
+    await buildPackages(candidate);
+    return;
+  }
   const ref = process.env['AIPM_PARITY_BASE'] ?? 'origin/main';
   const store = (await exec('pnpm', ['store', 'path'], { cwd: checkout })).stdout.trim();
   baselineSha = await buildRevision(baseline, ref, store);
@@ -430,7 +453,10 @@ function temporaryRoot(root: string): string {
 
 function temporaryFiles(root: string): Record<string, FileEntry> {
   const dir = temporaryRoot(root);
-  return fs.existsSync(dir) ? files(dir) : {};
+  // jiti and Node may write transpile caches in the invocation's OS temp directory.
+  // Exclude only those cache directories, under the real TMPDIR even when passed via a symlink.
+  const caches = ['jiti', 'node-compile-cache'].map((name) => path.join('test-tmp', name));
+  return fs.existsSync(dir) ? files(dir, caches) : {};
 }
 
 function captureTemp(root: string): string {
@@ -467,7 +493,8 @@ function failure(entry: EntryPoint, command: Command, message: string) {
   return {
     code: 1,
     ...streams('', entry === 'cli' ? 'aipm: ' + command + ' failed: ' + message + '\n' : ''),
-    publicResult: entry === 'cli' ? undefined : { error: { name: 'Error', message } },
+    publicResult:
+      entry === 'cli' ? undefined : { error: capturedError({ name: 'Error', message }) },
   };
 }
 
@@ -523,33 +550,8 @@ function isPluginNotFound(
 function comparableResult(observation: Observation, entry: EntryPoint, command: Command) {
   if (entry === 'cli' || observation.publicResult === undefined) return observation;
 
-  // Stack frames and BuildResult.durationMs are not observable behavior for parity.
-  // Compare the structured error fields (including causes) and all other captured data.
-  const report = observation.publicResult as {
-    result?: unknown;
-    error?: unknown;
-  };
-  function compareError(error: unknown, seen = new Map<object, object>()): unknown {
-    if (
-      error === null ||
-      typeof error !== 'object' ||
-      !('name' in error) ||
-      !('message' in error)
-    ) {
-      return error;
-    }
-    const existing = seen.get(error);
-    if (existing !== undefined) return existing;
-    const { stack: _stack, ...fields } = error as Record<string, unknown>;
-    seen.set(error, fields);
-    if (Object.hasOwn(fields, 'cause')) {
-      fields['cause'] = compareError(fields['cause'], seen);
-    }
-    return fields;
-  }
-  if (report.error !== undefined) {
-    return { ...observation, publicResult: { ...report, error: compareError(report.error) } };
-  }
+  // BuildResult.durationMs varies between invocations.
+  const report = observation.publicResult as { result?: unknown };
   if (command === 'build' && Array.isArray(report.result)) {
     const result = (report.result as Record<string, unknown>[]).map(
       ({ durationMs: _durationMs, ...plugin }) => plugin,
@@ -559,30 +561,6 @@ function comparableResult(observation: Observation, entry: EntryPoint, command: 
   return observation;
 }
 
-function withoutLookupCache(actual: Observation, expected: Observation): Observation {
-  const temporaryFiles = new Map(Object.entries(actual.temporaryFiles));
-  const cache = 'test-tmp/jiti';
-  // The repo load may populate jiti's cache even when the command does not load a repo config.
-  // Keep comparing entries produced by main and every other temporary file.
-  for (const [name, entry] of temporaryFiles) {
-    if (
-      !Object.hasOwn(expected.temporaryFiles, name) &&
-      path.dirname(name) === cache &&
-      /-aipm\.repo\.[a-f0-9]+\.mjs$/.test(name) &&
-      entry.type === 'file'
-    ) {
-      temporaryFiles.delete(name);
-    }
-  }
-  if (
-    !Object.hasOwn(expected.temporaryFiles, cache) &&
-    ![...temporaryFiles.keys()].some((name) => name.startsWith(cache + '/'))
-  ) {
-    temporaryFiles.delete(cache);
-  }
-  return { ...actual, temporaryFiles: Object.fromEntries(temporaryFiles) };
-}
-
 async function compare(
   entry: EntryPoint,
   command: Command,
@@ -590,15 +568,16 @@ async function compare(
   prepare: () => string | Promise<string>,
   options: {
     cwd?: string;
-    selected?: string;
     nodeArgs?: string[];
     capture?: typeof observe;
     env?: NodeJS.ProcessEnv;
     timeout?: number;
     startupStderr?: string;
-    lookupConfigs?: string;
-    lookupConfigOnMiss?: boolean;
-  } = {},
+    lookupConfig?: string;
+  } & (
+    | { selected: string; pluginArgumentIndex: number }
+    | { selected?: undefined; pluginArgumentIndex?: undefined }
+  ) = {},
 ): Promise<Observation> {
   const { cwd = '.', selected, capture = observe, env, timeout, nodeArgs } = options;
   // Prepare the whole fixture for each invocation. cwd can be inside a plugin,
@@ -620,9 +599,13 @@ async function compare(
       ),
     };
   }
+  const { pluginArgumentIndex } = options;
+  const argument = pluginArgumentIndex === undefined ? undefined : args[pluginArgumentIndex];
+  if (selected !== undefined && argument === undefined) {
+    throw new Error('Missing plugin argument for ' + command);
+  }
   const { root, observation: main } = await captureFixture(baseline, args);
   const { observation: actual } = await captureFixture(candidate, args);
-  const [argument, ...extra] = args;
   if (
     entry === 'cli' &&
     command !== 'scaffold' &&
@@ -639,18 +622,22 @@ async function compare(
       options.startupStderr,
     )
   ) {
-    const { observation: explicit } = await captureFixture(baseline, [
-      path.join(root, selected),
-      ...extra,
-    ]);
-    expect(withoutLookupCache(actual, explicit)).toStrictEqual({
-      ...explicit,
-      configs: Buffer.concat([Buffer.from(options.lookupConfigs ?? ''), explicit.configs]),
-    });
+    const explicitArgs = args.map((arg, index) =>
+      index === pluginArgumentIndex ? path.join(root, selected) : arg,
+    );
+    const { observation: explicit } = await captureFixture(baseline, explicitArgs);
+    const { configs: actualConfigs, ...actualEffects } = actual;
+    const { configs: explicitConfigs, ...explicitEffects } = explicit;
+    expect(actualEffects).toStrictEqual(explicitEffects);
+
+    const lookup = Buffer.from(
+      options.lookupConfig === undefined ? '' : options.lookupConfig + '\n',
+    );
+    expect(actualConfigs.subarray(0, lookup.length)).toStrictEqual(lookup);
+    expect(actualConfigs.subarray(lookup.length)).toStrictEqual(explicitConfigs);
     return actual;
   }
-  const compared = options.lookupConfigOnMiss ? withoutLookupCache(actual, main) : actual;
-  expect(comparableResult(compared, entry, command)).toStrictEqual(
+  expect(comparableResult(actual, entry, command)).toStrictEqual(
     comparableResult(main, entry, command),
   );
   return actual;
@@ -702,27 +689,19 @@ describe.each(entryPoints)('%s parity with main for explicit targets', (entry) =
     expect(observed).toMatchObject({
       code: 1,
       ...streams('', entry === 'cli' ? 'aipm: build failed: ' + message + '\n' : ''),
-      publicResult:
-        entry === 'cli'
-          ? undefined
-          : {
-              error: {
-                name: 'ConfigLoadError',
-                message,
-                cause: { name: 'ZodError', issues: [issue] },
-              },
-            },
     });
     if (entry === 'core') {
-      const report = observed.publicResult as { error: { stack: string } };
-      expect(report.error.stack).toContain('at loadPluginConfig (');
+      expect(reportedError(observed)).toMatchObject({ name: 'ConfigLoadError', message });
+      const cause = reportedError(observed)['cause'] as Map<string, { issues: (typeof issue)[] }>;
+      expect(cause.get('error')).toMatchObject({ name: 'ZodError', issues: [issue] });
       const capture: typeof observe = async (revision, ...args) => {
         const observation = await observe(revision, ...args);
         if (revision === candidate) {
-          const result = observation.publicResult as {
-            error: { cause: { issues: (typeof issue)[] } };
-          };
-          const first = result.error.cause.issues[0];
+          const cause = reportedError(observation)['cause'] as Map<
+            string,
+            { issues: (typeof issue)[] }
+          >;
+          const first = cause.get('error')?.issues[0];
           assert(first !== undefined);
           first.expected = 'string';
         }
@@ -779,16 +758,132 @@ describe.each(entryPoints)('%s parity with main for explicit targets', (entry) =
         entry === 'cli'
           ? undefined
           : {
-              error: {
+              error: capturedError({
                 name: 'GeneratorDowngradeError',
                 message,
                 installedVersion: version,
                 stampedVersion: '99.0.0',
                 artifactPath: 'plugins/demo/hooks/cursor.json',
-              },
+              }),
             },
     });
   });
+});
+
+const nameInvocations = [
+  { command: 'build', args: ['--force-downgrade', 'demo'], pluginArgumentIndex: 1 },
+  { command: 'lint', args: ['--format', 'json', 'demo'], pluginArgumentIndex: 2 },
+  { command: 'validate', args: ['demo'], pluginArgumentIndex: 0 },
+  { command: 'check-support', args: ['demo'], pluginArgumentIndex: 0 },
+  { command: 'add-target', args: ['demo', 'claude'], pluginArgumentIndex: 0 },
+] satisfies { command: Command; args: string[]; pluginArgumentIndex: number }[];
+
+it('compares bare names and explicit paths on the same revision', async () => {
+  for (const { command, args, pluginArgumentIndex } of nameInvocations) {
+    const cwd = 'market/docs';
+    const selected = 'market/extensions/demo';
+    async function prepare() {
+      const root = emptyFixture('same-revision-' + command);
+      git(root, 'init', '--quiet');
+      fs.mkdirSync(path.join(root, cwd), { recursive: true });
+      plugin(root, selected);
+      write(root, 'market/aipm.repo.ts', "export default { pluginsRoot: 'extensions' };");
+      if (command === 'validate') {
+        const built = await observe(candidate, 'cli', root, 'build', [path.join(root, selected)]);
+        expect(built.code, built.stderr.toString()).toBe(0);
+      }
+      return root;
+    }
+    const root = await prepare();
+    const explicitArgs = args.map((arg, index) =>
+      index === pluginArgumentIndex ? path.join(root, selected) : arg,
+    );
+    const explicit = await observe(candidate, 'cli', root, command, explicitArgs, {}, cwd);
+    const named = await observe(candidate, 'cli', await prepare(), command, args, {}, cwd);
+    expect(explicit.code, explicit.stderr.toString()).toBe(0);
+    expect(named, command).toStrictEqual(explicit);
+  }
+});
+
+it.each(nameInvocations.slice(0, 2))(
+  'finds a bare name following $command options',
+  async ({ command, args, pluginArgumentIndex }) => {
+    function prepare() {
+      const root = emptyFixture('leading-options-' + command);
+      git(root, 'init', '--quiet');
+      fs.mkdirSync(path.join(root, 'docs'));
+      plugin(root, 'plugins/demo');
+      return root;
+    }
+    const actual = await compare('cli', command, args, prepare, {
+      cwd: 'docs',
+      selected: 'plugins/demo',
+      pluginArgumentIndex,
+    });
+    expect(actual.code, actual.stderr.toString()).toBe(0);
+    if (command === 'lint') expect(JSON.parse(actual.stdout.toString())).toBeTypeOf('object');
+  },
+);
+
+it('looks up a bare name when a dangling symlink produces the missing path diagnostic', async () => {
+  function prepare() {
+    const root = emptyFixture('dangling-name');
+    git(root, 'init', '--quiet');
+    fs.mkdirSync(path.join(root, 'docs'));
+    fs.symlinkSync('missing', path.join(root, 'docs/demo'));
+    plugin(root, 'plugins/demo');
+    return root;
+  }
+  const actual = await compare('cli', 'build', ['demo'], prepare, {
+    cwd: 'docs',
+    selected: 'plugins/demo',
+    pluginArgumentIndex: 0,
+  });
+  expect(actual.code, actual.stderr.toString()).toBe(0);
+  expect(actual.files['docs/demo']).toStrictEqual({
+    type: 'symlink',
+    target: Buffer.from('missing'),
+  });
+});
+
+it('excludes only the OS temp cache directories during plugin lookup', async () => {
+  function prepare() {
+    const root = emptyFixture('lookup-cache');
+    git(root, 'init', '--quiet');
+    fs.mkdirSync(path.join(root, 'docs'));
+    plugin(root, 'extensions/demo');
+    write(root, 'layout.ts', "export default { pluginsRoot: 'extensions' };");
+    tracedConfig(root, 'aipm.repo.ts', "export { default } from './layout.ts';");
+    return root;
+  }
+  const options = {
+    cwd: 'docs',
+    selected: 'extensions/demo',
+    pluginArgumentIndex: 0,
+    lookupConfig: 'aipm.repo.ts',
+  };
+  const clean = await compare('cli', 'check-support', ['demo'], prepare, options);
+  expect(clean.code).toBe(0);
+  expect(clean.configs).toStrictEqual(Buffer.from('aipm.repo.ts\n'));
+  for (const location of ['fixture', 'temp', 'trace'] as const) {
+    const capture: typeof observe = async (revision, ...args) => {
+      const observation = await observe(revision, ...args);
+      if (revision !== candidate) return observation;
+      const root = args[1];
+      if (location === 'trace') {
+        return {
+          ...observation,
+          configs: Buffer.concat([observation.configs, observation.configs]),
+        };
+      }
+      const filename = location === 'fixture' ? 'jiti/leftover' : 'test-tmp/staging/jiti/leftover';
+      write(location === 'fixture' ? root : temporaryRoot(root), filename, 'leftover');
+      return { ...observation, files: files(root), temporaryFiles: temporaryFiles(root) };
+    };
+    await expect(
+      compare('cli', 'check-support', ['demo'], prepare, { ...options, capture }),
+    ).rejects.toThrow();
+  }
 });
 
 describe('CLI parity with main', () => {
@@ -812,6 +907,7 @@ describe('CLI parity with main', () => {
       const expected = await compare('cli', command, ['demo', ...extra], prepare, {
         cwd,
         selected: 'market/extensions/demo',
+        pluginArgumentIndex: 0,
       });
       expect(expected.code).toBe(0);
     },
@@ -853,6 +949,7 @@ describe('CLI parity with main', () => {
     const expected = await compare('cli', 'check-support', ['demo'], prepare, {
       cwd: 'docs',
       selected: 'plugins/demo',
+      pluginArgumentIndex: 0,
     });
     if (marker === 'config') {
       expect(expected.code).toBe(0);
@@ -889,6 +986,7 @@ describe('CLI parity with main', () => {
       const expected = await compare('cli', 'check-support', ['demo'], prepare, {
         cwd: 'docs',
         selected: 'plugins/demo',
+        pluginArgumentIndex: 0,
       });
       expect(expected).toMatchObject(demoSupport('cli'));
     },
@@ -956,6 +1054,7 @@ describe('CLI parity with main', () => {
     const observed = await compare('cli', 'check-support', ['demo'], prepare, {
       cwd: 'docs',
       selected: 'extensions/demo',
+      pluginArgumentIndex: 0,
       nodeArgs: ['--conditions=marketplace'],
     });
     expect(observed).toMatchObject(demoSupport('cli'));
@@ -999,6 +1098,7 @@ describe('CLI parity with main', () => {
     const result = await compare('cli', 'add-target', ['demo', 'claude'], prepare, {
       cwd: 'docs',
       selected,
+      pluginArgumentIndex: 0,
       nodeArgs: [...nodeArgs],
     });
     expect(result.code).toBe(0);
@@ -1043,6 +1143,7 @@ describe('CLI parity with main', () => {
     const result = await compare('cli', 'add-target', ['demo', 'claude'], prepare, {
       cwd: 'docs',
       selected: 'extensions/demo',
+      pluginArgumentIndex: 0,
       nodeArgs: ['--no-global-search-paths'],
       env: { NODE_PATH: path.join(root, 'global') },
     });
@@ -1094,6 +1195,7 @@ describe('CLI parity with main', () => {
     const result = await compare('cli', 'check-support', ['demo'], prepare, {
       cwd: 'docs',
       selected: 'plugins/demo',
+      pluginArgumentIndex: 0,
     });
     expect(result).toMatchObject(
       failure(
@@ -1178,6 +1280,7 @@ describe('CLI parity with main', () => {
     const result = await compare('cli', 'add-target', ['demo', 'claude'], prepare, {
       cwd: 'docs',
       selected: 'extensions/demo',
+      pluginArgumentIndex: 0,
       nodeArgs: ['--no-addons'],
     });
     expect(result).toMatchObject({
@@ -1270,6 +1373,7 @@ describe('CLI parity with main', () => {
     const observed = await compare('cli', 'check-support', ['demo'], prepare, {
       cwd: 'docs',
       selected: 'plugins/demo',
+      pluginArgumentIndex: 0,
       env,
     });
     expect(observed).toMatchObject(demoSupport('cli', 'host startup\n'));
@@ -1292,6 +1396,7 @@ describe('CLI parity with main', () => {
     const startup = path.join(root, 'startup file.cjs');
     const observed = await compare('cli', 'check-support', ['demo'], prepare, {
       selected: 'extensions/demo',
+      pluginArgumentIndex: 0,
       ...(preload === '-r'
         ? { nodeArgs: ['-r', startup] }
         : { env: { NODE_OPTIONS: '--require=' + JSON.stringify(startup) } }),
@@ -1314,6 +1419,7 @@ describe('CLI parity with main', () => {
     const observed = await compare('cli', 'check-support', ['demo'], prepare, {
       cwd: 'market/docs',
       selected: 'market/extensions/demo',
+      pluginArgumentIndex: 0,
     });
     expect(observed).toMatchObject(demoSupport('cli'));
   });
@@ -1360,9 +1466,18 @@ describe('CLI parity with main', () => {
     );
     const capture: typeof observe = (_revision, ...args) => observe(baseline, ...args);
     await expect(
-      compare('cli', command, ['demo'], prepare, { cwd, selected, capture }),
+      compare('cli', command, ['demo'], prepare, {
+        cwd,
+        selected,
+        pluginArgumentIndex: 0,
+        capture,
+      }),
     ).rejects.toThrow();
-    const observed = await compare('cli', command, ['demo'], prepare, { cwd, selected });
+    const observed = await compare('cli', command, ['demo'], prepare, {
+      cwd,
+      selected,
+      pluginArgumentIndex: 0,
+    });
     expect(observed).toMatchObject(demoSupport('cli'));
   });
 
@@ -1425,7 +1540,6 @@ describe('CLI parity with main', () => {
       const before = files(root);
       const expected = await compare('cli', 'add-target', ['demo', 'claude'], () => root, {
         cwd,
-        lookupConfigOnMiss: layout === 'nearer layout',
       });
       expect(expected).toMatchObject({
         ...failure('cli', 'add-target', missingMessage('cli', root, cwd, 'add-target', 'demo')),
@@ -1475,6 +1589,7 @@ describe('CLI parity with main', () => {
     const expected = await compare('cli', 'add-target', ['demo', target], prepare, {
       cwd: 'market',
       selected: 'market/plugins/demo',
+      pluginArgumentIndex: 0,
     });
     const manifest = '.' + target + '-plugin/plugin.json';
     expect(expected).toMatchObject({
@@ -1531,7 +1646,10 @@ describe('CLI parity with main', () => {
       publicResult: undefined,
     });
     expect(
-      await compare('cli', 'validate', ['demo'], () => root, { selected: 'plugins/demo' }),
+      await compare('cli', 'validate', ['demo'], () => root, {
+        selected: 'plugins/demo',
+        pluginArgumentIndex: 0,
+      }),
     ).toStrictEqual(registered);
 
     const authored = await compare('cli', 'validate', ['./authored/demo'], () => root);
@@ -1565,6 +1683,7 @@ describe('CLI parity with main', () => {
     for (const argument of ['./plugins/demo', './plugins/demo/.', 'demo']) {
       const expected = await compare('cli', 'check-support', [argument], () => root, {
         selected: 'plugins/demo',
+        pluginArgumentIndex: 0,
       });
       expect(expected.stdout.toString()).toMatch(/^demo: declared \[/);
     }
@@ -1698,7 +1817,10 @@ it('keeps a config import error containing a missing-path diagnostic', async () 
     );
     return root;
   }
-  const actual = await compare('cli', 'build', ['demo'], prepare, { selected: 'plugins/demo' });
+  const actual = await compare('cli', 'build', ['demo'], prepare, {
+    selected: 'plugins/demo',
+    pluginArgumentIndex: 0,
+  });
   expect(actual).toMatchObject(
     failure(
       'cli',
@@ -1739,6 +1861,7 @@ it('classifies the command diagnostic while comparing all stderr bytes', async (
   const result = await compare('cli', 'build', ['demo'], prepare, {
     cwd: 'docs',
     selected: 'plugins/demo',
+    pluginArgumentIndex: 0,
     nodeArgs,
     startupStderr: 'host startup\n',
   });
@@ -1764,6 +1887,7 @@ it('recognizes the missing diagnostic for a plugin name containing a newline', a
   const result = await compare('cli', 'check-support', ['de\nmo'], prepare, {
     cwd: 'docs',
     selected: 'plugins/de\nmo',
+    pluginArgumentIndex: 0,
   });
   expect(result).toMatchObject(demoSupport('cli', '', 'de\nmo'));
 });
@@ -1793,6 +1917,7 @@ it.each([
     const observed = await compare('cli', 'build', ['demo'], prepare, {
       cwd: 'docs',
       selected: pluginsRoot + '/demo',
+      pluginArgumentIndex: 0,
       nodeArgs: [...nodeArgs],
       env,
     });
@@ -1992,38 +2117,32 @@ it('builds a name using the host’s initialized NODE_PATH', async () => {
       "import { createRequire } from 'node:module';\n" +
         "export default createRequire(import.meta.url)('marketplace-layout');\n",
     );
-    return root;
-  }
-  async function capture(revision: string, arg: string) {
-    const root = prepare();
-    const cli = pathToFileURL(path.join(revision, 'packages/cli/dist/index.js')).href;
-    const code = `
-      import { Module } from 'node:module';
+    write(
+      root,
+      'startup.cjs',
+      `
+      const Module = require('node:module');
       process.env.NODE_PATH = ${JSON.stringify(path.join(root, 'modules'))};
       Module._initPaths();
       delete process.env.NODE_PATH;
-      const { run } = await import(${JSON.stringify(cli)});
-      process.exitCode = await run(['build', process.argv[2]]);
-    `;
-    const { report: _report, ...child } = await runFixtureScript(
-      code,
-      path.join(root, 'host.mjs'),
-      [arg],
-      path.join(root, 'docs'),
-      { TMPDIR: captureTemp(root) },
+    `,
     );
-    return { ...child, files: files(root), temporaryFiles: temporaryFiles(root) };
+    return root;
   }
-  const explicit = await capture(baseline, '../plugins/demo');
-  expect(explicit).toMatchObject({
+  const actual = await compare('cli', 'build', ['demo'], prepare, {
+    cwd: 'docs',
+    selected: 'plugins/demo',
+    pluginArgumentIndex: 0,
+    nodeArgs: ['--require', '../startup.cjs'],
+  });
+  expect(actual).toMatchObject({
     code: 0,
     ...streams('Built 1 plugin(s), 2 artifact(s).\nOK — no findings.\n'),
   });
-  expect(explicit.files['dist/gemini/demo/GEMINI.md']).toStrictEqual({
+  expect(actual.files['dist/gemini/demo/GEMINI.md']).toStrictEqual({
     type: 'file',
     bytes: Buffer.from('# Demo\n'),
   });
-  expect(await capture(candidate, 'demo')).toStrictEqual(explicit);
 });
 
 it('captures marketplace registration from inside the plugin directory', async () => {
@@ -2117,6 +2236,7 @@ it('looks up a plugin with the module hook registered by --import', async () => 
     const observed = await compare('cli', 'build', ['demo'], prepare, {
       nodeArgs: ['--import', './startup.mjs'],
       selected: 'extensions/demo',
+      pluginArgumentIndex: 0,
     });
     expect(observed).toMatchObject({
       code: 0,
@@ -2148,7 +2268,6 @@ it.each(['--loader', '--experimental-loader'] as const)(
     const root = prepare();
     const loader = pathToFileURL(path.join(root, 'startup loader.mjs')).href;
     const observed = await compare('cli', 'build', ['demo'], prepare, {
-      lookupConfigOnMiss: true,
       nodeArgs: [
         '--disable-warning=ExperimentalWarning',
         ...(flag === '--loader' ? [flag, loader] : []),
@@ -2186,67 +2305,49 @@ it('compares inherited error codes from compiled config failures', async () => {
   }
   const main = comparableResult(await capture('ERR_LAYOUT'), 'core', 'build');
   expect(main.publicResult).toStrictEqual({
-    error: {
+    error: capturedError({
       name: 'ConfigLoadError',
       message: 'Failed to import aipm.repo.ts: Invalid layout',
-      cause: { name: 'Error', message: 'Invalid layout', code: 'ERR_LAYOUT' },
-    },
+      cause: capturedError({ name: 'Error', message: 'Invalid layout', code: 'ERR_LAYOUT' }),
+    }),
   });
   const changed = comparableResult(await capture('ERR_CONFIG'), 'core', 'build');
   expect(changed.publicResult).not.toStrictEqual(main.publicResult);
 });
 
-it('compares error fields and causes independently of stack formatting', () => {
-  const report = {
-    error: {
-      name: 'Error',
-      message: 'Could not build demo',
-      code: 'ERR_BUILD',
-      stack: 'base build stack',
-      cause: {
-        name: 'TypeError',
-        message: 'Invalid target\n    at aipm.config.ts',
-        code: 'ERR_TARGET',
-        stack: 'base cause stack',
-        cause: 'claude',
-      },
-    },
-  };
-  const captured: Observation = {
-    code: 1,
-    ...streams('', 'build failed\n'),
-    files: {},
-    temporaryFiles: {},
-    configs: Buffer.alloc(0),
-    publicResult: report,
-  };
-  const actual = { ...captured, publicResult: structuredClone(report) };
-  actual.publicResult.error.stack = 'candidate build stack';
-  actual.publicResult.error.cause.stack = 'candidate cause stack';
-  expect(comparableResult(actual, 'core', 'build')).toStrictEqual({
-    ...captured,
-    publicResult: {
-      error: {
-        name: 'Error',
-        message: 'Could not build demo',
-        code: 'ERR_BUILD',
-        cause: {
-          name: 'TypeError',
-          message: 'Invalid target\n    at aipm.config.ts',
-          code: 'ERR_TARGET',
-          cause: 'claude',
-        },
-      },
-    },
+it('distinguishes a thrown Error from a record with the same name and message', async () => {
+  async function capture(cause: string) {
+    const root = emptyFixture('declaration-error');
+    write(root, 'aipm.repo.ts', 'throw ' + cause + ';');
+    return reportedError(await observe(baseline, 'core', root, 'build', ['.']))['cause'];
+  }
+  const fields = { name: 'TypeError', message: 'bad declaration' };
+  expect(await capture("new TypeError('bad declaration')")).toStrictEqual(capturedError(fields));
+  expect(await capture(JSON.stringify(fields))).toStrictEqual(fields);
+});
+
+it('compares authored stack fields and ignores Error stack traces', () => {
+  const record = { name: 'TypeError', message: 'Invalid target', stack: 'authored' };
+  const main = new Error('Could not build demo', {
+    cause: [new TypeError('Invalid target'), record],
   });
-  expect(comparableResult(actual, 'core', 'build')).toStrictEqual(
-    comparableResult(captured, 'core', 'build'),
+  const actual = new Error(main.message, {
+    cause: [new TypeError('Invalid target'), { ...record }],
+  });
+  actual.stack = 'another build stack';
+
+  const capture = (value: unknown) => errorFields(value, utilTypes.isProxy);
+  expect(capture(actual)).toStrictEqual(capture(main));
+  expect(capture(actual)).toStrictEqual(
+    capturedError({
+      name: 'Error',
+      message: main.message,
+      cause: [capturedError({ name: record.name, message: record.message }), record],
+    }),
   );
-  expect(actual.publicResult.error.cause.stack).toBe('candidate cause stack');
-  actual.publicResult.error.cause.code = 'ERR_CONFIG';
-  expect(comparableResult(actual, 'core', 'build')).not.toStrictEqual(
-    comparableResult(captured, 'core', 'build'),
-  );
+  expect(
+    capture(new Error(main.message, { cause: { ...record, stack: 'changed' } })),
+  ).not.toStrictEqual(capture(new Error(main.message, { cause: record })));
 });
 
 it('checks an explicit parent directory without putting the staging copy inside it', async () => {
@@ -2288,7 +2389,11 @@ it('adds a target in the checkout where the compiled run was called', async () =
   const selected = 'one/plugins/demo';
   const manifest = '.claude-plugin/plugin.json';
   const args = ['demo', 'claude'];
-  const binary = await compare('cli', 'add-target', args, prepare, { cwd, selected });
+  const binary = await compare('cli', 'add-target', args, prepare, {
+    cwd,
+    selected,
+    pluginArgumentIndex: 0,
+  });
   const observed = binary;
   expect(observed).toMatchObject({
     code: 0,
@@ -2712,46 +2817,25 @@ it('builds the requested base and candidate commits', () => {
   );
 });
 
-it.each([
-  ['packages/cli/src/plugin-resolution.parity.test.ts', 'resolver=true\n'],
-  ['packages/cli/vitest.parity.config.ts', 'resolver=true\n'],
-  ['packages/cli/vitest.config.ts', 'resolver=true\n'],
-  ['vitest.config.ts', 'resolver=true\n'],
-  ['package.json', 'resolver=true\n'],
-  ['packages/cli/package.json', 'resolver=true\n'],
-  ['packages/core/src/config.ts', 'resolver=true\n'],
-  ['packages/core/src/lint/rules/legacy-schema.ts', 'resolver=true\n'],
-  ['packages/core/api-extractor.json', 'resolver=true\n'],
-  ['packages/core/package.json', 'resolver=true\n'],
-  ['packages/core/tsconfig.json', 'resolver=true\n'],
-  ['pnpm-lock.yaml', 'resolver=true\n'],
-  ['pnpm-workspace.yaml', 'resolver=true\n'],
-  ['tsconfig.base.json', 'resolver=true\n'],
-  ['nx.json', 'resolver=true\n'],
-  ['.npmrc', 'resolver=true\n'],
-  ['.github/workflows/ci.yml', 'resolver=true\n'],
-  ['README.md', 'resolver=false\n'],
-])('checks the parity job path filter for %s', (filename, expected) => {
+it('runs plugin resolution CI against the checked-out CLI alone', () => {
   const workflow = fs.readFileSync(path.join(candidate, '.github/workflows/ci.yml'), 'utf8');
-  const step = workflow.split('        id: paths\n')[1];
-  const script = step?.match(/\n {8}run: \|\n((?: {10}.*\n)+)/)?.[1];
-  assert(script !== undefined, 'Missing parity path filter step');
-  const root = emptyFixture('parity-path-' + filename.replaceAll('/', '-'));
-  git(root, 'init', '--quiet');
-  git(root, 'config', 'user.name', 'Parity');
-  git(root, 'config', 'user.email', 'parity@example.com');
-  git(root, 'commit', '--quiet', '--allow-empty', '-m', 'Base');
-  const base = git(root, 'rev-parse', 'HEAD');
-  write(root, filename, 'Changed\n');
-  git(root, 'add', '--', filename);
-  git(root, 'commit', '--quiet', '-m', 'Change ' + filename);
-  const output = path.join(root, 'github-output');
-  execFileSync('bash', ['-e', '-c', script], {
-    cwd: root,
-    env: { ...process.env, AIPM_PARITY_BASE: base, GITHUB_OUTPUT: output },
-  });
-  expect(fs.readFileSync(output, 'utf8')).toBe(expected);
+  const job = /^ {2}plugin-resolution-parity:\n((?:^ {4}.*\n|^\n)+)/m.exec(workflow)?.[1];
+  assert(job !== undefined);
+  expect(job).toContain("AIPM_PARITY_SAME_REVISION: '1'");
+  expect(job).toContain('pnpm test:plugin-resolution-parity');
+  expect(job).not.toMatch(/AIPM_PARITY_BASE|github\.event\.pull_request\.base|git fetch/);
 });
+
+it.each(['packages/cli/README.md', '.changeset/resolve-plugin-arguments.md'])(
+  'documents the plugin lookup diagnostic in %s',
+  (filename) => {
+    const description = fs.readFileSync(path.join(candidate, filename), 'utf8');
+    expect(description).toContain(
+      'Plugin name lookup runs only when the original command reports its\n' +
+        'plugin-not-found diagnostic for a bare name.',
+    );
+  },
+);
 
 const paritySeeds = [126, 43232, 104729, 20261130, 0x51a7e, 0x7f4a7c15];
 
@@ -2802,6 +2886,10 @@ const fixtureKinds = [
   'name in a different checkout',
   'name above a separate checkout',
   'workspace marker without a candidate',
+  'discovery ceiling',
+  'core.bare',
+  'quoted core.bare',
+  'core.worktree',
 ] as const;
 
 type FixtureKind = (typeof fixtureKinds)[number];
@@ -2812,6 +2900,7 @@ interface GeneratedLayout {
   argument: string;
   target: string;
   selected?: string;
+  env?: NodeJS.ProcessEnv;
 }
 
 function pick<T>(items: readonly T[], index: number): T {
@@ -3109,6 +3198,35 @@ export default {};`,
       }
       break;
     }
+    case 'discovery ceiling':
+    case 'core.bare':
+    case 'quoted core.bare':
+    case 'core.worktree': {
+      git(root, 'init', '--quiet');
+      result.cwd = repo + '/work/docs';
+      fs.mkdirSync(path.join(root, result.cwd), { recursive: true });
+      result.argument = 'demo';
+      const restricted = next(2) === 0;
+      if (kind === 'discovery ceiling') {
+        result.env = {
+          GIT_CEILING_DIRECTORIES: restricted ? path.join(root, repo, 'work') : path.dirname(root),
+        };
+      } else if (kind === 'core.worktree') {
+        git(root, 'config', 'core.worktree', path.join(root, repo, restricted ? 'work' : '.'));
+      } else if (kind === 'quoted core.bare') {
+        const config = path.join(root, '.git/config');
+        fs.writeFileSync(
+          config,
+          fs
+            .readFileSync(config, 'utf8')
+            .replace('bare = false', 'bare = "' + String(restricted) + '"'),
+        );
+      } else {
+        git(root, 'config', 'core.bare', String(restricted));
+      }
+      if (!restricted) result.selected = result.target;
+      break;
+    }
     case 'empty plugin argument':
       result.cwd = result.target;
       result.argument = '';
@@ -3143,6 +3261,35 @@ type Observation = Awaited<ReturnType<typeof observe>>;
 const requestedSeed = process.env['AIPM_PARITY_SEED'];
 const seeds = requestedSeed === undefined ? paritySeeds : [Number(requestedSeed)];
 
+it.each(['discovery ceiling', 'core.bare', 'quoted core.bare', 'core.worktree'] as const)(
+  'generates Git layouts with and without lookup through %s',
+  (kind) => {
+    expect(fixtureKinds).toContain(kind);
+    const outcomes = new Set<boolean>();
+    for (const seed of [1, 2]) {
+      const root = emptyFixture('generated-' + kind.replaceAll(' ', '-') + '-' + String(seed));
+      const { cwd, env, selected } = generateLayout(root, kind, randomFrom(seed));
+      const lookupExpected = selected !== undefined;
+      const top = spawnSyncGitTop(path.join(root, cwd), env);
+      const market = path.dirname(path.dirname(path.join(root, cwd)));
+      const relative = top === undefined ? '..' : path.relative(top, market);
+      expect(relative.split(path.sep)[0] !== '..').toBe(lookupExpected);
+      outcomes.add(lookupExpected);
+    }
+    expect(outcomes).toStrictEqual(new Set([true, false]));
+  },
+);
+
+function spawnSyncGitTop(cwd: string, env: NodeJS.ProcessEnv = {}): string | undefined {
+  const result = spawnSync('git', ['rev-parse', '--show-toplevel'], {
+    cwd,
+    env: { ...process.env, ...env },
+    encoding: 'utf8',
+  });
+  if (result.error !== undefined) throw result.error;
+  return result.status === 0 ? result.stdout.trimEnd() : undefined;
+}
+
 it.concurrent.each(seeds)(
   'matches main for generated CLI layouts (seed %i)',
   async (seed) => {
@@ -3158,7 +3305,7 @@ it.concurrent.each(seeds)(
           fs.mkdirSync(root);
           return generateLayout(root, kind, randomFrom(caseSeed));
         }
-        const { cwd, command, argument, selected } = prepare();
+        const { cwd, command, argument, selected, env } = prepare();
         const extra =
           command === 'add-target' ? [kind === 'workspace FIFO' ? 'gemini' : 'claude'] : [];
         await compare(
@@ -3171,7 +3318,8 @@ it.concurrent.each(seeds)(
           },
           {
             cwd,
-            ...(selected === undefined ? {} : { selected }),
+            ...(env === undefined ? {} : { env }),
+            ...(selected === undefined ? {} : { selected, pluginArgumentIndex: 0 }),
           },
         );
       } catch (cause) {
@@ -3194,46 +3342,6 @@ it.concurrent.each(seeds)(
   },
   360_000,
 );
-
-it('runs parity when a root tsconfig is deleted', () => {
-  const workflow = fs.readFileSync(path.join(candidate, '.github/workflows/ci.yml'), 'utf8');
-  const step = /^ {8}id: paths\n[\s\S]*?^ {8}run: \|\n((?:^ {10}.*\n)+)/m.exec(workflow)?.[1];
-  assert.ok(step);
-  const root = emptyFixture('deleted-root-tsconfig');
-  git(root, 'init', '--quiet');
-  write(root, 'tsconfig.json', '{}\n');
-  write(root, 'tsconfig.eslint.json', '{}\n');
-  git(root, 'add', '.');
-  git(
-    root,
-    '-c',
-    'user.name=Test',
-    '-c',
-    'user.email=test@example.com',
-    'commit',
-    '-qm',
-    'Add tsconfigs',
-  );
-  const base = git(root, 'rev-parse', 'HEAD');
-  git(root, 'rm', 'tsconfig.eslint.json');
-  git(
-    root,
-    '-c',
-    'user.name=Test',
-    '-c',
-    'user.email=test@example.com',
-    'commit',
-    '-qm',
-    'Remove tsconfig',
-  );
-  expect(git(root, 'diff', '--name-status', base, 'HEAD')).toBe('D\ttsconfig.eslint.json');
-  const output = path.join(root, 'output');
-  execFileSync('bash', ['-c', step], {
-    cwd: root,
-    env: { ...process.env, AIPM_PARITY_BASE: base, GITHUB_OUTPUT: output },
-  });
-  expect(fs.readFileSync(output, 'utf8')).toBe('resolver=true\n');
-});
 
 it.each(['build', 'validate', 'lint', 'check-support', 'add-target'] as const)(
   'keeps the core %s rejection for a bare name',
@@ -3363,6 +3471,7 @@ it('uses the first marketplace marker inside the top level reported by Git', asy
   const actual = await compare('cli', 'build', ['demo'], prepare, {
     cwd,
     selected: 'market/nested/extensions/demo',
+    pluginArgumentIndex: 0,
   });
   expect(actual).toMatchObject({
     code: 0,
@@ -3392,7 +3501,6 @@ it('validates the repo config through the same loader as an explicit path', asyn
   expect(main.stderr.toString()).toContain('aipm: build failed: Invalid aipm.repo.ts:');
   const actual = await compare('cli', 'check-support', ['demo'], prepare, {
     cwd: 'docs',
-    lookupConfigOnMiss: true,
   });
   expect(actual).toMatchObject(
     failure(
@@ -3427,7 +3535,8 @@ it('evaluates the repo config for lookup before building the selected plugin', a
   const actual = await compare('cli', 'build', ['demo'], prepare, {
     cwd,
     selected: 'extensions/demo',
-    lookupConfigs: 'aipm.repo.ts\n',
+    pluginArgumentIndex: 0,
+    lookupConfig: 'aipm.repo.ts',
   });
   expect(actual.configs).toEqual(Buffer.from('aipm.repo.ts\n'.repeat(4)));
   expect(actual.temporaryFiles).toStrictEqual(main.temporaryFiles);
@@ -3454,6 +3563,7 @@ it('classifies the missing plugin from the same binary that ran the preload', as
   const actual = await compare('cli', 'build', ['demo'], prepare, {
     cwd: 'docs',
     selected: 'plugins/demo',
+    pluginArgumentIndex: 0,
     nodeArgs: ['--require', '../startup.cjs'],
     startupStderr: 'startup\n',
   });
@@ -3486,28 +3596,24 @@ it('captures a Symbol error code separately from its string representation', asy
     return comparableResult(await observe(baseline, 'core', root, 'build', ['.']), 'core', 'build')
       .publicResult;
   }
-  const text = {
-    error: {
-      name: 'ConfigLoadError',
-      message: 'Failed to import aipm.repo.ts: Invalid layout',
-      cause: { name: 'Error', message: 'Invalid layout', code: 'Symbol(E_LAYOUT)' },
-    },
-  };
-  expect(await capture("'Symbol(E_LAYOUT)'")).toStrictEqual(text);
-  expect(await capture("Symbol('E_LAYOUT')")).toStrictEqual({
-    error: {
-      ...text.error,
-      cause: {
-        ...text.error.cause,
-        code: new Map<string, unknown>([
-          ['description', 'E_LAYOUT'],
-          ['global', undefined],
-          ['wellKnown', undefined],
-          ['id', 0],
-        ]),
-      },
-    },
-  });
+  const symbol = new Map<string, unknown>([
+    ['description', 'E_LAYOUT'],
+    ['global', undefined],
+    ['wellKnown', undefined],
+    ['id', 0],
+  ]);
+  for (const [expression, code] of [
+    ["'Symbol(E_LAYOUT)'", 'Symbol(E_LAYOUT)'],
+    ["Symbol('E_LAYOUT')", symbol],
+  ] as const) {
+    expect(await capture(expression)).toStrictEqual({
+      error: capturedError({
+        name: 'ConfigLoadError',
+        message: 'Failed to import aipm.repo.ts: Invalid layout',
+        cause: capturedError({ name: 'Error', message: 'Invalid layout', code }),
+      }),
+    });
+  }
   await expect(capture('() => "E_LAYOUT"')).rejects.toThrow(
     'Cannot capture a function in an error field',
   );

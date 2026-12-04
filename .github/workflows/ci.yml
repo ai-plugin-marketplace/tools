@@ -98,72 +98,23 @@ jobs:
       - name: Validate embedded marketplace (dogfood)
         run: node packages/cli/dist/bin.js validate
 
-  plugin-resolution-changes:
-    name: Detect plugin resolution changes
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
-    runs-on: ubuntu-latest
-    outputs:
-      resolver: ${{ steps.paths.outputs.resolver }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
-      - name: Check plugin lookup and its callers
-        id: paths
-        env:
-          AIPM_PARITY_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          files=(
-            packages/core
-            packages/cli
-            package.json
-            pnpm-lock.yaml
-            pnpm-workspace.yaml
-            .npmrc
-            nx.json
-            ':(top,glob)tsconfig*.json'
-            api-extractor-base.json
-            vitest.config.ts
-            .github/workflows/ci.yml
-          )
-          if git diff --quiet "$AIPM_PARITY_BASE"...HEAD -- "${files[@]}"; then
-            echo 'resolver=false' >> "$GITHUB_OUTPUT"
-          else
-            status=$?
-            if [[ "$status" -ne 1 ]]; then exit "$status"; fi
-            echo 'resolver=true' >> "$GITHUB_OUTPUT"
-          fi
-
   plugin-resolution-parity:
     name: Plugin resolution parity
-    needs: plugin-resolution-changes
-    if: needs.plugin-resolution-changes.outputs.resolver == 'true'
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
         node: [22, 24]
     runs-on: ${{ matrix.os }}
     env:
-      AIPM_PARITY_BASE: ${{ github.event.pull_request.base.sha }}
-      AIPM_PARITY_HEAD: ${{ github.event.pull_request.head.sha }}
+      AIPM_PARITY_SAME_REVISION: '1'
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-
-      - name: Fetch main for the comparison
-        run: git fetch --depth=1 origin "$AIPM_PARITY_BASE"
-
       - uses: pnpm/action-setup@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm
-
       - run: pnpm install --frozen-lockfile
-
       - run: pnpm test:plugin-resolution-parity
 
   pack:

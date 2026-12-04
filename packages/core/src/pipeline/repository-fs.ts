@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import * as nodeFs from 'node:fs';
 import * as path from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -507,20 +507,34 @@ function listGitFilesWithWarnings(repoRoot: string, args: string[]) {
   });
 }
 
-function isMissingGitRepository(repoRoot: string, args: string[], stderr: string): boolean {
-  const missingRepository = 'fatal: not a git repository';
-  if (stderr.startsWith(missingRepository)) return true;
-
-  // Check the diagnostic in Git's C locale after a failed listing. The caller's
-  // environment determines the listing, and validation still uses the filesystem walk.
-  const diagnostic = spawnSync('git', args, {
+function isGitListingUnavailable(repoRoot: string, args: string[], stderr: string): boolean {
+  const diagnostics: SpawnSyncOptionsWithStringEncoding = {
     cwd: repoRoot,
     env: { ...process.env, LC_ALL: 'C' },
     encoding: 'utf-8',
     stdio: ['ignore', 'ignore', 'pipe'],
     maxBuffer: GIT_STDERR_LIMIT,
-  });
-  return diagnostic.status === 128 && diagnostic.stderr.startsWith(missingRepository);
+  };
+  const missingRepository =
+    /^fatal: (not a git repository\b|gitfile does not point to a valid repository:)/m;
+  const missingWorkTree = /^fatal: this operation must be run in a work tree\r?$/m;
+  let message = stderr;
+
+  // Check the diagnostic in Git's C locale after a failed listing. The caller's
+  // environment determines the listing.
+  if (!missingRepository.test(message) && !missingWorkTree.test(message)) {
+    const diagnostic = spawnSync('git', args, diagnostics);
+    if (diagnostic.error !== undefined || diagnostic.status !== 128) return false;
+    message = diagnostic.stderr;
+  }
+  if (missingRepository.test(message)) return true;
+  if (!missingWorkTree.test(message)) return false;
+
+  // ls-files gives the same diagnostic when it cannot enter a configured work tree.
+  const workTree = spawnSync('git', ['rev-parse', '--show-toplevel'], diagnostics);
+  return (
+    workTree.error === undefined && workTree.status === 128 && missingWorkTree.test(workTree.stderr)
+  );
 }
 
 function createRepositoryFs(io?: RepositoryIo) {
@@ -674,16 +688,6 @@ function createRepositoryFs(io?: RepositoryIo) {
     );
   }
 
-  /** Keep independent checks running only in validation phases that can recover. */
-  function readTextForValidation(file: string): RepositoryOptional<RepositoryText> {
-    try {
-      return optionalResult(readFileSync(file, 'utf-8'));
-    } catch (error) {
-      if (!continueAfterReadError(io, error)) throw error;
-      return optionalResult(undefined);
-    }
-  }
-
   function readdirSync(dir: string): RepositoryListing<string>;
   function readdirSync(dir: string, options: { withFileTypes: true }): RepositoryListing<Dirent>;
   function readdirSync(
@@ -768,7 +772,7 @@ function createRepositoryFs(io?: RepositoryIo) {
     // Git is optional and repositories outside a worktree use the filesystem walk.
     if (
       repositoryErrorCode(error) === 'ENOENT' ||
-      (status === 128 && isMissingGitRepository(repoRoot, args, stderr))
+      (error === undefined && status === 128 && isGitListingUnavailable(repoRoot, args, stderr))
     ) {
       return optionalResult(undefined);
     }
@@ -859,7 +863,6 @@ function createRepositoryFs(io?: RepositoryIo) {
     existsSync,
     statSync,
     readFileSync,
-    readTextForValidation,
     readdirSync,
     requireRegularFileEntry(file: string, message: string): void {
       const entry = observe(file, () => nodeFs.lstatSync(file, allowMissing));

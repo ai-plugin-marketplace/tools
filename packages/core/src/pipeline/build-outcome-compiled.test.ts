@@ -924,6 +924,134 @@ describe.skipIf(mainCore === undefined && !requireMain)('compiled origin/main pa
     }
   });
 
+  it.each([
+    ['bare .git directory', /fatal: this operation must be run in a work tree/],
+    ['GIT_DIR pointing to a bare repository', /fatal: this operation must be run in a work tree/],
+    ['GIT_DIR pointing to a missing directory', /fatal: not a git repository:/],
+    ['source archive', /fatal: not a git repository \(or any of the parent directories\):/],
+    [
+      'gitfile pointing to a missing directory',
+      /fatal: (gitfile does not point to a valid repository|not a git repository):/,
+    ],
+    [
+      'GIT_CEILING_DIRECTORIES hiding an ancestor checkout',
+      /fatal: not a git repository \(or any of the parent directories\):/,
+    ],
+  ] as const)('uses the filesystem walk for a repository with %s', async (scenario, diagnostic) => {
+    if (mainCore === undefined) throw new Error(mainEntryHint);
+    repo = synthRegistryRepo([
+      {
+        ...claude,
+        files: { '.claude-plugin/plugin.json': claude.files['.claude-plugin/plugin.json'] },
+      },
+    ]);
+    const parent = repo.repoRoot;
+    const root = path.join(parent, 'checkout');
+    fs.mkdirSync(root);
+    fs.renameSync(path.join(parent, 'plugins'), path.join(root, 'plugins'));
+    const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C' };
+    delete env['GIT_DIR'];
+    delete env['GIT_WORK_TREE'];
+    delete env['GIT_CEILING_DIRECTORIES'];
+    delete env['GIT_IMPLICIT_WORK_TREE'];
+    if (scenario === 'bare .git directory') {
+      await exec('git', ['init', '--quiet', '--bare', path.join(root, '.git')], { env });
+    } else if (scenario === 'GIT_DIR pointing to a bare repository') {
+      const gitDir = path.join(parent, 'bare.git');
+      await exec('git', ['init', '--quiet', '--bare', gitDir], { env });
+      env['GIT_DIR'] = gitDir;
+    } else if (scenario === 'GIT_DIR pointing to a missing directory') {
+      env['GIT_DIR'] = path.join(parent, 'missing.git');
+    } else if (scenario === 'gitfile pointing to a missing directory') {
+      fs.writeFileSync(path.join(root, '.git'), 'gitdir: ../missing.git\n');
+    } else if (scenario === 'GIT_CEILING_DIRECTORIES hiding an ancestor checkout') {
+      await exec('git', ['init', '--quiet', parent], { env });
+      const worktree = await exec('git', ['rev-parse', '--is-inside-work-tree'], {
+        cwd: root,
+        env,
+      });
+      expect(worktree.stdout.trim()).toBe('true');
+      env['GIT_CEILING_DIRECTORIES'] = parent;
+    }
+    const listing = spawnSync(
+      'git',
+      [
+        'ls-files',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+        '-z',
+        '--',
+        ':(glob,icase)**/SKILL.md',
+      ],
+      { cwd: root, env, encoding: 'utf8' },
+    );
+    expect(listing.status).toBe(128);
+    expect(listing.stderr).toMatch(diagnostic);
+
+    const validate = { result: { findings: [], passed: true } };
+    const results = [{ plugin: 'demo', pluginDir: path.join(root, 'plugins/demo'), artifacts: [] }];
+    const expected = { build: { result: results }, validate };
+    expect(await commandSnapshot(root, mainCore, 'build', undefined, true, env)).toStrictEqual(
+      expected,
+    );
+    expect(await commandSnapshot(root, core, 'build', undefined, true, env)).toStrictEqual(
+      expected,
+    );
+    const outcome = await commandSnapshot(root, core, 'buildWithOutcome', undefined, false, env);
+    const failFastOutcome = await commandSnapshot(
+      root,
+      core,
+      'buildWithOutcome',
+      undefined,
+      true,
+      env,
+    );
+    expect([outcome, failFastOutcome]).toStrictEqual([expected, expected]);
+  });
+
+  it.skipIf(requiresPermissions)('reports an inaccessible Git work tree', async () => {
+    if (mainCore === undefined) throw new Error(mainEntryHint);
+    repo = synthRegistryRepo([claude]);
+    const root = repo.repoRoot;
+    const gitDir = path.join(root, '.git');
+    const workTree = path.join(gitDir, 'work-tree');
+    await exec('git', ['init', '--quiet', root]);
+    fs.mkdirSync(workTree, { mode: 0o000 });
+    const env = { ...process.env, GIT_DIR: gitDir, GIT_WORK_TREE: workTree, LC_ALL: 'C' };
+    try {
+      const legacy = await commandSnapshot(root, mainCore, 'build', undefined, true, env);
+      expect(legacy.validate?.result).toStrictEqual({ findings: [], passed: true });
+      for (const failFast of [false, true]) {
+        const outcome = await commandSnapshot(
+          root,
+          core,
+          'buildWithOutcome',
+          undefined,
+          failFast,
+          env,
+        );
+        expect(outcome).toStrictEqual({
+          build: legacy.build,
+          validate: {
+            result: {
+              passed: false,
+              findings: [
+                {
+                  severity: 'hard',
+                  code: 'freshness-io',
+                  message: `fatal: this operation must be run in a work tree ('${root}')`,
+                },
+              ],
+            },
+          },
+        });
+      }
+    } finally {
+      fs.chmodSync(workTree, 0o700);
+    }
+  });
+
   it('returns the Kiro migration advisory for a legacy power', async () => {
     repo = synthRegistryRepo([
       {

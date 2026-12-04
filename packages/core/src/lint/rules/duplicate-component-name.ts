@@ -10,12 +10,13 @@
  */
 
 import {
+  getRepositoryDocument,
   repositoryDirent,
   repositoryPresence,
   repositoryListing,
 } from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
-import { getRepositoryDocument, rangeForPath } from '../document.js';
+import { rangeForPath } from '../document.js';
 import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
 import { docsUrlFor } from './docs-url.js';
 

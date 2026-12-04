@@ -18,6 +18,7 @@ import { rethrowRepositoryInternalError } from './repository-input.js';
  */
 
 import {
+  parseRepositorySentinel,
   nextRepositoryReadPhase,
   requireRepositoryReader,
   requireObservingRepositoryReader,
@@ -70,7 +71,6 @@ import {
 import { loadPluginConfig, loadWorkspaceConfig } from './load-config.js';
 import {
   applyJsonSentinel,
-  parseRepositorySentinel,
   isToolkitSentinelFor,
   sidecarContent,
   sidecarPath,

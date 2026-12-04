@@ -5,11 +5,11 @@ import * as path from 'node:path';
 import { expect, it } from 'vitest';
 
 import { validatePluginConfig } from '../config-validation.js';
-import { parseJsonDocument } from '../lint/document.js';
 import { readFixtureText } from '../test-support/repository-text.js';
 import {
   createValidationReader,
   observeRepositoryIo,
+  parseRepositoryDocument,
   repositoryListing,
   repositoryOptional,
   repositoryStat,
@@ -40,10 +40,18 @@ it('rejects replacement text inferred from a generic fallback', () => {
 
   const original = readFixtureText('{"name":"demo"}');
   expect(() =>
-    callWithUnverifiedArguments(parseJsonDocument, 'plugin.json', withFallback('{}', original)),
+    callWithUnverifiedArguments(
+      parseRepositoryDocument,
+      'plugin.json',
+      withFallback('{}', original),
+    ),
   ).toThrow('Internal error: expected a genuine repository text.');
   expect(() =>
-    callWithUnverifiedArguments(parseJsonDocument, 'plugin.json', Object.assign({}, original)),
+    callWithUnverifiedArguments(
+      parseRepositoryDocument,
+      'plugin.json',
+      Object.assign({}, original),
+    ),
   ).toThrow('Internal error: expected a genuine repository text.');
 });
 

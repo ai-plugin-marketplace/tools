@@ -222,6 +222,17 @@ export function invocationEntryRule(
           'repositoryFs',
           ['pipeline/init.ts', 'pipeline/scaffold.ts', 'pipeline/scaffold-refresh.ts'],
         ],
+        [
+          'repositoryText',
+          [
+            'pipeline/build.ts',
+            'pipeline/validate.ts',
+            'pipeline/scaffold.ts',
+            'pipeline/scaffold-refresh.ts',
+            'lint/rules/plugin-self-containment.ts',
+            'lint/rules/unpublished-skill-reference.ts',
+          ],
+        ],
         ['nextRepositoryReadPhase', ['pipeline/build.ts', 'pipeline/build-outcome.ts']],
         ['runBuild', ['pipeline/operations.ts']],
         ['runValidate', ['pipeline/operations.ts']],
@@ -235,11 +246,14 @@ export function invocationEntryRule(
         guardedPaths.has(paths.resolve(paths.dirname(filename), source));
       const report = (node) =>
         context.report({ node, message: 'Pass the invocation reader from its entry point.' });
+      const reportText = (node) =>
+        context.report({ node, message: 'Use repositoryText in the module that checks the text.' });
       const getName = (node) => node.name ?? node.value;
       const check = (node, name) => {
         const entries = entryPoints.get(name);
         if (entries && !entries.some((file) => filename === paths.resolve(sourceDir, file))) {
-          report(node);
+          if (name === 'repositoryText') reportText(node);
+          else report(node);
         }
       };
       return {
@@ -253,7 +267,10 @@ export function invocationEntryRule(
         ExportNamedDeclaration(node) {
           if (node.exportKind === 'type' || !guardedModule(node.source?.value)) return;
           for (const specifier of node.specifiers) {
-            if (specifier.exportKind !== 'type') check(specifier, getName(specifier.local));
+            if (specifier.exportKind === 'type') continue;
+            const name = getName(specifier.local);
+            if (name === 'repositoryText') reportText(specifier);
+            else check(specifier, name);
           }
         },
         ExportAllDeclaration(node) {

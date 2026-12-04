@@ -19,8 +19,8 @@
  * @see docs/specs/lint-engine.md L-D13
  */
 
-import { getRepositoryDocument } from './document.js';
 import {
+  getRepositoryDocument,
   requireRepositoryReader,
   repositoryListing,
   repositoryOptional,

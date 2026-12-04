@@ -16,14 +16,6 @@
 
 import * as jsonc from 'jsonc-parser';
 import { parseDocument as parseYamlDocument, type Document as YamlCstDocument } from 'yaml';
-import {
-  requireRepositoryReader,
-  repositoryInvocation,
-  repositoryText,
-  type InvocationRepositoryFs,
-  type RepositoryText,
-} from '../pipeline/repository-fs.js';
-import { rethrowRepositoryInternalError } from '../pipeline/repository-input.js';
 import type { Position, Range } from './types.js';
 
 /**
@@ -103,55 +95,6 @@ export interface FrontmatterDocument {
  */
 export type Document = JsonDocument | YamlDocument | FrontmatterDocument;
 
-interface DocumentRead {
-  readonly document: Document | undefined;
-  readonly read: boolean;
-  readonly source?: RepositoryText;
-}
-
-const repositoryDocuments = new WeakMap<object, Map<string, DocumentRead>>();
-
-export function getRepositoryDocument(
-  fs: InvocationRepositoryFs,
-  absPath: string,
-  scannedFiles?: Set<string>,
-): Document | undefined {
-  return getRepositoryDocumentRead(fs, absPath, scannedFiles).document;
-}
-
-export function getRepositoryDocumentRead(
-  fs: InvocationRepositoryFs,
-  absPath: string,
-  scannedFiles?: Set<string>,
-): DocumentRead {
-  requireRepositoryReader(fs);
-  const invocation = repositoryInvocation(fs);
-  let cache = repositoryDocuments.get(invocation);
-  if (cache === undefined) {
-    cache = new Map();
-    repositoryDocuments.set(invocation, cache);
-  }
-  let result = cache.get(absPath);
-  if (result === undefined) {
-    let read = false;
-    let document: Document | undefined;
-    let source: RepositoryText | undefined;
-    try {
-      const text = fs.readFileSync(absPath, 'utf-8');
-      read = true;
-      document = parseDocument(absPath, text);
-      if (document !== undefined) source = text;
-    } catch (error) {
-      rethrowRepositoryInternalError(error);
-      // Unreadable files and documents the parser cannot load have no position data.
-    }
-    result = { document, read, ...(source === undefined ? {} : { source }) };
-    cache.set(absPath, result);
-  }
-  if (result.read) scannedFiles?.add(absPath);
-  return result;
-}
-
 /**
  * Convert a 0-indexed character offset into a 1-indexed {@link Position} within `text`.
  * Counts UTF-16 code units (matching how JS string indices and `jsonc-parser`/`yaml` offsets
@@ -173,8 +116,7 @@ export function offsetToPosition(text: string, offset: number): Position {
 }
 
 /** Parse a JSON file into a position-tracked {@link JsonDocument}. */
-export function parseJsonDocument(path: string, contents: RepositoryText): JsonDocument {
-  const text = repositoryText(contents);
+export function parseJsonDocument(path: string, text: string): JsonDocument {
   const errors: jsonc.ParseError[] = [];
   const tree = jsonc.parseTree(text, errors, {
     allowTrailingComma: false,
@@ -192,8 +134,7 @@ export function parseJsonDocument(path: string, contents: RepositoryText): JsonD
 }
 
 /** Parse a standalone YAML file into a position-tracked {@link YamlDocument}. */
-export function parseYamlDocumentFile(path: string, contents: RepositoryText): YamlDocument {
-  const text = repositoryText(contents);
+export function parseYamlDocumentFile(path: string, text: string): YamlDocument {
   const cstDoc = parseYamlDocument(text);
   let doc: YamlDocument;
   if (cstDoc.errors.length > 0) {
@@ -218,9 +159,8 @@ export function parseYamlDocumentFile(path: string, contents: RepositoryText): Y
  */
 export function parseFrontmatterDocument(
   path: string,
-  contents: RepositoryText,
+  text: string,
 ): FrontmatterDocument | undefined {
-  const text = repositoryText(contents);
   const match = FRONTMATTER_RE.exec(text);
   if (!match) return undefined;
   const yamlText = match[1] ?? '';
@@ -256,7 +196,7 @@ export function parseFrontmatterDocument(
 }
 
 /** Load the appropriate document parser based on file extension. */
-export function parseDocument(path: string, text: RepositoryText): Document | undefined {
+export function parseDocument(path: string, text: string): Document | undefined {
   if (path.endsWith('.json')) return parseJsonDocument(path, text);
   if (path.endsWith('.yaml') || path.endsWith('.yml')) return parseYamlDocumentFile(path, text);
   if (path.endsWith('.md')) return parseFrontmatterDocument(path, text);

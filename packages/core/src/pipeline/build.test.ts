@@ -16,7 +16,7 @@
  */
 
 import { validatePluginConfig } from '../config-validation.js';
-import { createValidationReader } from './repository-fs.js';
+import { parseRepositorySentinel, createValidationReader } from './repository-fs.js';
 import type { TargetId } from './types.js';
 import { readFixtureText } from '../test-support/repository-text.js';
 import * as fs from 'node:fs';
@@ -40,7 +40,6 @@ import {
   applyJsonSentinel,
   hasSentinel,
   readSentinelSource,
-  parseRepositorySentinel,
   readSentinelVersion,
   sidecarContent,
   sidecarPath,

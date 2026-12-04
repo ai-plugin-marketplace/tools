@@ -25,12 +25,12 @@
  */
 
 import {
+  getRepositoryDocumentRead,
   repositoryText,
   repositoryPresence,
-  type RepositoryText,
 } from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
-import { getRepositoryDocumentRead, offsetToPosition, rangeForPath } from '../document.js';
+import { offsetToPosition, rangeForPath } from '../document.js';
 import type { Diagnostic, InternalRuleContext, Range, InternalRule } from '../types.js';
 import { candidateRelPaths, collectTopLevelRefs, type FoundRef } from './broken-file-ref.js';
 import { docsUrlFor } from './docs-url.js';
@@ -145,8 +145,8 @@ interface BodyLink {
  * in-page anchors, or site-absolute (`/x`, which has no defined base inside a plugin) are not
  * file references and are skipped. Any `#fragment` or `?query` suffix is dropped.
  */
-export function collectBodyLinks(source: RepositoryText): BodyLink[] {
-  const scannable = blankLiteralRegions(repositoryText(source));
+function collectBodyLinks(source: string): BodyLink[] {
+  const scannable = blankLiteralRegions(source);
   const links: BodyLink[] = [];
   for (const re of [INLINE_LINK_RE, LINK_DEFINITION_RE]) {
     re.lastIndex = 0;
@@ -218,7 +218,7 @@ export const pluginSelfContainmentRule: InternalRule = {
         // a markdown file without frontmatter has no document, so fall back to the raw text.
         const markdown = source ?? fs.readFileSync(absPath, 'utf-8');
         const text = repositoryText(markdown);
-        for (const { target, offset } of collectBodyLinks(markdown)) {
+        for (const { target, offset } of collectBodyLinks(text)) {
           const resolved = path.resolve(path.dirname(absPath), toPosixSeparators(target));
           if (isWithin(ctx.pluginDir, resolved)) continue;
           diagnostics.push(

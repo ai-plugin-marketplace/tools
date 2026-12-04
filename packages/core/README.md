@@ -83,9 +83,10 @@ The reader’s scope excludes the normalizer’s internal reads and error handli
 and config-loader reads. As on main, the normalizer may treat failed reads as absence or return
 schema findings. A denied Kiro steering or Cursor rules lookup can be treated as absence.
 An unreadable or oversized Open Plugins `mcp.json` produces a soft schema finding.
-Core records read warnings from
-the first 64 KiB of stderr from its Git listing command. Stderr does not count toward the listing
-size limit.
+On a successful Git listing, the observer recognizes complete lines within the first 64 KiB of
+stderr that start with `warning: unable to access ` or `warning: could not open directory `.
+It does not recognize translated warnings under other locales. Stderr does not count toward
+the listing size limit.
 
 The reader checks for `aipm.config.ts`, `aipm.repo.ts`, and `aipm.workspace.ts`. Jiti handles
 resolution, evaluation, transpilation, caching, and reads of config modules and their imports,

@@ -18,6 +18,7 @@
  */
 
 import {
+  getRepositoryDocument,
   requireRepositoryReader,
   repositoryDirent,
   repositoryPresence,
@@ -26,7 +27,7 @@ import {
 } from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
 import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
-import { getRepositoryDocument, rangeForPath } from '../document.js';
+import { rangeForPath } from '../document.js';
 import { docsUrlFor } from './docs-url.js';
 
 const RULE_ID = 'correctness/broken-file-ref';

@@ -15,6 +15,7 @@
  * @see docs/specs/architecture.md §10.5 (freshness check — consumer of detect/strip/normalize)
  */
 
+import { parseRepositorySentinel } from './repository-fs.js';
 import { readFixtureText } from '../test-support/repository-text.js';
 import { describe, expect, it } from 'vitest';
 
@@ -24,7 +25,6 @@ import {
   applyJsonSentinel,
   applyJsonSentinelToHooks,
   hasSentinel,
-  parseRepositorySentinel,
   isToolkitSentinelFor,
   readSentinelSource,
   readSentinelVersion,

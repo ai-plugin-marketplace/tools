@@ -5,6 +5,9 @@ import {
   parseYamlDocumentFile,
 } from '../src/lint/document.js';
 import {
+  generatedArtifactMatches,
+  parseRepositoryDocument,
+  parseRepositorySentinel,
   type InvocationRepositoryFs,
   type RepositoryResult,
   parseRepositoryJson,
@@ -22,9 +25,7 @@ import {
 } from '../src/pipeline/repository-fs.js';
 // @ts-expect-error The scanner that receives unwrapped Markdown is module-private.
 import type { blankLiteralRegions } from '../src/lint/rules/plugin-self-containment.js';
-import { collectBodyLinks } from '../src/lint/rules/plugin-self-containment.js';
 import { hasRepoConfig, hasWorkspaceConfig } from '../src/pipeline/load-config.js';
-import { generatedArtifactMatches, parseRepositorySentinel } from '../src/pipeline/sentinel.js';
 import {
   fillMissingJsonFields,
   lacksScaffoldVersion,
@@ -70,13 +71,9 @@ if (gitFiles !== undefined) repositoryListing(gitFiles);
 
 const file = 'hooks/claude.yaml';
 const text = repositoryFs.readFileSync(file, 'utf8');
-parseDocument(file, text);
-parseJsonDocument(file, text);
-parseYamlDocumentFile(file, text);
-parseFrontmatterDocument(file, text);
+parseRepositoryDocument(file, text);
 parseRepositorySentinel(text, 'sidecar');
 generatedArtifactMatches(text, '{}', 'json-field');
-collectBodyLinks(text);
 lacksScaffoldVersion(text, '{"version":"0.0.1"}');
 fillMissingJsonFields(text, '{"version":"0.0.1"}', '1.0.0');
 // @ts-expect-error Existing manifest contents come from the repository reader.
@@ -85,8 +82,6 @@ lacksScaffoldVersion('{}', '{"version":"0.0.1"}');
 fillMissingJsonFields('{}', '{"version":"0.0.1"}', '1.0.0');
 // @ts-expect-error On-disk contents come from the repository reader.
 generatedArtifactMatches('{}', '{}', 'json-field');
-// @ts-expect-error Markdown text comes from the repository reader.
-collectBodyLinks('[shared](../shared.md)');
 repositoryListing(repositoryFs.readdirSync('.'));
 repositoryPresence(repositoryFs.existsSync(file));
 repositoryPresence(repositoryFs.discoveryPresence(file));
@@ -138,14 +133,16 @@ void discovered;
 repositoryStat({ mode: 0o644, directory: false, file: true });
 // @ts-expect-error Resolved paths come from the repository reader.
 repositoryPath('/plugins/demo');
-// @ts-expect-error File text comes from the repository reader.
-parseDocument(file, 'hooks: {}');
-// @ts-expect-error File text comes from the repository reader.
-parseJsonDocument(file, '{}');
-// @ts-expect-error File text comes from the repository reader.
-parseYamlDocumentFile(file, 'hooks: {}');
-// @ts-expect-error File text comes from the repository reader.
-parseFrontmatterDocument(file, '# Demo');
+// @ts-expect-error Repository document parsing starts with a repository read.
+parseRepositoryDocument(file, 'hooks: {}');
+// @ts-expect-error The document parser receives plain text.
+parseDocument(file, text);
+// @ts-expect-error The JSON document parser receives plain text.
+parseJsonDocument(file, text);
+// @ts-expect-error The YAML document parser receives plain text.
+parseYamlDocumentFile(file, text);
+// @ts-expect-error The frontmatter document parser receives plain text.
+parseFrontmatterDocument(file, text);
 // @ts-expect-error File text comes from the repository reader.
 parseRepositoryJson('{}');
 // @ts-expect-error File text comes from the repository reader.

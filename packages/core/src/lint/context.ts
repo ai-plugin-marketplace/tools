@@ -4,10 +4,9 @@
  */
 
 import { type Discovery } from '../pipeline/discover.js';
-import { type InvocationRepositoryFs } from '../pipeline/repository-fs.js';
+import { getRepositoryDocument, type InvocationRepositoryFs } from '../pipeline/repository-fs.js';
 import { type ValidatedPluginConfig, type ValidatedWorkspaceConfig } from '../config.js';
 import type { TargetId } from '../pipeline/types.js';
-import { getRepositoryDocument } from './document.js';
 import type { InternalRuleContext, PluginRuleContext } from './types.js';
 
 interface RuleContextParams {

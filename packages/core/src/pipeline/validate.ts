@@ -9,6 +9,8 @@
 
 import { rethrowRepositoryInternalError } from './repository-input.js';
 import {
+  parseRepositorySentinel,
+  generatedArtifactMatches,
   continueAfterRepositoryReadError,
   isNormalizerError,
   isRepositoryWriteError,
@@ -68,12 +70,7 @@ import {
   type ValidateOptions,
   type ValidationResult,
 } from './types.js';
-import {
-  parseRepositorySentinel,
-  isToolkitSentinelFor,
-  generatedArtifactMatches,
-  sidecarPath,
-} from './sentinel.js';
+import { isToolkitSentinelFor, sidecarPath } from './sentinel.js';
 import { createRuleContext } from '../lint/context.js';
 import { diagnosticToFinding } from '../lint/diagnostic.js';
 import type { Diagnostic, InternalRule, InternalRuleContext } from '../lint/types.js';

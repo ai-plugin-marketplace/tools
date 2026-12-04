@@ -142,7 +142,7 @@ it.each(extensions)(
             'const template = require(`./repository-fs.js`);',
             "const computed = import('./repository-' + 'fs.js');",
             "import type { InvocationRepositoryFs } from './repository-fs.js';",
-            "import { repositoryText } from './repository-fs.js';",
+            "import { repositoryPresence } from './repository-fs.js';",
             "void import('../targets/claude/validate.js');",
             "void import('../pipeline/validate.js');",
           ],
@@ -179,6 +179,53 @@ it.each(extensions)(
   },
   30_000,
 );
+
+it('restricts repository text access to decision modules', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aipm-repository-text-lint-'));
+  try {
+    const fixtures = [
+      [
+        'pipeline/repository-fs.ts',
+        'export const repositoryText = (source: { text: string }) => source.text;',
+        [],
+      ],
+      [
+        'lint/document.ts',
+        [
+          "import { repositoryText as unwrap } from '../pipeline/repository-fs.js';",
+          'export const parseFrontmatterDocument = (source: { text: string }) => unwrap(source);',
+          "export { repositoryText as unwrapText } from '../pipeline/repository-fs.js';",
+        ].join('\n'),
+        [1, 3],
+      ],
+      [
+        'pipeline/validate.ts',
+        [
+          "import { repositoryText } from './repository-fs.js';",
+          'export const validateText = (source: { text: string }) => repositoryText(source);',
+        ].join('\n'),
+        [],
+      ],
+    ] as const;
+    const files = fixtures.map(([name, source]) => {
+      const file = join(root, 'packages/core/src', name);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, source);
+      return file;
+    });
+    const reports = await fixtureESLint(root, files).lintFiles(files);
+    for (const [name, , lines] of fixtures) {
+      const report = reports.find(({ filePath }) =>
+        filePath.endsWith(join('src', ...name.split('/'))),
+      );
+      expect(report?.messages.map(({ line, ruleId }) => [line, ruleId])).toEqual(
+        lines.map((line) => [line, 'repository-reads/invocation-entry']),
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it.each(extensions)(
   'enforces module specifiers and forbidden identifiers in .%s',

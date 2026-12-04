@@ -18,7 +18,8 @@
  * @see docs/specs/lint-engine.md §3.2, L-D13
  */
 
-import { getRepositoryDocument, rangeForPath } from '../document.js';
+import { getRepositoryDocument } from '../../pipeline/repository-fs.js';
+import { rangeForPath } from '../document.js';
 import { classifyRepoSkills } from '../skill-classification.js';
 import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
 import { docsUrlFor } from './docs-url.js';

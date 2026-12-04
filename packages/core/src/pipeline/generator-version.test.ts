@@ -9,7 +9,7 @@
  * @see https://semver.org/
  */
 
-import { createValidationReader } from './repository-fs.js';
+import { parseRepositorySentinel, createValidationReader } from './repository-fs.js';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 import { readFixtureText } from '../test-support/repository-text.js';
-import { parseRepositorySentinel, sidecarContent } from './sentinel.js';
+import { sidecarContent } from './sentinel.js';
 
 import {
   GeneratorDowngradeError,

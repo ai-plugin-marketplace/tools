@@ -3,10 +3,21 @@ import * as nodeFs from 'node:fs';
 import * as path from 'node:path';
 import { parse as parseYaml } from 'yaml';
 
-import { invalidRepositoryInput, isRepositoryObject } from './repository-input.js';
+import { parseDocument, type Document } from '../lint/document.js';
+import {
+  invalidRepositoryInput,
+  isRepositoryObject,
+  rethrowRepositoryInternalError,
+} from './repository-input.js';
 
 import { AIPM_CONFIG_FILENAME, hasRepoConfig, loadRepoConfig } from './load-config.js';
 import type { Discovery } from './discover.js';
+import {
+  parseSentinel,
+  withoutGeneratorVersion,
+  type RepositorySentinel,
+  type SentinelMode,
+} from './sentinel.js';
 import type { BuildFreshnessIoFinding } from './types.js';
 
 const repositoryRead = Symbol('repository read');
@@ -109,6 +120,81 @@ export function parseRepositoryYaml(
   end?: number,
 ): unknown {
   return parseYaml(repositoryText(contents).slice(start, end));
+}
+
+export function parseRepositoryDocument(
+  path: string,
+  contents: RepositoryText,
+): Document | undefined {
+  return parseDocument(path, repositoryText(contents));
+}
+
+interface DocumentRead {
+  readonly document: Document | undefined;
+  readonly read: boolean;
+  readonly source?: RepositoryText;
+}
+
+const repositoryDocuments = new WeakMap<object, Map<string, DocumentRead>>();
+
+export function getRepositoryDocument(
+  fs: InvocationRepositoryFs,
+  absPath: string,
+  scannedFiles?: Set<string>,
+): Document | undefined {
+  return getRepositoryDocumentRead(fs, absPath, scannedFiles).document;
+}
+
+export function getRepositoryDocumentRead(
+  fs: InvocationRepositoryFs,
+  absPath: string,
+  scannedFiles?: Set<string>,
+): DocumentRead {
+  requireRepositoryReader(fs);
+  const invocation = repositoryInvocation(fs);
+  let cache = repositoryDocuments.get(invocation);
+  if (cache === undefined) {
+    cache = new Map();
+    repositoryDocuments.set(invocation, cache);
+  }
+  let result = cache.get(absPath);
+  if (result === undefined) {
+    let read = false;
+    let document: Document | undefined;
+    let source: RepositoryText | undefined;
+    try {
+      const text = fs.readFileSync(absPath, 'utf-8');
+      read = true;
+      document = parseRepositoryDocument(absPath, text);
+      if (document !== undefined) source = text;
+    } catch (error) {
+      rethrowRepositoryInternalError(error);
+      // Unreadable files and documents the parser cannot load have no position data.
+    }
+    result = { document, read, ...(source === undefined ? {} : { source }) };
+    cache.set(absPath, result);
+  }
+  if (result.read) scannedFiles?.add(absPath);
+  return result;
+}
+
+export function parseRepositorySentinel(
+  content: RepositoryText,
+  mode: SentinelMode,
+): RepositorySentinel | undefined {
+  return parseSentinel(repositoryText(content), mode);
+}
+
+/** Compare the emitted artifact with generated text, ignoring the generator version. */
+export function generatedArtifactMatches(
+  onDisk: RepositoryText,
+  expected: string,
+  mode: SentinelMode,
+): boolean {
+  return (
+    withoutGeneratorVersion(repositoryText(onDisk), mode) ===
+    withoutGeneratorVersion(expected, mode)
+  );
 }
 
 function describeRepositoryError(error: unknown, fallback: string): string {

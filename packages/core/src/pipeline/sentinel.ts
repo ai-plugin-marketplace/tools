@@ -23,7 +23,6 @@
  * @see docs/specs/architecture.md §5.2 (build phase — consumer of the apply helpers)
  */
 
-import { repositoryText, type RepositoryText } from './repository-fs.js';
 import { isRepositoryObject } from './repository-input.js';
 import type { ClaudeHooksFile } from '@ai-plugin-marketplace/normalizer';
 
@@ -253,7 +252,7 @@ export interface RepositorySentinel {
   owned: boolean;
 }
 
-function parseSentinel(content: string, mode: SentinelMode): RepositorySentinel | undefined {
+export function parseSentinel(content: string, mode: SentinelMode): RepositorySentinel | undefined {
   if (mode !== 'json-field') {
     const source = readInlineSentinelSource(content);
     return source === undefined
@@ -272,13 +271,6 @@ function parseSentinel(content: string, mode: SentinelMode): RepositorySentinel 
     version: typeof version === 'string' ? version : undefined,
     owned: 'by' in generated && generated.by === GENERATOR_ID,
   };
-}
-
-export function parseRepositorySentinel(
-  content: RepositoryText,
-  mode: SentinelMode,
-): RepositorySentinel | undefined {
-  return parseSentinel(repositoryText(content), mode);
 }
 
 /**
@@ -455,16 +447,4 @@ function stripJsonSentinel(content: string): string {
     rest[key] = value;
   }
   return JSON.stringify(rest, null, 2) + '\n';
-}
-
-/** Compare the emitted artifact with generated text, ignoring the generator version. */
-export function generatedArtifactMatches(
-  onDisk: RepositoryText,
-  expected: string,
-  mode: SentinelMode,
-): boolean {
-  return (
-    withoutGeneratorVersion(repositoryText(onDisk), mode) ===
-    withoutGeneratorVersion(expected, mode)
-  );
 }

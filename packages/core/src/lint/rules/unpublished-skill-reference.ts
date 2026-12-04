@@ -16,9 +16,13 @@
  * @see docs/specs/lint-engine.md §3.2, L-D7, L-D13
  */
 
-import { repositoryText, repositoryPresence } from '../../pipeline/repository-fs.js';
+import {
+  getRepositoryDocumentRead,
+  repositoryText,
+  repositoryPresence,
+} from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
-import { getRepositoryDocumentRead, offsetToPosition } from '../document.js';
+import { offsetToPosition } from '../document.js';
 import { classifyRepoSkills } from '../skill-classification.js';
 import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
 import { candidateRelPaths } from './broken-file-ref.js';

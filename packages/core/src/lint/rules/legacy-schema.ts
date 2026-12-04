@@ -11,12 +11,12 @@
 
 import { validatePerTargetSchemas } from '../../pipeline/validate.js';
 import { findingToDiagnostic } from '../diagnostic.js';
-import type { Diagnostic, Rule, RuleContext } from '../types.js';
+import type { Diagnostic, InternalRule, PluginRuleContext } from '../types.js';
 import { docsUrlFor } from './docs-url.js';
 
 const RULE_ID = 'schema/target-conformance';
 
-export const targetSchemaRule: Rule = {
+export const targetSchemaRule: InternalRule<PluginRuleContext> = {
   meta: {
     id: RULE_ID,
     category: 'schema',
@@ -27,8 +27,8 @@ export const targetSchemaRule: Rule = {
     // mode would instead validate a single known manifest shape directly, not via an envelope.)
     appliesTo: ['aipm-repo'],
   },
-  check(ctx: RuleContext): Diagnostic[] {
-    const findings = validatePerTargetSchemas(ctx.pluginDir, ctx.envelope);
+  check(ctx: PluginRuleContext): Diagnostic[] {
+    const findings = validatePerTargetSchemas(ctx.pluginDir, ctx.config, ctx.fs);
     return findings.map((f) => findingToDiagnostic(f, RULE_ID, 'schema', docsUrlFor(RULE_ID)));
   },
 };

@@ -14,11 +14,17 @@
  * @see docs/specs/architecture.md §4.3.1 (generator-version stamp + downgrade guard)
  */
 
-import * as fs from 'node:fs';
+import {
+  requireRepositoryReader,
+  parseRepositoryJson,
+  type InvocationRepositoryFs,
+} from './repository-fs.js';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import semver from 'semver';
+
+import { readSentinelVersion, type RepositorySentinel } from './sentinel.js';
 
 /** The generation-engine package whose version is stamped and guarded on. */
 const GENERATOR_PACKAGE = '@ai-plugin-marketplace/core';
@@ -32,11 +38,14 @@ const GENERATOR_PACKAGE = '@ai-plugin-marketplace/core';
  * Never hardcode the version: a literal reports a stale value on every release, defeating the very
  * guard that depends on knowing which toolkit is actually running.
  */
-export function getGeneratorVersion(): string {
+export function getGeneratorVersion(fs: InvocationRepositoryFs): unknown {
+  requireRepositoryReader(fs);
   const here = fileURLToPath(import.meta.url);
   const pkgPath = path.join(path.dirname(here), '..', '..', 'package.json');
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8')) as { version: string };
-  return pkg.version;
+  const pkg = parseRepositoryJson(fs.readFileSync(pkgPath, 'utf-8'));
+  if (pkg === null) throw new TypeError("Cannot read properties of null (reading 'version')");
+  // Preserve package metadata for the artifact serializers, including an absent version.
+  return typeof pkg === 'object' && 'version' in pkg ? pkg.version : undefined;
 }
 
 /** Render the canonical `@ai-plugin-marketplace/core@<version>` identity used in guard messages. */
@@ -45,11 +54,17 @@ export function formatGeneratorId(version: string): string {
 }
 
 /** An existing on-disk generated artifact and the generator version stamped into it (§4.3.1). */
-export interface StampedArtifact {
-  /** Path of the artifact (repo-relative preferred for readable messages). */
-  path: string;
-  /** The `@ai-plugin-marketplace/core` version recorded in the artifact's sentinel. */
-  version: string;
+export interface ArtifactStamp {
+  readonly path: string;
+  readonly version: string;
+}
+
+export function stampedArtifact(
+  path: string,
+  sentinel: RepositorySentinel | undefined,
+): ArtifactStamp | undefined {
+  const version = readSentinelVersion(sentinel);
+  return version === undefined ? undefined : { path, version };
 }
 
 /**
@@ -87,16 +102,17 @@ export class GeneratorDowngradeError extends Error {
  */
 export function findNewestDowngrade(
   installedVersion: string,
-  stamped: readonly StampedArtifact[],
-): StampedArtifact | undefined {
+  stamped: readonly ArtifactStamp[],
+): ArtifactStamp | undefined {
   // A malformed installed version can't be ordered — don't block a build on that (fail open).
   if (semver.valid(installedVersion) === null) return undefined;
 
-  let worst: StampedArtifact | undefined;
+  let worst: ArtifactStamp | undefined;
   for (const artifact of stamped) {
-    if (semver.valid(artifact.version) === null) continue; // unparseable stamp → no constraint
-    if (!semver.gt(artifact.version, installedVersion)) continue; // equal-or-older → allowed
-    if (worst === undefined || semver.gt(artifact.version, worst.version)) {
+    const { version } = artifact;
+    if (semver.valid(version) === null) continue; // unparseable stamp → no constraint
+    if (!semver.gt(version, installedVersion)) continue; // equal-or-older → allowed
+    if (worst === undefined || semver.gt(version, worst.version)) {
       worst = artifact;
     }
   }
@@ -112,13 +128,14 @@ export function findNewestDowngrade(
  * @throws {GeneratorDowngradeError} On a refused downgrade.
  */
 export function assertGeneratorNotDowngraded(
-  installedVersion: string,
-  stamped: readonly StampedArtifact[],
+  installedVersion: unknown,
+  stamped: readonly ArtifactStamp[],
   forceDowngrade = false,
 ): void {
-  if (forceDowngrade) return;
+  if (forceDowngrade || typeof installedVersion !== 'string') return;
   const downgrade = findNewestDowngrade(installedVersion, stamped);
   if (downgrade !== undefined) {
-    throw new GeneratorDowngradeError(installedVersion, downgrade.version, downgrade.path);
+    const { version, path } = downgrade;
+    throw new GeneratorDowngradeError(installedVersion, version, path);
   }
 }

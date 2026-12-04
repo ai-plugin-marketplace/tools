@@ -15,6 +15,10 @@
  * @see docs/specs/architecture.md §7.2 (mechanical transforms), §8.1 (BuildResult/GeneratedFile)
  */
 
+import { validatePluginConfig } from '../config-validation.js';
+import { parseRepositorySentinel, createValidationReader } from './repository-fs.js';
+import type { TargetId } from './types.js';
+import { readFixtureText } from '../test-support/repository-text.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -30,6 +34,7 @@ import {
   convertClaudeHooksYamlToJson,
 } from '@ai-plugin-marketplace/normalizer';
 import { computePluginHookArtifacts, detectRootCollisions, runBuild } from './build.js';
+import { build, buildWithOutcome } from '../index.js';
 import { GeneratorDowngradeError, getGeneratorVersion } from './generator-version.js';
 import {
   applyJsonSentinel,
@@ -46,20 +51,15 @@ import {
   ORACLE_KIRO_DIR,
   SYNTH_PLUGIN_NAME,
   synthPluginRepo,
+  type SynthRepo,
 } from '../test-support/synth-plugin.js';
-import type { SynthRepo } from '../test-support/synth-plugin.js';
 import {
   AIPM_REQUIRE_TEMPLATE,
   TEMPLATE_REPO_AVAILABLE,
   shouldSkipTemplateRepoSuite,
 } from '../test-support/template-repo.js';
 
-/**
- * Explicit generator-version stamp (§4.3.1) used where a test computes an artifact AND its expected
- * sentinel bytes: passing the same version to `computePluginHookArtifacts` and `sidecarContent`
- * keeps the assertion independent of the installed core version.
- */
-const STAMP = '9.9.9';
+const STAMP = getGeneratorVersion(createValidationReader());
 
 // Skips locally when no template checkout is present; under AIPM_REQUIRE_TEMPLATE (CI) the suites run
 // regardless, so a missing checkout fails instead of silently dropping coverage.
@@ -289,25 +289,54 @@ describeMaybe('runBuild — post-build validation (§5.4)', () => {
     repo.cleanup();
   });
 
-  it('throws under failFast when an artifact exists for a target outside the envelope', async () => {
+  it('public build rejects under failFast when an artifact exists outside the envelope', async () => {
     // Declare only claude, but the plugin still carries gemini-extension.json etc. → adherence.
     repo = synthPluginRepo(['claude']);
-    await expect(runBuild(repo.pluginDir, { failFast: true })).rejects.toThrow(
-      /envelope-adherence/,
+    await expect(build(repo.pluginDir, { failFast: true })).rejects.toThrow(
+      `[${SYNTH_PLUGIN_NAME}] envelope-adherence:`,
     );
+    expect(fs.existsSync(path.join(repo.pluginDir, 'hooks', 'hooks.json'))).toBe(true);
   });
 
-  it('without failFast, returns results even though post-build validation has hard findings', async () => {
+  it('public build returns the results array by default even with hard findings', async () => {
     repo = synthPluginRepo(['claude']);
-    // Should NOT throw — the CLI decides the exit code from a separate validate call.
-    const results = await runBuild(repo.pluginDir);
+    const results = await build(repo.pluginDir);
+
+    expect(Array.isArray(results)).toBe(true);
     expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ plugin: SYNTH_PLUGIN_NAME, pluginDir: repo.pluginDir });
+    expect(results[0]?.artifacts).toContainEqual({
+      path: path.join(repo.pluginDir, 'hooks', 'hooks.json'),
+      source: `${SYNTH_PLUGIN_NAME}/hooks/claude.yaml`,
+      target: 'claude',
+    });
+  });
+
+  it('buildWithOutcome returns generated artifacts and hard post-build findings together', async () => {
+    repo = synthPluginRepo(['claude']);
+    const { results, validation } = await buildWithOutcome(repo.pluginDir);
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.artifacts).toContainEqual({
+      path: path.join(repo.pluginDir, 'hooks', 'hooks.json'),
+      source: `${SYNTH_PLUGIN_NAME}/hooks/claude.yaml`,
+      target: 'claude',
+    });
+    expect(validation.passed).toBe(false);
+    expect(validation.findings).toContainEqual({
+      severity: 'hard',
+      code: 'envelope-adherence',
+      plugin: SYNTH_PLUGIN_NAME,
+      message:
+        "Artifact 'gemini-extension.json' exists but target 'gemini' is not in the support envelope.",
+      hint: "Remove 'gemini-extension.json' or add 'gemini' to the targets array in aipm.config.ts.",
+    });
   });
 
   it('a clean all-targets build passes post-build validation under failFast', async () => {
     repo = synthPluginRepo(ALL_SYNTH_TARGETS);
     // No throw means post-build validate found no hard findings.
-    const results = await runBuild(repo.repoRoot, { failFast: true });
+    const results = await build(repo.repoRoot, { failFast: true });
     expect(results).toHaveLength(1);
   });
 });
@@ -319,6 +348,14 @@ describeMaybe('runBuild — post-build validation (§5.4)', () => {
 // (compares on-disk bytes). Exercising it directly needs only a hand-written hooks/claude.yaml,
 // so it runs in CI without the template checkout.
 // ---------------------------------------------------------------------------
+
+function computeHookFixtures(pluginDir: string, targets: TargetId[]) {
+  return computePluginHookArtifacts(
+    pluginDir,
+    validatePluginConfig({ version: '0.0.1', targets }),
+    createValidationReader(),
+  );
+}
 
 describe('computePluginHookArtifacts — cursor branch', () => {
   let pluginDir: string | undefined;
@@ -342,7 +379,7 @@ describe('computePluginHookArtifacts — cursor branch', () => {
 
   it('produces a hooks/cursor.json artifact (target cursor, json-field sentinel) when cursor is declared', () => {
     pluginDir = writePluginWithHooks(HOOKS_YAML);
-    const artifacts = computePluginHookArtifacts(pluginDir, ['cursor']);
+    const artifacts = computeHookFixtures(pluginDir, ['cursor']);
 
     // Select by absPath: `target === 'cursor'` is NOT unique — when a gating-event hook is
     // present, the fail-closed shim runner `hooks/cursor-shim.mjs` (+ sidecar) is also attributed
@@ -362,7 +399,7 @@ describe('computePluginHookArtifacts — cursor branch', () => {
 
   it('does not produce a cursor artifact when cursor is absent from the envelope', () => {
     pluginDir = writePluginWithHooks(HOOKS_YAML);
-    const artifacts = computePluginHookArtifacts(pluginDir, ['claude']);
+    const artifacts = computeHookFixtures(pluginDir, ['claude']);
     expect(artifacts.some((a) => a.target === 'cursor')).toBe(false);
   });
 
@@ -375,14 +412,14 @@ describe('computePluginHookArtifacts — cursor branch', () => {
     const cursorJsonAbsPath = path.join(pluginDir, 'hooks', 'cursor.json');
 
     // First pass: compute + write (what runBuild does).
-    const first = computePluginHookArtifacts(pluginDir, ['cursor']).find(
+    const first = computeHookFixtures(pluginDir, ['cursor']).find(
       (a) => a.absPath === cursorJsonAbsPath,
     );
     expect(first).toBeDefined();
     fs.writeFileSync(first?.absPath ?? '', first?.expectedContent ?? '', 'utf-8');
 
     // Second pass: recompute (what the freshness check does) and compare to the on-disk bytes.
-    const second = computePluginHookArtifacts(pluginDir, ['cursor']).find(
+    const second = computeHookFixtures(pluginDir, ['cursor']).find(
       (a) => a.absPath === cursorJsonAbsPath,
     );
     const onDisk = fs.readFileSync(first?.absPath ?? '', 'utf-8');
@@ -418,12 +455,11 @@ describe('computePluginHookArtifacts — cursor shim artifacts', () => {
 
   it('emits cursor.json + cursor-shim.mjs + the .generated sidecar for a gating source (§3.3)', () => {
     pluginDir = writePluginWithHooks(GATING_YAML);
-    const artifacts = computePluginHookArtifacts(pluginDir, ['cursor'], STAMP);
+    const artifacts = computeHookFixtures(pluginDir, ['cursor']);
     const shimAbs = path.join(pluginDir, 'hooks', CURSOR_SHIM_FILENAME);
 
-    const cursorJson = artifacts.find(
-      (a) => a.absPath === path.join(pluginDir, 'hooks', 'cursor.json'),
-    );
+    const cursorJsonAbs = path.join(pluginDir, 'hooks', 'cursor.json');
+    const cursorJson = artifacts.find((a) => a.absPath === cursorJsonAbs);
     const shim = artifacts.find((a) => a.absPath === shimAbs);
     const sidecar = artifacts.find((a) => a.absPath === sidecarPath(shimAbs));
 
@@ -445,13 +481,12 @@ describe('computePluginHookArtifacts — cursor shim artifacts', () => {
 
   it('emits NO shim files for an observer-only source (§3.3)', () => {
     pluginDir = writePluginWithHooks(OBSERVER_YAML);
-    const artifacts = computePluginHookArtifacts(pluginDir, ['cursor']);
+    const artifacts = computeHookFixtures(pluginDir, ['cursor']);
     const shimAbs = path.join(pluginDir, 'hooks', CURSOR_SHIM_FILENAME);
 
     // cursor.json is still emitted, but neither the runner nor its sidecar.
-    expect(artifacts.some((a) => a.absPath === path.join(pluginDir, 'hooks', 'cursor.json'))).toBe(
-      true,
-    );
+    const cursorJsonAbs = path.join(pluginDir, 'hooks', 'cursor.json');
+    expect(artifacts.some((a) => a.absPath === cursorJsonAbs)).toBe(true);
     expect(artifacts.some((a) => a.absPath === shimAbs)).toBe(false);
     expect(artifacts.some((a) => a.absPath === sidecarPath(shimAbs))).toBe(false);
   });
@@ -460,14 +495,14 @@ describe('computePluginHookArtifacts — cursor shim artifacts', () => {
     pluginDir = writePluginWithHooks(GATING_YAML);
 
     // First pass: compute + write (runBuild).
-    for (const artifact of computePluginHookArtifacts(pluginDir, ['cursor'])) {
+    for (const artifact of computeHookFixtures(pluginDir, ['cursor'])) {
       fs.mkdirSync(path.dirname(artifact.absPath), { recursive: true });
       fs.writeFileSync(artifact.absPath, artifact.expectedContent, 'utf-8');
     }
 
     // Second pass: recompute (freshness) and compare to the on-disk bytes for each artifact.
     // cursor.json + cursor-shim.mjs + its sidecar + the payload adapter + its sidecar.
-    const second = computePluginHookArtifacts(pluginDir, ['cursor']);
+    const second = computeHookFixtures(pluginDir, ['cursor']);
     expect(second).toHaveLength(5);
     for (const artifact of second) {
       const onDisk = fs.readFileSync(artifact.absPath, 'utf-8');
@@ -505,10 +540,9 @@ describe('computePluginHookArtifacts — payload adapter', () => {
     const adapterAbs = path.join(pluginDir, 'hooks', PAYLOAD_ADAPTER_FILENAME);
 
     for (const envelope of [['claude'], ['cursor'], ['gemini'], ['claude', 'cursor', 'gemini']]) {
-      const artifacts = computePluginHookArtifacts(
+      const artifacts = computeHookFixtures(
         pluginDir,
         envelope as ('claude' | 'cursor' | 'gemini')[],
-        STAMP,
       );
       const adapter = artifacts.find((a) => a.absPath === adapterAbs);
       const sidecar = artifacts.find((a) => a.absPath === sidecarPath(adapterAbs));
@@ -531,7 +565,7 @@ describe('computePluginHookArtifacts — payload adapter', () => {
 
   it('emits neither hooks/payload-adapter nor its sidecar when no hooks YAML exists', () => {
     pluginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-payload-adapter-nohooks-'));
-    const artifacts = computePluginHookArtifacts(pluginDir, ['claude', 'cursor', 'gemini']);
+    const artifacts = computeHookFixtures(pluginDir, ['claude', 'cursor', 'gemini']);
     expect(artifacts).toHaveLength(0);
   });
 
@@ -545,7 +579,7 @@ describe('computePluginHookArtifacts — payload adapter', () => {
     const adapterAbs = path.join(pluginDir, 'hooks', PAYLOAD_ADAPTER_FILENAME);
 
     for (const envelope of [['claude'], ['cursor'], ['gemini'], ['claude', 'cursor', 'gemini']]) {
-      const artifacts = computePluginHookArtifacts(
+      const artifacts = computeHookFixtures(
         pluginDir,
         envelope as ('claude' | 'cursor' | 'gemini')[],
       );
@@ -563,7 +597,7 @@ describe('computePluginHookArtifacts — payload adapter', () => {
   it('still emits hooks/hooks.json for a hookless plugin when `claude` is declared — only the adapter is skipped', () => {
     const dir = writePluginWithHooks(HOOKLESS_HOOKS_YAML);
     pluginDir = dir;
-    const artifacts = computePluginHookArtifacts(dir, ['claude']);
+    const artifacts = computeHookFixtures(dir, ['claude']);
     const claudeJson = artifacts.find((a) => a.absPath === path.join(dir, 'hooks', 'hooks.json'));
     expect(claudeJson).toBeDefined();
     expect(JSON.parse(claudeJson?.expectedContent ?? '') as unknown).toStrictEqual({ hooks: {} });
@@ -572,7 +606,7 @@ describe('computePluginHookArtifacts — payload adapter', () => {
   it('still emits hooks/payload-adapter + its sidecar when the plugin declares ≥1 hook — issue #58 nit 1 positive case', () => {
     pluginDir = writePluginWithHooks(HOOKS_YAML);
     const adapterAbs = path.join(pluginDir, 'hooks', PAYLOAD_ADAPTER_FILENAME);
-    const artifacts = computePluginHookArtifacts(pluginDir, ['claude']);
+    const artifacts = computeHookFixtures(pluginDir, ['claude']);
     expect(artifacts.find((a) => a.absPath === adapterAbs)).toBeDefined();
     expect(artifacts.find((a) => a.absPath === sidecarPath(adapterAbs))).toBeDefined();
   });
@@ -580,13 +614,13 @@ describe('computePluginHookArtifacts — payload adapter', () => {
   it('round-trips the generated payload-adapter + sidecar bytes byte-for-byte (freshness §10.5)', () => {
     pluginDir = writePluginWithHooks(HOOKS_YAML);
 
-    const first = computePluginHookArtifacts(pluginDir, ['claude']);
+    const first = computeHookFixtures(pluginDir, ['claude']);
     for (const artifact of first) {
       fs.mkdirSync(path.dirname(artifact.absPath), { recursive: true });
       fs.writeFileSync(artifact.absPath, artifact.expectedContent, 'utf-8');
     }
 
-    const second = computePluginHookArtifacts(pluginDir, ['claude']);
+    const second = computeHookFixtures(pluginDir, ['claude']);
     const adapterAbs = path.join(pluginDir, 'hooks', PAYLOAD_ADAPTER_FILENAME);
     const adapter = second.find((a) => a.absPath === adapterAbs);
     const sidecar = second.find((a) => a.absPath === sidecarPath(adapterAbs));
@@ -613,7 +647,7 @@ describe('computePluginHookArtifacts — payload adapter', () => {
     ];
 
     for (const envelope of envelopes) {
-      const artifacts = computePluginHookArtifacts(pluginDir, envelope);
+      const artifacts = computeHookFixtures(pluginDir, envelope);
       const adapter = artifacts.find((a) => a.absPath === adapterAbs);
       const sidecar = artifacts.find((a) => a.absPath === sidecarPath(adapterAbs));
 
@@ -720,7 +754,9 @@ describe('runBuild — generator-version downgrade guard (§4.3.1)', () => {
     const pluginDir = writeMinimalPlugin();
     await runBuild(pluginDir);
     const cursorJson = fs.readFileSync(path.join(pluginDir, 'hooks', 'cursor.json'), 'utf-8');
-    expect(readSentinelVersion(cursorJson, 'json-field')).toBe(getGeneratorVersion());
+    expect(
+      readSentinelVersion(parseRepositorySentinel(readFixtureText(cursorJson), 'json-field')),
+    ).toBe(getGeneratorVersion(createValidationReader()));
   });
 
   it('a same-version rebuild proceeds and restamps, no error (criterion 3/4)', async () => {
@@ -729,7 +765,9 @@ describe('runBuild — generator-version downgrade guard (§4.3.1)', () => {
     // Second build sees an artifact stamped by the SAME (installed) version → allowed.
     await expect(runBuild(pluginDir)).resolves.toBeDefined();
     const cursorJson = fs.readFileSync(path.join(pluginDir, 'hooks', 'cursor.json'), 'utf-8');
-    expect(readSentinelVersion(cursorJson, 'json-field')).toBe(getGeneratorVersion());
+    expect(
+      readSentinelVersion(parseRepositorySentinel(readFixtureText(cursorJson), 'json-field')),
+    ).toBe(getGeneratorVersion(createValidationReader()));
   });
 
   it('REFUSES (throws, names both versions) and does NOT rewrite when the installed toolkit is older (criterion 1/5)', async () => {
@@ -744,7 +782,7 @@ describe('runBuild — generator-version downgrade guard (§4.3.1)', () => {
     const tamperedBytes = fs.readFileSync(cursorJsonPath, 'utf-8');
 
     // The build must refuse.
-    const installed = getGeneratorVersion();
+    const installed = String(getGeneratorVersion(createValidationReader()));
     let thrown: unknown;
     try {
       await runBuild(pluginDir);
@@ -769,7 +807,9 @@ describe('runBuild — generator-version downgrade guard (§4.3.1)', () => {
     await expect(runBuild(pluginDir, { forceDowngrade: true })).resolves.toBeDefined();
     const cursorJson = fs.readFileSync(path.join(pluginDir, 'hooks', 'cursor.json'), 'utf-8');
     // Restamped down to the installed version (the guard was overridden).
-    expect(readSentinelVersion(cursorJson, 'json-field')).toBe(getGeneratorVersion());
+    expect(
+      readSentinelVersion(parseRepositorySentinel(readFixtureText(cursorJson), 'json-field')),
+    ).toBe(getGeneratorVersion(createValidationReader()));
   });
 });
 
@@ -866,7 +906,11 @@ describe('runBuild — Claude hooks/hooks.json migration', () => {
     const pluginDir = writePlugin(['claude'], 'hooks: {}\n');
     fs.writeFileSync(
       hooksJson(pluginDir),
-      applyJsonSentinel({ hooks: {} }, 'hooks/claude.yaml', getGeneratorVersion()),
+      applyJsonSentinel(
+        { hooks: {} },
+        'hooks/claude.yaml',
+        getGeneratorVersion(createValidationReader()),
+      ),
       'utf-8',
     );
     await runBuild(pluginDir);
@@ -879,7 +923,11 @@ describe('runBuild — Claude hooks/hooks.json migration', () => {
     // and `aipm validate` reports it with the steps to retire it.
     const pluginDir = writePlugin(['claude'], 'hooks: {}\n');
     const retired = path.join(pluginDir, 'hooks', 'claude.json');
-    const legacy = applyJsonSentinel({ hooks: {} }, 'hooks/claude.yaml', getGeneratorVersion());
+    const legacy = applyJsonSentinel(
+      { hooks: {} },
+      'hooks/claude.yaml',
+      getGeneratorVersion(createValidationReader()),
+    );
     fs.writeFileSync(retired, legacy, 'utf-8');
     await runBuild(pluginDir);
     expect(fs.readFileSync(retired, 'utf-8')).toBe(legacy);
@@ -1050,12 +1098,15 @@ describe('detectRootCollisions — shadowing root files', () => {
         findings: [],
       };
 
-      const shadowed = detectRootCollisions(repoRoot, artifacts, []);
+      const shadowed = detectRootCollisions(repoRoot, artifacts, [], createValidationReader());
       expect(shadowed.collidedOwners.has('kiro')).toBe(true);
       expect(shadowed.findings[0]?.message).toContain("'plugin.json'");
 
       // A plugin.json the toolkit generated earlier is its own, so it does not block.
-      expect(detectRootCollisions(repoRoot, artifacts, ['plugin.json']).findings).toStrictEqual([]);
+      expect(
+        detectRootCollisions(repoRoot, artifacts, ['plugin.json'], createValidationReader())
+          .findings,
+      ).toStrictEqual([]);
     } finally {
       fs.rmSync(repoRoot, { recursive: true, force: true });
     }

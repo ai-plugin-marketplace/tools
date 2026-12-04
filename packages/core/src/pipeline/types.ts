@@ -74,9 +74,9 @@ declare const _targetIdsAreExhaustive: TargetId extends (typeof TARGET_IDS)[numb
  *
  * @internal
  */
-export const DEFAULT_SCAFFOLD_TARGETS = TARGET_IDS.filter(
+export const DEFAULT_SCAFFOLD_TARGETS: readonly Exclude<TargetId, 'vercel'>[] = TARGET_IDS.filter(
   (id): id is Exclude<(typeof TARGET_IDS)[number], 'vercel'> => id !== 'vercel',
-) as readonly Exclude<TargetId, 'vercel'>[];
+);
 
 // ---------------------------------------------------------------------------
 // Build
@@ -87,7 +87,13 @@ export const DEFAULT_SCAFFOLD_TARGETS = TARGET_IDS.filter(
  * @public
  */
 export interface BuildOptions {
-  /** Abort after the first hard validation finding. Default: false. */
+  /**
+   * Throw an error summarizing hard structural findings after artifact generation and validation.
+   * {@link buildWithOutcome} uses the same post-build checks as {@link build}. Findings from
+   * standalone validation, including exceptions that escape the normalizer in that phase,
+   * are included in the outcome.
+   * Default: false.
+   */
   failFast?: boolean;
   /**
    * Override the generator-version downgrade guard (§4.3.1). By default a build whose installed
@@ -96,6 +102,35 @@ export interface BuildOptions {
    * this to proceed anyway and restamp with the older version. Default: false.
    */
   forceDowngrade?: boolean;
+}
+
+/**
+ * Artifacts and post-build diagnostics from {@link buildWithOutcome}.
+ *
+ * @public
+ */
+export interface BuildOutcome {
+  /** One result per built plugin. */
+  results: BuildResult[];
+  /** Standalone validation after the build, including repository I/O findings. */
+  validation: {
+    findings: (Finding | BuildFreshnessIoFinding)[];
+    passed: boolean;
+  };
+}
+
+/**
+ * A repository read, config, or standalone validation failure in {@link BuildOutcome}.
+ *
+ * @public
+ */
+export interface BuildFreshnessIoFinding {
+  /** I/O, config, and standalone validation failures are hard in every environment. */
+  severity: 'hard';
+  /** Identifies a repository read or config failure, or a failure running standalone validation. */
+  code: 'freshness-io';
+  /** Diagnostic for the failed operation. */
+  message: string;
 }
 
 /**

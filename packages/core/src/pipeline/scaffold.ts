@@ -25,8 +25,21 @@
  * @see docs/specs/architecture.md §12.5 (per-target scaffold.ts)
  */
 
-import * as fs from 'node:fs';
 import * as os from 'node:os';
+import {
+  repositoryFs as fs,
+  createValidationReader,
+  repositoryDirent,
+  repositoryListing,
+  repositoryPresence,
+  repositoryText,
+  repositoryOptional,
+  repositoryPath,
+  repositoryStat,
+  parseRepositoryJson,
+  type RepositoryText,
+} from './repository-fs.js';
+import { isRepositoryObject } from './repository-input.js';
 import * as path from 'node:path';
 
 import {
@@ -49,7 +62,11 @@ import type {
   TargetId,
 } from './types.js';
 import { loadPluginConfig } from './load-config.js';
-import { TARGET_MIN_REQUIRED, TARGET_VALIDATORS, hasMinRequiredArtifact } from './validate.js';
+import {
+  TARGET_MIN_REQUIRED,
+  validateTargetDirectory,
+  hasMinRequiredArtifact,
+} from './validate.js';
 
 // ---------------------------------------------------------------------------
 // Per-target scaffold dispatch
@@ -136,9 +153,9 @@ export default defineConfig({
  * @returns Declared target IDs in canonical order, deduplicated.
  * @throws Error when no `targets: [...]` array literal can be located.
  */
-export function parseDeclaredTargets(configSource: string): TargetId[] {
+export function parseDeclaredTargets(configSource: RepositoryText): TargetId[] {
   // Match `targets` followed by optional whitespace, a colon, then a bracketed list.
-  const match = /targets\s*:\s*\[([^\]]*)\]/.exec(configSource);
+  const match = /targets\s*:\s*\[([^\]]*)\]/.exec(repositoryText(configSource));
   if (!match) {
     throw new Error(
       'Could not locate a `targets: [...]` array literal in aipm.config.ts. ' +
@@ -243,12 +260,6 @@ const MARKETPLACE_REGISTRIES: MarketplaceRegistryDescriptor[] = [
   },
 ];
 
-/** Minimal shape of a marketplace registry file. Extra keys are preserved on rewrite. */
-interface MarketplaceRegistry {
-  plugins?: { name: string }[];
-  [key: string]: unknown;
-}
-
 /**
  * Register `pluginName` in the registry file at `registryPath`, creating it if absent. The entry
  * shape is supplied by the caller (string-source for Claude/Cursor, object-source for Codex).
@@ -264,22 +275,26 @@ function registerInMarketplace(
   pluginName: string,
   entry: StringSourceEntry | CodexEntry,
 ): void {
-  let registry: MarketplaceRegistry;
-  if (fs.existsSync(registryPath)) {
-    const raw: unknown = JSON.parse(fs.readFileSync(registryPath, 'utf-8'));
+  let registry: Record<string, unknown>;
+  if (repositoryPresence(fs.existsSync(registryPath))) {
+    const raw: unknown = parseRepositoryJson(fs.readFileSync(registryPath, 'utf-8'));
     // Tolerate a missing/!object/!plugins file by normalizing to a registry with a plugins array.
-    registry =
-      typeof raw === 'object' && raw !== null ? (raw as MarketplaceRegistry) : { plugins: [] };
+    registry = isRepositoryObject(raw) ? raw : { plugins: [] };
   } else {
     registry = { plugins: [] };
   }
 
-  const plugins = Array.isArray(registry.plugins) ? registry.plugins : [];
-  if (plugins.some((p) => p.name === pluginName)) {
+  const plugins: unknown[] = Array.isArray(registry['plugins']) ? registry['plugins'] : [];
+  if (
+    plugins.some((plugin) => {
+      if (plugin === null) throw new TypeError("Cannot read properties of null (reading 'name')");
+      return isRepositoryObject(plugin) && plugin['name'] === pluginName;
+    })
+  ) {
     return; // already registered — idempotent no-op
   }
 
-  registry.plugins = [...plugins, entry];
+  registry['plugins'] = [...plugins, entry];
 
   writeFileEnsuringDir(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
 }
@@ -387,7 +402,7 @@ export async function runScaffold(
   validatePluginName(name);
 
   const pluginDir = path.join(pluginsDir, name);
-  if (fs.existsSync(pluginDir)) {
+  if (repositoryPresence(fs.existsSync(pluginDir))) {
     throw new Error(`Plugin directory already exists: ${pluginDir}`);
   }
 
@@ -416,6 +431,14 @@ export async function runScaffold(
   return Promise.resolve();
 }
 
+function parseScaffoldJson(content: string): Record<string, unknown> {
+  const value: unknown = JSON.parse(content);
+  if (!isRepositoryObject(value) || Array.isArray(value)) {
+    throw new Error('Expected a scaffolded JSON object.');
+  }
+  return value;
+}
+
 /**
  * Combine scaffolded files that two targets both write. Kiro and Open Plugins both scaffold the
  * root `plugin.json` (the Agent Plugins manifest), and Kiro requires fields Open Plugins leaves
@@ -434,8 +457,8 @@ function mergeSharedScaffoldFiles(files: readonly ScaffoldedFile[]): ScaffoldedF
       throw new Error(`Two targets scaffold ${file.path}; this is a toolkit bug.`);
     }
     const merged = {
-      ...(JSON.parse(file.content) as Record<string, unknown>),
-      ...(JSON.parse(earlier.content) as Record<string, unknown>),
+      ...parseScaffoldJson(file.content),
+      ...parseScaffoldJson(earlier.content),
     };
     byPath.set(file.path, { path: file.path, content: `${JSON.stringify(merged, null, 2)}\n` });
   }
@@ -457,9 +480,10 @@ function numbersRoundTrip(json: string): boolean {
 }
 
 /** Whether a shared manifest lacks a top-level `version` that the scaffold would supply. */
-function lacksScaffoldVersion(existingJson: string, scaffoldJson: string): boolean {
+export function lacksScaffoldVersion(existingJson: RepositoryText, scaffoldJson: string): boolean {
+  const text = repositoryText(existingJson);
   try {
-    const existing: unknown = JSON.parse(existingJson);
+    const existing: unknown = JSON.parse(text);
     const scaffold: unknown = JSON.parse(scaffoldJson);
     const has = (v: unknown): boolean =>
       typeof v === 'object' && v !== null && !Array.isArray(v) && 'version' in v;
@@ -490,17 +514,18 @@ const SHARED_SCAFFOLD_FILES: ReadonlySet<string> = new Set([
  * Existing values are never changed. A missing `version`
  * takes `version` (the version the plugin's config resolves to), never the scaffold's starter.
  */
-function fillMissingJsonFields(
-  existingJson: string,
+export function fillMissingJsonFields(
+  existingJson: RepositoryText,
   scaffoldJson: string,
   version: string | undefined,
 ): { readonly content: string } | 'unchanged' | 'lossy' {
+  const text = repositoryText(existingJson);
   const isObject = (v: unknown): v is Record<string, unknown> =>
     typeof v === 'object' && v !== null && !Array.isArray(v);
   let existing: unknown;
   let scaffold: unknown;
   try {
-    existing = JSON.parse(existingJson);
+    existing = JSON.parse(text);
     scaffold = JSON.parse(scaffoldJson);
   } catch {
     return 'unchanged';
@@ -526,9 +551,7 @@ function fillMissingJsonFields(
     }
   }
   if (!changed) return 'unchanged';
-  return numbersRoundTrip(existingJson)
-    ? { content: `${JSON.stringify(merged, null, 2)}\n` }
-    : 'lossy';
+  return numbersRoundTrip(text) ? { content: `${JSON.stringify(merged, null, 2)}\n` } : 'lossy';
 }
 
 /**
@@ -546,9 +569,10 @@ function unsafeWritePath(pluginDir: string, rel: string): string | undefined {
   const parts = rel.split('/');
   for (let i = 1; i <= parts.length; i++) {
     const sub = parts.slice(0, i).join('/');
-    const stat = fs.lstatSync(path.join(pluginDir, sub), { throwIfNoEntry: false });
+    const stat = repositoryOptional(fs.lstatSync(path.join(pluginDir, sub)));
     if (stat === undefined) return undefined;
-    if (stat.isSymbolicLink() || (i === parts.length && !stat.isFile())) return sub;
+    if (repositoryStat(stat).symbolicLink || (i === parts.length && !repositoryStat(stat).file))
+      return sub;
   }
   return undefined;
 }
@@ -560,25 +584,26 @@ function unsafeWritePath(pluginDir: string, rel: string): string | undefined {
  * within it therefore look to a validator exactly as they do in the plugin.
  */
 function retargetLinks(dir: string, from: string, to: string): void {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  for (const result of repositoryListing(fs.readdirSync(dir, { withFileTypes: true }))) {
+    const entry = repositoryDirent(result);
     const abs = path.join(dir, entry.name);
     if (dir === to && UNCOPIED_DIRS.has(entry.name)) continue;
-    if (entry.isSymbolicLink()) {
+    if (entry.symbolicLink) {
       // Resolve through the real filesystem (so `link/..` means what the OS makes it mean).
       const original = path.join(from, path.relative(to, abs));
       let resolved: string;
       try {
-        resolved = fs.realpathSync(original);
+        resolved = repositoryPath(fs.realpathSync(original));
       } catch {
-        resolved = path.resolve(path.dirname(original), fs.readlinkSync(abs)); // dangling
+        resolved = path.resolve(path.dirname(original), repositoryPath(fs.readlinkSync(abs))); // dangling
       }
-      const realFrom = fs.realpathSync(from);
+      const realFrom = repositoryPath(fs.realpathSync(from));
       const rel = [realFrom, from]
         .map((base) => path.relative(base, resolved))
         .find((r) => r === '' || (!r.startsWith('..') && !path.isAbsolute(r)));
       fs.unlinkSync(abs);
       fs.symlinkSync(rel !== undefined ? path.join(to, rel) : resolved, abs);
-    } else if (entry.isDirectory()) {
+    } else if (entry.directory) {
       retargetLinks(abs, from, to);
     }
   }
@@ -598,15 +623,15 @@ function sharedFileHardFindings(
   scaffold: readonly ScaffoldedFile[],
   toWrite: readonly ScaffoldedFile[],
 ): Finding[] {
-  const stageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-add-target-'));
+  const stageRoot = repositoryPath(fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-add-target-')));
   try {
     const staged = path.join(stageRoot, path.basename(pluginDir));
     // Links are copied as links, so the validator judges the copy as it judges the plugin.
     // runAddTarget refuses before this when a write would pass through a link, so every write
     // below lands inside the copy.
     try {
-      fs.mkdirSync(staged);
-      for (const entry of fs.readdirSync(pluginDir)) {
+      fs.mkdirSync(staged, { recursive: true });
+      for (const entry of repositoryListing(fs.readdirSync(pluginDir))) {
         const from = path.join(pluginDir, entry);
         const to = path.join(staged, entry);
         if (UNCOPIED_DIRS.has(entry)) fs.symlinkSync(from, to);
@@ -621,7 +646,7 @@ function sharedFileHardFindings(
     }
     for (const file of toWrite) writeFileEnsuringDir(path.join(staged, file.path), file.content);
     const hardFindings = (): Finding[] =>
-      TARGET_VALIDATORS[target](staged).filter((f) => f.severity === 'hard');
+      validateTargetDirectory(staged, target).filter((f) => f.severity === 'hard');
     const asLeft = hardFindings();
     if (asLeft.length === 0) return [];
 
@@ -683,7 +708,7 @@ function sharedFileHardFindings(
  * the shared files would not be valid for `target`.
  */
 export async function runAddTarget(pluginDir: string, target: TargetId): Promise<AddTargetOutcome> {
-  if (!fs.existsSync(pluginDir)) {
+  if (!repositoryPresence(fs.existsSync(pluginDir))) {
     throw new Error(`Plugin directory does not exist: ${pluginDir}`);
   }
 
@@ -691,8 +716,8 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
   // target's validator sees: on every path (a legacy Kiro power included), refuse, changing
   // nothing, when one is a link or not a regular file.
   for (const shared of SHARED_SCAFFOLD_FILES) {
-    const stat = fs.lstatSync(path.join(pluginDir, shared), { throwIfNoEntry: false });
-    if (stat !== undefined && !stat.isFile()) {
+    const stat = repositoryOptional(fs.lstatSync(path.join(pluginDir, shared)));
+    if (stat !== undefined && !repositoryStat(stat).file) {
       throw new Error(
         `Cannot add target '${target}': ${shared} is a symlink or not a regular file, so it ` +
           `cannot be checked for '${target}'. Replace it with a regular file, then add the ` +
@@ -709,8 +734,8 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
   // power's legacy-shape mcp.json, so leave it exactly as it is.
   const legacyKiroPower =
     target === 'kiro' &&
-    !fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
-    fs.existsSync(path.join(pluginDir, 'POWER.md'));
+    !repositoryPresence(fs.existsSync(path.join(pluginDir, 'plugin.json'))) &&
+    repositoryPresence(fs.existsSync(path.join(pluginDir, 'POWER.md')));
 
   // The reverse: a new root plugin.json (Open Plugins) beside a legacy power would become the
   // file Kiro reads, without Kiro's fields and with the power's legacy-shape mcp.json, and the
@@ -718,8 +743,8 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
   if (
     target !== 'kiro' &&
     files.some((f) => f.path === 'plugin.json') &&
-    !fs.existsSync(path.join(pluginDir, 'plugin.json')) &&
-    fs.existsSync(path.join(pluginDir, 'POWER.md'))
+    !repositoryPresence(fs.existsSync(path.join(pluginDir, 'plugin.json'))) &&
+    repositoryPresence(fs.existsSync(path.join(pluginDir, 'POWER.md')))
   ) {
     throw new Error(
       `Cannot add target '${target}': its root plugin.json would replace this plugin's legacy ` +
@@ -736,7 +761,7 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
   const resolveEnvelopeVersion = async (manifest: string): Promise<string> => {
     if (envelopeVersion === undefined) {
       try {
-        envelopeVersion = (await loadPluginConfig(pluginDir)).version;
+        envelopeVersion = (await loadPluginConfig(pluginDir, createValidationReader())).version;
       } catch (e) {
         throw new Error(
           `Cannot add target '${target}': ${manifest} has no version, and aipm.config.ts could ` +
@@ -756,7 +781,7 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
       preserved.push(file.path === 'plugin.json' ? 'POWER.md' : file.path);
       continue;
     }
-    if (!fs.existsSync(abs)) {
+    if (!repositoryPresence(fs.existsSync(abs))) {
       toWrite.push(file);
       continue;
     }
@@ -842,7 +867,7 @@ export async function runAddTarget(pluginDir: string, target: TargetId): Promise
  */
 function updateConfigTargets(pluginDir: string, target: TargetId): void {
   const configPath = path.join(pluginDir, 'aipm.config.ts');
-  if (!fs.existsSync(configPath)) {
+  if (!repositoryPresence(fs.existsSync(configPath))) {
     throw new Error(
       `Cannot add target '${target}': no aipm.config.ts found at ${configPath}. ` +
         'Create one declaring the support envelope first.',
@@ -857,7 +882,10 @@ function updateConfigTargets(pluginDir: string, target: TargetId): void {
 
   const next = orderTargets([...declared, target]);
   const targetList = next.map((t) => `'${t}'`).join(', ');
-  const rewritten = source.replace(/targets\s*:\s*\[[^\]]*\]/, `targets: [${targetList}]`);
+  const rewritten = repositoryText(source).replace(
+    /targets\s*:\s*\[[^\]]*\]/,
+    `targets: [${targetList}]`,
+  );
   fs.writeFileSync(configPath, rewritten, 'utf-8');
 }
 
@@ -882,11 +910,11 @@ function updateConfigTargets(pluginDir: string, target: TargetId): void {
  * @throws Error when `pluginDir` or its `aipm.config.ts` is missing, or the envelope is unreadable.
  */
 export async function runCheckSupport(pluginDir: string): Promise<SupportReport> {
-  if (!fs.existsSync(pluginDir)) {
+  if (!repositoryPresence(fs.existsSync(pluginDir))) {
     throw new Error(`Plugin directory does not exist: ${pluginDir}`);
   }
   const configPath = path.join(pluginDir, 'aipm.config.ts');
-  if (!fs.existsSync(configPath)) {
+  if (!repositoryPresence(fs.existsSync(configPath))) {
     throw new Error(`No aipm.config.ts found at ${configPath}.`);
   }
 
@@ -926,7 +954,7 @@ function missingMinRequired(pluginDir: string, target: TargetId): string[] {
     return hasAnyVercelSkill(pluginDir) ? [] : ['skills/<skill-name>/SKILL.md'];
   }
   return TARGET_MIN_REQUIRED[target].filter(
-    (rel) => !hasMinRequiredArtifact(pluginDir, target, rel),
+    (rel) => !hasMinRequiredArtifact(pluginDir, target, rel, fs),
   );
 }
 
@@ -941,10 +969,14 @@ function wouldNeedArtifacts(target: TargetId): string[] {
 /** True iff at least one `skills/<dir>/SKILL.md` exists one level under `pluginDir/skills`. */
 function hasAnyVercelSkill(pluginDir: string): boolean {
   const skillsDir = path.join(pluginDir, 'skills');
-  if (!fs.existsSync(skillsDir)) return false;
+  if (!repositoryPresence(fs.existsSync(skillsDir))) return false;
   try {
-    for (const dirent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
-      if (dirent.isDirectory() && fs.existsSync(path.join(skillsDir, dirent.name, 'SKILL.md'))) {
+    for (const entry of repositoryListing(fs.readdirSync(skillsDir, { withFileTypes: true }))) {
+      const dirent = repositoryDirent(entry);
+      if (
+        dirent.directory &&
+        repositoryPresence(fs.existsSync(path.join(skillsDir, dirent.name, 'SKILL.md')))
+      ) {
         return true;
       }
     }

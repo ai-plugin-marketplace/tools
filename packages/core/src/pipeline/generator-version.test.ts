@@ -9,11 +9,15 @@
  * @see https://semver.org/
  */
 
+import { parseRepositorySentinel, createValidationReader } from './repository-fs.js';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
+
+import { readFixtureText } from '../test-support/repository-text.js';
+import { sidecarContent } from './sentinel.js';
 
 import {
   GeneratorDowngradeError,
@@ -21,7 +25,8 @@ import {
   findNewestDowngrade,
   formatGeneratorId,
   getGeneratorVersion,
-  type StampedArtifact,
+  type ArtifactStamp,
+  stampedArtifact,
 } from './generator-version.js';
 
 describe('getGeneratorVersion', () => {
@@ -30,7 +35,7 @@ describe('getGeneratorVersion', () => {
     const pkg = JSON.parse(readFileSync(join(here, '..', '..', 'package.json'), 'utf-8')) as {
       version: string;
     };
-    expect(getGeneratorVersion()).toBe(pkg.version);
+    expect(getGeneratorVersion(createValidationReader())).toBe(pkg.version);
   });
 });
 
@@ -40,9 +45,14 @@ describe('formatGeneratorId', () => {
   });
 });
 
-describe('findNewestDowngrade', () => {
-  const stamp = (path: string, version: string): StampedArtifact => ({ path, version });
+function stamp(path: string, version: string): ArtifactStamp {
+  const contents = readFixtureText(sidecarContent('hooks/claude.yaml', version));
+  const stamp = stampedArtifact(path, parseRepositorySentinel(contents, 'sidecar'));
+  if (stamp === undefined) throw new Error('Expected an artifact stamp');
+  return stamp;
+}
 
+describe('findNewestDowngrade', () => {
   it('returns undefined when the installed version equals the only stamp (same-version rebuild)', () => {
     expect(findNewestDowngrade('0.8.0', [stamp('a/cursor.json', '0.8.0')])).toBeUndefined();
   });
@@ -65,6 +75,7 @@ describe('findNewestDowngrade', () => {
       stamp('a/cursor.json', '0.8.0'),
       stamp('b/claude.json', '0.8.1'),
     ]);
+    if (worst === undefined) throw new Error('Expected a downgrade');
     expect(worst).toEqual({ path: 'b/claude.json', version: '0.8.1' });
   });
 
@@ -72,6 +83,7 @@ describe('findNewestDowngrade', () => {
     // Lexically '0.10.0' < '0.9.0'; semver-correctly it is newer, so an installed 0.9.0 is a
     // downgrade against a 0.10.0 stamp.
     const worst = findNewestDowngrade('0.9.0', [stamp('a/cursor.json', '0.10.0')]);
+    if (worst === undefined) throw new Error('Expected a downgrade');
     expect(worst).toEqual({ path: 'a/cursor.json', version: '0.10.0' });
   });
 
@@ -85,8 +97,6 @@ describe('findNewestDowngrade', () => {
 });
 
 describe('assertGeneratorNotDowngraded', () => {
-  const stamp = (path: string, version: string): StampedArtifact => ({ path, version });
-
   it('throws GeneratorDowngradeError naming BOTH versions when installed is older (criterion 1/5)', () => {
     // Real occurrence: core 0.7.0 installed, an artifact stamped by 0.8.0.
     let thrown: unknown;

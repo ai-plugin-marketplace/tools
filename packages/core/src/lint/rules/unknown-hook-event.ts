@@ -34,7 +34,7 @@ export const unknownHookEventRule: Rule = {
     if (doc?.value === undefined) return [];
     const value = doc.value;
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return [];
-    const hooks = (value as Record<string, unknown>)['hooks'];
+    const hooks = 'hooks' in value ? value.hooks : undefined;
     if (typeof hooks !== 'object' || hooks === null || Array.isArray(hooks)) return [];
 
     const diagnostics: Diagnostic[] = [];

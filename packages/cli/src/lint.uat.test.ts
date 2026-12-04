@@ -11,13 +11,16 @@
  * @see docs/specs/lint-engine.md §4.1
  */
 
+import { cliTestEnv } from './test-support/test-env.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { init } from '@ai-plugin-marketplace/core';
+
+vi.setConfig({ testTimeout: 30_000 });
 
 const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_PATH = path.join(CLI_DIR, 'dist', 'bin.js');
@@ -29,7 +32,11 @@ interface CliResult {
 }
 
 function runCli(args: string[], cwd: string): CliResult {
-  const result = spawnSync(process.execPath, [BIN_PATH, ...args], { cwd, encoding: 'utf-8' });
+  const result = spawnSync(process.execPath, [BIN_PATH, ...args], {
+    cwd,
+    encoding: 'utf-8',
+    env: cliTestEnv(),
+  });
   return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
 

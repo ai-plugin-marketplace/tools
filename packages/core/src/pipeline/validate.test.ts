@@ -5,6 +5,9 @@
  * @see https://kiro.dev/docs/mcp/configuration/ (Kiro `mcp.json` server entries)
  */
 
+import type { TargetId } from './types.js';
+import { createValidationReader } from './repository-fs.js';
+import { loadPluginConfig } from './load-config.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -17,21 +20,32 @@ import {
   shouldSkipTemplateRepoSuite,
 } from '../test-support/template-repo.js';
 import {
-  checkDefaultMarketplaceName,
+  checkDefaultMarketplaceName as checkDefaultMarketplaceNameWithReader,
   runValidate,
   validateCrossTarget,
   validateEnvelopeAdherence,
   validateEnvelopeShape,
-  validateFrontmatterParses,
+  validateFrontmatterParses as validateFrontmatterParsesWithReader,
   validateMarketplaceRegistration,
   validateMcpKeySync,
   validateNameConsistency,
   validatePerTargetSchemas,
   validateVersionConsistency,
 } from './validate.js';
-import { defineWorkspace } from '../config.js';
 import { applyJsonSentinel, sidecarContent } from './sentinel.js';
 import type { Finding } from './types.js';
+import { validatePluginConfig, validateWorkspaceConfig } from '../config-validation.js';
+
+function checkDefaultMarketplaceName(
+  repoRoot: string,
+  workspace: Parameters<typeof checkDefaultMarketplaceNameWithReader>[1],
+) {
+  return checkDefaultMarketplaceNameWithReader(repoRoot, workspace, createValidationReader());
+}
+
+function validateFrontmatterParses(pluginDir: string, pluginName: string) {
+  return validateFrontmatterParsesWithReader(pluginDir, pluginName, createValidationReader());
+}
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -198,6 +212,12 @@ describe('validateEnvelopeShape()', () => {
   });
 });
 
+const reader = createValidationReader();
+
+function pluginConfig(targets: readonly TargetId[], version = '0.1.0') {
+  return validatePluginConfig({ version, targets });
+}
+
 // ---------------------------------------------------------------------------
 // validateEnvelopeAdherence
 // ---------------------------------------------------------------------------
@@ -206,7 +226,11 @@ describe('validateEnvelopeAdherence()', () => {
   it('returns no findings when plugin perfectly matches its envelope', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     createMinimalPlugin(pluginDir, 'my-plugin', ['claude', 'cursor']);
-    const findings = validateEnvelopeAdherence(pluginDir, ['claude', 'cursor']);
+    const findings = validateEnvelopeAdherence(
+      pluginDir,
+      pluginConfig(['claude', 'cursor']),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 
@@ -216,7 +240,7 @@ describe('validateEnvelopeAdherence()', () => {
     // Write a gemini artifact for a plugin that only declares claude
     write(pluginDir, 'gemini-extension.json', { name: 'my-plugin' });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['claude']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['claude']), reader);
     expect(
       findings.some((f) => f.code === 'envelope-adherence' && f.message.includes('gemini')),
     ).toBe(true);
@@ -229,7 +253,7 @@ describe('validateEnvelopeAdherence()', () => {
       const manifest = target === 'codex' ? '.codex-plugin/plugin.json' : 'plugin.json';
       write(pluginDir, manifest, { name: 'my-plugin' });
       write(pluginDir, 'hooks/hooks.json', { hooks: {} });
-      expect(validateEnvelopeAdherence(pluginDir, [target])).toHaveLength(0);
+      expect(validateEnvelopeAdherence(pluginDir, pluginConfig([target]), reader)).toHaveLength(0);
     },
   );
 
@@ -237,7 +261,7 @@ describe('validateEnvelopeAdherence()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, '.codex-plugin/plugin.json', { name: 'my-plugin' });
     fs.mkdirSync(path.join(pluginDir, 'hooks', 'hooks.json'), { recursive: true });
-    const findings = validateEnvelopeAdherence(pluginDir, ['codex']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['codex']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.message).toContain('not a regular file');
   });
@@ -257,7 +281,11 @@ describe('validateEnvelopeAdherence()', () => {
         '0.11.0',
       ),
     );
-    const findings = validateEnvelopeAdherence(pluginDir, ['codex', 'gemini']);
+    const findings = validateEnvelopeAdherence(
+      pluginDir,
+      pluginConfig(['codex', 'gemini']),
+      reader,
+    );
     expect(findings).toHaveLength(1);
     expect(findings[0]?.message).toContain('Gemini hooks copy');
   });
@@ -266,7 +294,7 @@ describe('validateEnvelopeAdherence()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     createMinimalPlugin(pluginDir, 'my-plugin', ['cursor']);
     write(pluginDir, 'hooks/hooks.json', { hooks: {} });
-    const findings = validateEnvelopeAdherence(pluginDir, ['cursor']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['cursor']), reader);
     expect(findings.some((f) => f.message.includes('hooks/hooks.json'))).toBe(true);
   });
 
@@ -275,7 +303,7 @@ describe('validateEnvelopeAdherence()', () => {
     // Create plugin dir without the claude artifact
     fs.mkdirSync(pluginDir, { recursive: true });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['claude']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['claude']), reader);
     expect(
       findings.some(
         (f) => f.code === 'envelope-adherence' && f.message.includes('.claude-plugin/plugin.json'),
@@ -287,7 +315,7 @@ describe('validateEnvelopeAdherence()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     fs.mkdirSync(pluginDir, { recursive: true });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['vercel']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['vercel']), reader);
     expect(
       findings.some((f) => f.code === 'envelope-adherence' && f.message.includes('vercel')),
     ).toBe(true);
@@ -297,7 +325,7 @@ describe('validateEnvelopeAdherence()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, 'skills/my-skill/SKILL.md', '# skill');
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['vercel']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['vercel']), reader);
     expect(findings).toHaveLength(0);
   });
 
@@ -307,7 +335,7 @@ describe('validateEnvelopeAdherence()', () => {
     // Write a shared MCP artifact for a plugin that only declares gemini
     write(pluginDir, '.mcp.json', { mcpServers: {} });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['gemini']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['gemini']), reader);
     expect(
       findings.some((f) => f.code === 'envelope-adherence' && f.message.includes('.mcp.json')),
     ).toBe(true);
@@ -323,7 +351,7 @@ describe('validateEnvelopeAdherence()', () => {
       frontmatter({ name: 'my-plugin', description: 'test', version: '0.0.1' }),
     );
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['claude']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['claude']), reader);
     // Should have at least: missing .claude-plugin/plugin.json AND POWER.md for non-envelope kiro
     expect(findings.length).toBeGreaterThanOrEqual(2);
   });
@@ -338,7 +366,11 @@ describe('validateNameConsistency()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     createMinimalPlugin(pluginDir, 'my-plugin', ['claude', 'cursor', 'gemini', 'kiro']);
 
-    const findings = validateNameConsistency(pluginDir, ['claude', 'cursor', 'gemini', 'kiro']);
+    const findings = validateNameConsistency(
+      pluginDir,
+      pluginConfig(['claude', 'cursor', 'gemini', 'kiro']),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 
@@ -346,7 +378,7 @@ describe('validateNameConsistency()', () => {
     const pluginDir = path.join(tmpDir, 'bar');
     write(pluginDir, '.claude-plugin/plugin.json', { name: 'foo' });
 
-    const findings = validateNameConsistency(pluginDir, ['claude']);
+    const findings = validateNameConsistency(pluginDir, pluginConfig(['claude']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('name-consistency');
     expect(findings[0]?.message).toContain('foo');
@@ -361,7 +393,7 @@ describe('validateNameConsistency()', () => {
       frontmatter({ name: 'different-name', description: 'test', version: '0.0.1' }),
     );
 
-    const findings = validateNameConsistency(pluginDir, ['kiro']);
+    const findings = validateNameConsistency(pluginDir, pluginConfig(['kiro']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('name-consistency');
     expect(findings[0]?.message).toContain('different-name');
@@ -377,7 +409,7 @@ describe('validateNameConsistency()', () => {
       frontmatter({ name: 'also-wrong', description: 'test', version: '0.0.1' }),
     );
 
-    const findings = validateNameConsistency(pluginDir, ['claude', 'kiro']);
+    const findings = validateNameConsistency(pluginDir, pluginConfig(['claude', 'kiro']), reader);
     expect(findings).toHaveLength(2);
     expect(findings.every((f) => f.code === 'name-consistency')).toBe(true);
   });
@@ -386,7 +418,7 @@ describe('validateNameConsistency()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, 'skills/my-skill/SKILL.md', '# skill');
 
-    const findings = validateNameConsistency(pluginDir, ['vercel']);
+    const findings = validateNameConsistency(pluginDir, pluginConfig(['vercel']), reader);
     expect(findings).toHaveLength(0);
   });
 
@@ -395,7 +427,11 @@ describe('validateNameConsistency()', () => {
     fs.mkdirSync(pluginDir, { recursive: true });
     // No manifest files created
 
-    const findings = validateNameConsistency(pluginDir, ['claude', 'cursor', 'gemini', 'kiro']);
+    const findings = validateNameConsistency(
+      pluginDir,
+      pluginConfig(['claude', 'cursor', 'gemini', 'kiro']),
+      reader,
+    );
     // No manifest = nothing to compare — no findings
     expect(findings).toHaveLength(0);
   });
@@ -420,12 +456,14 @@ describe('validateVersionConsistency()', () => {
       frontmatter({ name: 'my-plugin', description: 'test', version: '1.2.3' }),
     );
 
-    const findings = await validateVersionConsistency(pluginDir, [
-      'claude',
-      'cursor',
-      'gemini',
-      'kiro',
-    ]);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['claude', 'cursor', 'gemini', 'kiro'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 
@@ -436,7 +474,14 @@ describe('validateVersionConsistency()', () => {
     writeConfig(pluginDir, '1.2.3', ['claude']);
     write(pluginDir, '.claude-plugin/plugin.json', { name: 'my-plugin', version: '0.9.0' });
 
-    const findings = await validateVersionConsistency(pluginDir, ['claude']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['claude'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(1);
     expect(findings[0]?.severity).toBe('hard');
     expect(findings[0]?.code).toBe('version-consistency');
@@ -455,7 +500,14 @@ describe('validateVersionConsistency()', () => {
     writeConfig(pluginDir, '1.2.3', ['claude']);
     write(pluginDir, '.claude-plugin/plugin.json', { name: 'my-plugin', version: '0.9.0' });
 
-    const findings = await validateVersionConsistency(pluginDir, ['claude']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['claude'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(1);
     expect(findings[0]?.plugin).toBe('my-plugin');
     expect(findings[0]?.plugin).not.toBe('1.2.3');
@@ -470,7 +522,11 @@ describe('validateVersionConsistency()', () => {
       frontmatter({ name: 'my-plugin', description: 'test', version: '0.9.0' }),
     );
 
-    const findings = await validateVersionConsistency(pluginDir, ['kiro']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(['kiro'], (await loadPluginConfig(pluginDir, createValidationReader())).version),
+      reader,
+    );
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('version-consistency');
     expect(findings[0]?.message).toContain('POWER.md');
@@ -485,7 +541,14 @@ describe('validateVersionConsistency()', () => {
     write(pluginDir, '.claude-plugin/plugin.json', { name: 'my-plugin', version: '0.9.0' });
     write(pluginDir, '.cursor-plugin/plugin.json', { name: 'my-plugin', version: '0.8.0' });
 
-    const findings = await validateVersionConsistency(pluginDir, ['claude', 'cursor']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['claude', 'cursor'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(2);
     expect(findings.every((f) => f.code === 'version-consistency')).toBe(true);
   });
@@ -495,7 +558,14 @@ describe('validateVersionConsistency()', () => {
     writeConfig(pluginDir, '1.2.3', ['vercel']);
     write(pluginDir, 'skills/my-skill/SKILL.md', '# skill');
 
-    const findings = await validateVersionConsistency(pluginDir, ['vercel']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['vercel'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 
@@ -505,12 +575,14 @@ describe('validateVersionConsistency()', () => {
     writeConfig(pluginDir, '1.2.3', ['claude', 'cursor', 'gemini', 'kiro']);
     // No manifest files created
 
-    const findings = await validateVersionConsistency(pluginDir, [
-      'claude',
-      'cursor',
-      'gemini',
-      'kiro',
-    ]);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['claude', 'cursor', 'gemini', 'kiro'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 
@@ -521,7 +593,14 @@ describe('validateVersionConsistency()', () => {
     writeConfig(pluginDir, '1.2.3', ['claude']);
     write(pluginDir, '.claude-plugin/plugin.json', { name: 'my-plugin', version: '0.9.0' });
 
-    const findings = await validateVersionConsistency(pluginDir, ['claude']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['claude'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(1);
     expect(findings[0]?.hint).toContain('aipm.config.ts');
   });
@@ -534,7 +613,14 @@ describe('validateVersionConsistency()', () => {
     write(pluginDir, '.claude-plugin/plugin.json', { name: 'my-plugin' });
     write(pluginDir, 'gemini-extension.json', { name: 'my-plugin' });
 
-    const findings = await validateVersionConsistency(pluginDir, ['claude', 'gemini']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      pluginConfig(
+        ['claude', 'gemini'],
+        (await loadPluginConfig(pluginDir, createValidationReader())).version,
+      ),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 });
@@ -549,7 +635,7 @@ describe('validateMcpKeySync()', () => {
     write(pluginDir, '.mcp.json', { mcpServers: { 'server-a': { command: 'node' } } });
     write(pluginDir, 'mcp.json', { mcpServers: { 'server-a': { command: 'node' } } });
 
-    const findings = validateMcpKeySync(pluginDir, ['claude', 'kiro']);
+    const findings = validateMcpKeySync(pluginDir, pluginConfig(['claude', 'kiro']), reader);
     expect(findings).toHaveLength(0);
   });
 
@@ -558,7 +644,7 @@ describe('validateMcpKeySync()', () => {
     write(pluginDir, '.mcp.json', { mcpServers: { 'server-a': { command: 'node' } } });
     write(pluginDir, 'mcp.json', { mcpServers: { 'server-b': { command: 'node' } } });
 
-    const findings = validateMcpKeySync(pluginDir, ['claude', 'kiro']);
+    const findings = validateMcpKeySync(pluginDir, pluginConfig(['claude', 'kiro']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('mcp-key-sync');
     expect(findings[0]?.message).toContain('server-a');
@@ -569,7 +655,7 @@ describe('validateMcpKeySync()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, '.mcp.json', { mcpServers: { 'server-a': { command: 'node' } } });
 
-    const findings = validateMcpKeySync(pluginDir, ['claude']);
+    const findings = validateMcpKeySync(pluginDir, pluginConfig(['claude']), reader);
     expect(findings).toHaveLength(0);
   });
 
@@ -577,7 +663,7 @@ describe('validateMcpKeySync()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, 'mcp.json', { mcpServers: { 'server-a': { command: 'node' } } });
 
-    const findings = validateMcpKeySync(pluginDir, ['kiro']);
+    const findings = validateMcpKeySync(pluginDir, pluginConfig(['kiro']), reader);
     expect(findings).toHaveLength(0);
   });
 
@@ -586,7 +672,7 @@ describe('validateMcpKeySync()', () => {
     write(pluginDir, '.mcp.json', { mcpServers: {} });
     write(pluginDir, 'mcp.json', { mcpServers: {} });
 
-    const findings = validateMcpKeySync(pluginDir, ['claude', 'kiro']);
+    const findings = validateMcpKeySync(pluginDir, pluginConfig(['claude', 'kiro']), reader);
     expect(findings).toHaveLength(0);
   });
 
@@ -594,7 +680,7 @@ describe('validateMcpKeySync()', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, 'mcp.json', { mcpServers: { 'server-a': { command: 'node' } } });
 
-    const findings = validateMcpKeySync(pluginDir, ['claude', 'kiro']);
+    const findings = validateMcpKeySync(pluginDir, pluginConfig(['claude', 'kiro']), reader);
     expect(findings).toHaveLength(0);
   });
 
@@ -603,7 +689,7 @@ describe('validateMcpKeySync()', () => {
     write(pluginDir, '.mcp.json', { mcpServers: { 'server-a': { command: 'node' } } });
     write(pluginDir, 'mcp.json', { mcpServers: { 'server-b': { command: 'node' } } });
 
-    const findings = validateMcpKeySync(pluginDir, ['cursor', 'kiro']);
+    const findings = validateMcpKeySync(pluginDir, pluginConfig(['cursor', 'kiro']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('mcp-key-sync');
   });
@@ -619,7 +705,12 @@ describe('validateMarketplaceRegistration()', () => {
     const pluginDir = path.join(repoRoot, 'plugins', 'skill-evaluator');
     fs.mkdirSync(pluginDir, { recursive: true });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['claude', 'cursor']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude', 'cursor']),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 
@@ -628,7 +719,12 @@ describe('validateMarketplaceRegistration()', () => {
     const pluginDir = path.join(repoRoot, 'plugins', 'skill-evaluator');
     fs.mkdirSync(pluginDir, { recursive: true });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['cursor']); // no claude
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['cursor']),
+      reader,
+    ); // no claude
     expect(
       findings.some((f) => f.code === 'marketplace-registration' && f.message.includes('claude')),
     ).toBe(true);
@@ -639,7 +735,12 @@ describe('validateMarketplaceRegistration()', () => {
     const pluginDir = path.join(repoRoot, 'plugins', 'unknown-plugin');
     fs.mkdirSync(pluginDir, { recursive: true });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['claude']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude']),
+      reader,
+    );
     expect(
       findings.some(
         (f) => f.code === 'marketplace-registration' && f.message.includes('unknown-plugin'),
@@ -654,7 +755,12 @@ describe('validateMarketplaceRegistration()', () => {
     fs.mkdirSync(repoRoot, { recursive: true });
     // No marketplace files created
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['cursor']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['cursor']),
+      reader,
+    );
     expect(
       findings.some((f) => f.code === 'marketplace-registration' && f.message.includes('cursor')),
     ).toBe(true);
@@ -666,7 +772,12 @@ describe('validateMarketplaceRegistration()', () => {
     const repoRoot = path.join(tmpDir, 'repo-no-marketplace');
     fs.mkdirSync(repoRoot, { recursive: true });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['gemini']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['gemini']),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 
@@ -686,7 +797,12 @@ describe('validateMarketplaceRegistration()', () => {
       plugins: [],
     });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['claude']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude']),
+      reader,
+    );
     expect(
       findings.some(
         (f) => f.code === 'marketplace-registration' && f.message.includes('wrong-dir'),
@@ -705,7 +821,12 @@ describe('validateMarketplaceRegistration()', () => {
       plugins: [{ name: 'my-plugin', source: 'plugins/my-plugin' }],
     });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['claude']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude']),
+      reader,
+    );
     // Should not emit a finding — normalised paths match
     expect(findings.filter((f) => f.code === 'marketplace-registration')).toHaveLength(0);
   });
@@ -721,7 +842,12 @@ describe('validateMarketplaceRegistration()', () => {
       plugins: [{ name: 'my-plugin', source: './agent-plugins/my-plugin' }],
     });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['claude']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude']),
+      reader,
+    );
     expect(findings.filter((f) => f.code === 'marketplace-registration')).toHaveLength(0);
   });
 
@@ -735,7 +861,12 @@ describe('validateMarketplaceRegistration()', () => {
       plugins: [{ name: 'my-plugin', source: './plugins/my-plugin' }],
     });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['claude']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude']),
+      reader,
+    );
     expect(
       findings.some(
         (f) =>
@@ -781,7 +912,12 @@ describe('validateMarketplaceRegistration() — codex object source', () => {
     fs.mkdirSync(pluginDir, { recursive: true });
     writeCodexMarketplace(repoRoot, [{ name: 'my-plugin', path: './plugins/my-plugin' }]);
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['codex']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['codex']),
+      reader,
+    );
     expect(findings.filter((f) => f.code === 'marketplace-registration')).toHaveLength(0);
   });
 
@@ -791,7 +927,12 @@ describe('validateMarketplaceRegistration() — codex object source', () => {
     fs.mkdirSync(pluginDir, { recursive: true });
     writeCodexMarketplace(repoRoot, [{ name: 'my-plugin', path: 'plugins/my-plugin' }]);
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['codex']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['codex']),
+      reader,
+    );
     expect(findings.filter((f) => f.code === 'marketplace-registration')).toHaveLength(0);
   });
 
@@ -801,7 +942,12 @@ describe('validateMarketplaceRegistration() — codex object source', () => {
     const repoRoot = path.join(tmpDir, 'repo-empty');
     fs.mkdirSync(repoRoot, { recursive: true });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['codex']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['codex']),
+      reader,
+    );
     expect(
       findings.some((f) => f.code === 'marketplace-registration' && f.message.includes('codex')),
     ).toBe(true);
@@ -813,7 +959,12 @@ describe('validateMarketplaceRegistration() — codex object source', () => {
     const repoRoot = path.join(tmpDir, 'repo');
     writeCodexMarketplace(repoRoot, []); // no entries
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['codex']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['codex']),
+      reader,
+    );
     expect(
       findings.some(
         (f) => f.code === 'marketplace-registration' && f.message.includes('not listed'),
@@ -827,7 +978,12 @@ describe('validateMarketplaceRegistration() — codex object source', () => {
     const repoRoot = path.join(tmpDir, 'repo');
     writeCodexMarketplace(repoRoot, [{ name: 'my-plugin', path: './plugins/wrong-dir' }]);
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['codex']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['codex']),
+      reader,
+    );
     expect(
       findings.some(
         (f) => f.code === 'marketplace-registration' && f.message.includes('wrong-dir'),
@@ -846,7 +1002,12 @@ describe('validateMarketplaceRegistration() — codex object source', () => {
       plugins: [{ name: 'my-plugin', source: './plugins/my-plugin' }],
     });
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['codex']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['codex']),
+      reader,
+    );
     expect(findings.some((f) => f.code === 'marketplace-registration')).toBe(true);
   });
 
@@ -856,7 +1017,12 @@ describe('validateMarketplaceRegistration() — codex object source', () => {
     const repoRoot = path.join(tmpDir, 'repo');
     writeCodexMarketplace(repoRoot, [{ name: 'my-plugin', path: './plugins/my-plugin' }]);
 
-    const findings = validateMarketplaceRegistration(pluginDir, repoRoot, ['gemini']);
+    const findings = validateMarketplaceRegistration(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['gemini']),
+      reader,
+    );
     expect(
       findings.some(
         (f) => f.code === 'marketplace-registration' && f.message.includes('not in the support'),
@@ -884,7 +1050,12 @@ describe('validateCrossTarget()', () => {
     write(pluginDir, 'mcp.json', { mcpServers: {} });
     const repoRoot = createRepoRoot(tmpDir, ['bar']);
 
-    const findings = validateCrossTarget(pluginDir, repoRoot, ['claude', 'kiro']);
+    const findings = validateCrossTarget(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude', 'kiro']),
+      reader,
+    );
     const codes = findings.map((f) => f.code);
     expect(codes).toContain('envelope-adherence');
     expect(codes).toContain('name-consistency');
@@ -898,7 +1069,12 @@ describe('validateCrossTarget()', () => {
     // Include cursor so both marketplace files match the envelope
     createMinimalPlugin(pluginDir, 'my-plugin', ['claude', 'cursor', 'kiro']);
 
-    const findings = validateCrossTarget(pluginDir, repoRoot, ['claude', 'cursor', 'kiro']);
+    const findings = validateCrossTarget(
+      pluginDir,
+      repoRoot,
+      pluginConfig(['claude', 'cursor', 'kiro']),
+      reader,
+    );
     expect(findings).toHaveLength(0);
   });
 });
@@ -958,7 +1134,7 @@ describe.skipIf(
       'vercel',
     ];
 
-    const findings = validateCrossTarget(pluginDir, repoRoot, envelope);
+    const findings = validateCrossTarget(pluginDir, repoRoot, pluginConfig(envelope), reader);
 
     if (findings.length > 0) {
       const details = findings.map((f) => `  [${f.code}] ${f.message}`).join('\n');
@@ -983,7 +1159,7 @@ describe('checkDefaultMarketplaceName()', () => {
   }
 
   it('emits a SOFT finding when the workspace marketplace name is the upstream default', () => {
-    const workspace = defineWorkspace({ marketplace: { name: 'ai-plugin-marketplace' } });
+    const workspace = validateWorkspaceConfig({ marketplace: { name: 'ai-plugin-marketplace' } });
     const findings = checkDefaultMarketplaceName(tmpDir, workspace);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('default-marketplace-name');
@@ -992,14 +1168,14 @@ describe('checkDefaultMarketplaceName()', () => {
   });
 
   it('emits a SOFT finding for the my-ai-plugins placeholder name', () => {
-    const workspace = defineWorkspace({ marketplace: { name: 'my-ai-plugins' } });
+    const workspace = validateWorkspaceConfig({ marketplace: { name: 'my-ai-plugins' } });
     const findings = checkDefaultMarketplaceName(tmpDir, workspace);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.severity).toBe('soft');
   });
 
   it('emits a SOFT finding when the owner name is a template default', () => {
-    const workspace = defineWorkspace({
+    const workspace = validateWorkspaceConfig({
       marketplace: { name: 'acme-ai-plugins', owner: { name: 'Your Name' } },
     });
     const findings = checkDefaultMarketplaceName(tmpDir, workspace);
@@ -1009,7 +1185,7 @@ describe('checkDefaultMarketplaceName()', () => {
   });
 
   it('emits two findings when both name and owner are template defaults', () => {
-    const workspace = defineWorkspace({
+    const workspace = validateWorkspaceConfig({
       marketplace: {
         name: 'ai-plugin-marketplace',
         owner: { name: 'AI Plugin Marketplace Template' },
@@ -1021,7 +1197,7 @@ describe('checkDefaultMarketplaceName()', () => {
   });
 
   it('emits no finding for a custom marketplace name (workspace)', () => {
-    const workspace = defineWorkspace({
+    const workspace = validateWorkspaceConfig({
       marketplace: { name: 'acme-ai-plugins', owner: { name: 'Acme Corp' } },
     });
     expect(checkDefaultMarketplaceName(tmpDir, workspace)).toHaveLength(0);
@@ -1261,14 +1437,16 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, 'plugin.json', { $schema: MANIFEST_SCHEMA, name: 'my-plugin' });
 
-    expect(validateEnvelopeAdherence(pluginDir, ['open-plugins'])).toStrictEqual([]);
+    expect(
+      validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader),
+    ).toStrictEqual([]);
   });
 
   it('reports a missing root plugin.json even when a legacy .plugin/plugin.json exists', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, '.plugin/plugin.json', { $schema: MANIFEST_SCHEMA, name: 'my-plugin' });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['open-plugins']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('envelope-adherence');
     expect(findings[0]?.severity).toBe('hard');
@@ -1280,7 +1458,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     createMinimalPlugin(pluginDir, 'my-plugin', ['claude']);
     write(pluginDir, 'plugin.json', { $schema: MANIFEST_SCHEMA, name: 'my-plugin' });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['claude']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['claude']), reader);
     expect(
       findings.some(
         (f) =>
@@ -1299,7 +1477,9 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
       mcpServers: { local: { type: 'stdio', command: 'node' } },
     });
 
-    expect(validateEnvelopeAdherence(pluginDir, ['open-plugins'])).toStrictEqual([]);
+    expect(
+      validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader),
+    ).toStrictEqual([]);
   });
 
   it('still accepts a root mcp.json for a kiro-only plugin', () => {
@@ -1307,7 +1487,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     createMinimalPlugin(pluginDir, 'my-plugin', ['kiro']);
     write(pluginDir, 'mcp.json', { mcpServers: { local: { command: 'node' } } });
 
-    expect(validateEnvelopeAdherence(pluginDir, ['kiro'])).toStrictEqual([]);
+    expect(validateEnvelopeAdherence(pluginDir, pluginConfig(['kiro']), reader)).toStrictEqual([]);
   });
 
   it('reports a root mcp.json when neither kiro nor open-plugins is in the envelope', () => {
@@ -1315,7 +1495,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     createMinimalPlugin(pluginDir, 'my-plugin', ['claude']);
     write(pluginDir, 'mcp.json', { mcpServers: {} });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['claude']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['claude']), reader);
     expect(
       findings.some((f) => f.code === 'envelope-adherence' && f.message.includes("'mcp.json'")),
     ).toBe(true);
@@ -1326,7 +1506,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     write(pluginDir, 'plugin.json', { $schema: MANIFEST_SCHEMA, name: 'my-plugin' });
     write(pluginDir, '.mcp.json', { mcpServers: {} });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['open-plugins']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(
       findings.some((f) => f.code === 'envelope-adherence' && f.message.includes('.mcp.json')),
     ).toBe(true);
@@ -1339,7 +1519,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     write(pluginDir, 'plugin.json', { $schema: MANIFEST_SCHEMA, name: 'my-plugin' });
     write(pluginDir, '.mcp.json', { mcpServers: { local: { command: 'node' } } });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['open-plugins']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.severity).toBe('hard');
     expect(findings[0]?.hint).toContain("Move '.mcp.json' to 'mcp.json'");
@@ -1356,7 +1536,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     });
     write(pluginDir, '.mcp.json', { mcpServers: {} });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['open-plugins']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.hint).toContain("Remove '.mcp.json'");
     expect(findings[0]?.hint).not.toContain('Move');
@@ -1367,7 +1547,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     createMinimalPlugin(pluginDir, 'my-plugin', ['kiro']);
     write(pluginDir, '.mcp.json', { mcpServers: {} });
 
-    const finding = validateEnvelopeAdherence(pluginDir, ['kiro']).find((f) =>
+    const finding = validateEnvelopeAdherence(pluginDir, pluginConfig(['kiro']), reader).find((f) =>
       f.message.includes('.mcp.json'),
     );
     expect(finding?.hint).toContain("Remove '.mcp.json'");
@@ -1377,7 +1557,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     write(pluginDir, '.plugin/plugin.json', { schemaVersion: '0.1', name: 'my-plugin' });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['open-plugins']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.hint).toContain("Move '.plugin/plugin.json' to 'plugin.json'");
     expect(findings[0]?.hint).toContain('schemaVersion');
@@ -1388,7 +1568,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     const pluginDir = path.join(tmpDir, 'my-plugin');
     fs.mkdirSync(pluginDir, { recursive: true });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['open-plugins']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.hint).toBe("Create 'plugin.json' to satisfy the 'open-plugins' target.");
   });
@@ -1398,7 +1578,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     createMinimalPlugin(pluginDir, 'my-plugin', ['claude']);
     write(pluginDir, '.plugin/plugin.json', { schemaVersion: '0.1', name: 'my-plugin' });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['claude']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['claude']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('envelope-adherence');
     expect(findings[0]?.severity).toBe('soft');
@@ -1410,7 +1590,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     write(pluginDir, 'plugin.json', { $schema: MANIFEST_SCHEMA, name: 'my-plugin' });
     fs.mkdirSync(path.join(pluginDir, '.plugin'), { recursive: true });
 
-    const findings = validateEnvelopeAdherence(pluginDir, ['open-plugins']);
+    const findings = validateEnvelopeAdherence(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.severity).toBe('soft');
   });
@@ -1419,7 +1599,7 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     const pluginDir = path.join(tmpDir, 'bar');
     write(pluginDir, 'plugin.json', { $schema: MANIFEST_SCHEMA, name: 'foo' });
 
-    const findings = validateNameConsistency(pluginDir, ['open-plugins']);
+    const findings = validateNameConsistency(pluginDir, pluginConfig(['open-plugins']), reader);
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('name-consistency');
     expect(findings[0]?.message).toContain("Root 'plugin.json' has name 'foo'");
@@ -1430,7 +1610,9 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
     const pluginDir = path.join(tmpDir, 'bar');
     write(pluginDir, '.plugin/plugin.json', { $schema: MANIFEST_SCHEMA, name: 'foo' });
 
-    expect(validateNameConsistency(pluginDir, ['open-plugins'])).toStrictEqual([]);
+    expect(
+      validateNameConsistency(pluginDir, pluginConfig(['open-plugins']), reader),
+    ).toStrictEqual([]);
   });
 
   it('checks version consistency against the root plugin.json', async () => {
@@ -1442,7 +1624,11 @@ describe('Open Plugins layout (Agent Plugins 1.0.0)', () => {
       version: '0.9.0',
     });
 
-    const findings = await validateVersionConsistency(pluginDir, ['open-plugins']);
+    const findings = validateVersionConsistency(
+      pluginDir,
+      await loadPluginConfig(pluginDir, reader),
+      reader,
+    );
     expect(findings).toHaveLength(1);
     expect(findings[0]?.code).toBe('version-consistency');
     expect(findings[0]?.severity).toBe('hard');
@@ -1469,7 +1655,7 @@ describe('validatePerTargetSchemas() — Kiro mcp.json server entries (legacy PO
 
   /** Findings other than the soft notice that POWER.md is the legacy power format. */
   function nonLegacyFindings(pluginDir: string): Finding[] {
-    return validatePerTargetSchemas(pluginDir, ['kiro']).filter(
+    return validatePerTargetSchemas(pluginDir, pluginConfig(['kiro']), reader).filter(
       (f) => !(f.severity === 'soft' && f.message.includes('legacy Kiro power format')),
     );
   }
@@ -1515,7 +1701,7 @@ describe('validatePerTargetSchemas() — Kiro mcp.json server entries (legacy PO
       mcpServers: { local: { command: 'node' } },
     });
 
-    const findings = validatePerTargetSchemas(pluginDir, ['kiro']);
+    const findings = validatePerTargetSchemas(pluginDir, pluginConfig(['kiro']), reader);
     expect(findings.some((f) => f.code === 'schema-invalid' && f.severity === 'hard')).toBe(true);
   });
 
@@ -1524,14 +1710,14 @@ describe('validatePerTargetSchemas() — Kiro mcp.json server entries (legacy PO
       both: { command: 'node', url: 'https://mcp.example.com/mcp' },
     });
 
-    const findings = validatePerTargetSchemas(pluginDir, ['kiro']);
+    const findings = validatePerTargetSchemas(pluginDir, pluginConfig(['kiro']), reader);
     expect(findings.some((f) => f.code === 'schema-invalid' && f.severity === 'hard')).toBe(true);
   });
 
   it('still rejects the Agent Plugins per-server type key, which Kiro does not document', () => {
     const pluginDir = kiroPluginWithServers({ local: { type: 'stdio', command: 'node' } });
 
-    const findings = validatePerTargetSchemas(pluginDir, ['kiro']);
+    const findings = validatePerTargetSchemas(pluginDir, pluginConfig(['kiro']), reader);
     expect(findings.some((f) => f.code === 'schema-invalid' && f.severity === 'hard')).toBe(true);
   });
 });
@@ -1550,8 +1736,8 @@ describe('validatePerTargetSchemas() — stale Claude hooks marker', () => {
     write(pluginDir, '.claude-plugin/plugin.json', JSON.stringify({ name: 'demo' }));
     write(pluginDir, 'hooks/hooks.json.generated', sidecarContent('hooks/claude.yaml', '0.0.0'));
 
-    const stale = validatePerTargetSchemas(pluginDir, ['claude']).filter((f) =>
-      f.message.includes('hooks.json.generated'),
+    const stale = validatePerTargetSchemas(pluginDir, pluginConfig(['claude']), reader).filter(
+      (f) => f.message.includes('hooks.json.generated'),
     );
     expect(stale).toHaveLength(1);
     expect(stale[0]?.severity).toBe('hard');
@@ -1559,7 +1745,7 @@ describe('validatePerTargetSchemas() — stale Claude hooks marker', () => {
     // A marker another tool wrote is not this toolkit's to report.
     write(pluginDir, 'hooks/hooks.json.generated', 'someone else\n');
     expect(
-      validatePerTargetSchemas(pluginDir, ['claude']).filter((f) =>
+      validatePerTargetSchemas(pluginDir, pluginConfig(['claude']), reader).filter((f) =>
         f.message.includes('hooks.json.generated'),
       ),
     ).toStrictEqual([]);

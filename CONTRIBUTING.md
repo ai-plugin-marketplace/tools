@@ -21,6 +21,12 @@ pnpm run fix:format   # auto-format everything
 pnpm run fix:lint-ts  # auto-fix lint across packages
 ```
 
+The workspace `test` and `check` commands build core from the local `origin/main` ref in a
+temporary worktree for the compiled build outcome tests. Run `git fetch origin main` to refresh
+that ref. The CLI parity tests use the CLI compiled in the same checkout. CI requires the
+baseline. Local runs from source archives, without the ref, or without Git on PATH report
+why parity was skipped.
+
 A **pre-commit hook** (husky + lint-staged) auto-formats staged files and runs ESLint `--fix`
 before each commit. If the hook fails, fix the reported issues then re-stage and retry.
 

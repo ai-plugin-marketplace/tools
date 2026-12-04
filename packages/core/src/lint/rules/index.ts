@@ -1,6 +1,6 @@
 /** All rules the engine knows about, migrated-legacy and new. */
 
-import type { Rule } from '../types.js';
+import type { InternalRule, PluginRuleContext } from '../types.js';
 import { brokenFileRefRule } from './broken-file-ref.js';
 import { duplicateComponentNameRule } from './duplicate-component-name.js';
 import { invalidMatcherRule } from './invalid-matcher.js';
@@ -28,22 +28,13 @@ import {
 import { unknownHookEventRule } from './unknown-hook-event.js';
 import { unpublishedSkillReferenceRule } from './unpublished-skill-reference.js';
 
-// Re-exported for `pipeline/validate.ts`'s direct-rule-invocation wiring; the four new §3.2
-// rules (brokenFileRefRule et al.) are consumed only via `PER_PLUGIN_RULES` (below) and directly
-// by their own module's tests, so they are intentionally not re-exported here.
+// Rules the lint engine runs outside its plugin and repo rule lists.
 export {
-  defaultMarketplaceNameRule,
-  envelopeAdherenceRule,
   envelopeShapeRule,
-  frontmatterParsesRule,
   marketplaceRegistrationRule,
   mcpKeySyncRule,
   nameConsistencyRule,
-  pluginFreshnessRule,
-  registryFreshnessRule,
-  rootArtifactFreshnessRule,
   targetSchemaRule,
-  unpublishedSkillInstallableRule,
   versionConsistencyRule,
 };
 
@@ -63,7 +54,7 @@ export {
  * double-report against the registry-freshness-owned diagnostic when `aipm.workspace.ts` is
  * present).
  */
-export const PER_PLUGIN_RULES: readonly Rule[] = [
+export const PER_PLUGIN_RULES: readonly InternalRule<PluginRuleContext>[] = [
   envelopeAdherenceRule,
   frontmatterParsesRule,
   pluginFreshnessRule,
@@ -75,7 +66,7 @@ export const PER_PLUGIN_RULES: readonly Rule[] = [
 ];
 
 /** Rules scoped to the whole repo, run once (not per plugin). */
-export const REPO_SCOPED_RULES: readonly Rule[] = [
+export const REPO_SCOPED_RULES: readonly InternalRule[] = [
   defaultMarketplaceNameRule,
   registryFreshnessRule,
   rootArtifactFreshnessRule,
@@ -93,7 +84,7 @@ export const REPO_SCOPED_RULES: readonly Rule[] = [
  * assembled superset. Backs `registeredRuleIds()` (`registered-rules.ts`), which `--rule
  * <id>=<severity>` typo-detection (L-D6) needs the full registry for.
  */
-export const ALL_RULES: readonly Rule[] = [
+export const ALL_RULES: readonly InternalRule<PluginRuleContext>[] = [
   envelopeShapeRule,
   targetSchemaRule,
   ...PER_PLUGIN_RULES,

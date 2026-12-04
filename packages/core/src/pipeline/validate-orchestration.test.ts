@@ -111,7 +111,7 @@ describeMaybe('runValidate — cross-target consistency (§10.1 step 4)', () => 
     repo = synthPluginRepo(ALL_SYNTH_TARGETS, (pluginDir) => {
       const extPath = path.join(pluginDir, 'gemini-extension.json');
       const ext = JSON.parse(fs.readFileSync(extPath, 'utf-8')) as Record<string, unknown>;
-      ext.name = 'totally-different-name';
+      ext['name'] = 'totally-different-name';
       fs.writeFileSync(extPath, JSON.stringify(ext, null, 2) + '\n', 'utf-8');
     });
     await runBuild(repo.repoRoot);
@@ -130,7 +130,7 @@ describeMaybe('runValidate — cross-target consistency (§10.1 step 4)', () => 
     repo = synthPluginRepo(['claude'], (pluginDir) => {
       const cur = path.join(pluginDir, '.cursor-plugin', 'plugin.json');
       const obj = JSON.parse(fs.readFileSync(cur, 'utf-8')) as Record<string, unknown>;
-      obj.name = 'mismatch';
+      obj['name'] = 'mismatch';
       fs.writeFileSync(cur, JSON.stringify(obj, null, 2) + '\n', 'utf-8');
     });
     await runBuild(repo.pluginDir);
@@ -145,7 +145,7 @@ describeMaybe('runValidate — cross-target consistency (§10.1 step 4)', () => 
     repo = synthPluginRepo(ALL_SYNTH_TARGETS, (pluginDir) => {
       const extPath = path.join(pluginDir, 'gemini-extension.json');
       const ext = JSON.parse(fs.readFileSync(extPath, 'utf-8')) as Record<string, unknown>;
-      ext.version = '9.9.9';
+      ext['version'] = '9.9.9';
       fs.writeFileSync(extPath, JSON.stringify(ext, null, 2) + '\n', 'utf-8');
     });
     await runBuild(repo.repoRoot);
@@ -163,7 +163,7 @@ describeMaybe('runValidate — cross-target consistency (§10.1 step 4)', () => 
     repo = synthPluginRepo(['claude'], (pluginDir) => {
       const cur = path.join(pluginDir, '.cursor-plugin', 'plugin.json');
       const obj = JSON.parse(fs.readFileSync(cur, 'utf-8')) as Record<string, unknown>;
-      obj.version = '9.9.9';
+      obj['version'] = '9.9.9';
       fs.writeFileSync(cur, JSON.stringify(obj, null, 2) + '\n', 'utf-8');
     });
     await runBuild(repo.pluginDir);

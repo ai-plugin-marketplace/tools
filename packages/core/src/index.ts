@@ -19,6 +19,7 @@ export type {
   AipmWorkspaceInput,
 } from './config.js';
 
+export { buildWithOutcome } from './pipeline/build-outcome.js';
 export {
   build,
   validate,
@@ -58,6 +59,8 @@ export type {
   TargetId,
   AddTargetOutcome,
   BuildOptions,
+  BuildOutcome,
+  BuildFreshnessIoFinding,
   BuildResult,
   GeneratedFile,
   GeneratedFileTarget,

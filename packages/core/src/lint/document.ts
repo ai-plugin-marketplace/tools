@@ -124,7 +124,7 @@ export function parseJsonDocument(path: string, text: string): JsonDocument {
   });
   let doc: JsonDocument;
   try {
-    doc = { format: 'json', path, text, value: JSON.parse(text) as unknown };
+    doc = { format: 'json', path, text, value: JSON.parse(text) };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     doc = { format: 'json', path, text, value: undefined, parseError: message };
@@ -146,7 +146,7 @@ export function parseYamlDocumentFile(path: string, text: string): YamlDocument 
       parseError: cstDoc.errors[0]?.message ?? 'YAML parse error',
     };
   } else {
-    doc = { format: 'yaml', path, text, value: cstDoc.toJS() as unknown };
+    doc = { format: 'yaml', path, text, value: cstDoc.toJS() };
   }
   internalTrees.set(doc, cstDoc);
   return doc;
@@ -188,7 +188,7 @@ export function parseFrontmatterDocument(
       text,
       yamlText,
       yamlOffset,
-      value: cstDoc.toJS() as unknown,
+      value: cstDoc.toJS(),
     };
   }
   internalTrees.set(doc, cstDoc);
@@ -215,9 +215,8 @@ export function rangeForPath(
   const internal = internalTrees.get(doc);
 
   if (doc.format === 'json') {
-    if (internal === undefined) return undefined;
-    const tree = internal as jsonc.Node;
-    const node = jsonc.findNodeAtLocation(tree, [...issuePath]);
+    if (internal === undefined || 'getIn' in internal) return undefined;
+    const node = jsonc.findNodeAtLocation(internal, [...issuePath]);
     if (node === undefined) return undefined;
     return {
       start: offsetToPosition(doc.text, node.offset),
@@ -227,22 +226,28 @@ export function rangeForPath(
 
   // yaml / frontmatter: resolve against the CST document, then map the (yaml-text-relative)
   // offsets back onto the full file text.
-  if (internal === undefined) return undefined;
-  const cstDoc = internal as YamlCstDocument;
+  if (internal === undefined || !('getIn' in internal)) return undefined;
   let node: unknown;
   try {
-    node = cstDoc.getIn([...issuePath], true);
+    node = internal.getIn([...issuePath], true);
   } catch {
     return undefined;
   }
-  const range = (node as { range?: readonly number[] } | null)?.range;
-  if (range === undefined) return undefined;
+  if (
+    typeof node !== 'object' ||
+    node === null ||
+    !('range' in node) ||
+    !Array.isArray(node.range)
+  ) {
+    return undefined;
+  }
+  const range: unknown[] = node.range;
   const baseOffset = doc.format === 'frontmatter' ? doc.yamlOffset : 0;
   // yaml's Node#range is [start, valueEnd, end] — `end` (index 2) extends past the value to
   // include trailing whitespace/comments consumed while scanning; `valueEnd` (index 1) is the
   // exact end of the value itself, which is what callers expect a "tight" Range to mean here.
   const [startOffset, valueEndOffset] = range;
-  if (startOffset === undefined || valueEndOffset === undefined) return undefined;
+  if (typeof startOffset !== 'number' || typeof valueEndOffset !== 'number') return undefined;
   return {
     start: offsetToPosition(doc.text, baseOffset + startOffset),
     end: offsetToPosition(doc.text, baseOffset + valueEndOffset),

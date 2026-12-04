@@ -1,3 +1,4 @@
+import { createValidationReader } from '../../pipeline/repository-fs.js';
 /**
  * Positive/negative tests for the published-surface boundary rules (#118):
  * `unpublished-skill-installable`, `published-skill-internal`, `plugin-self-containment`,
@@ -21,7 +22,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { runValidate } from '../../pipeline/validate.js';
 import { createRuleContext } from '../context.js';
 import { registeredRuleIds } from '../registered-rules.js';
-import type { RuleContext } from '../types.js';
 import { pluginSelfContainmentRule } from './plugin-self-containment.js';
 import {
   publishedSkillInternalRule,
@@ -64,7 +64,7 @@ function writePublishedPlugin(plugin: string, skillBody?: string): void {
 }
 
 /** Repo-level context, as `lint()`/`validate()` build for repo-scoped rules. */
-function repoCtx(): RuleContext {
+function repoCtx() {
   const pluginsDir = path.join(repoRoot, 'plugins');
   const allPluginDirs = fs.existsSync(pluginsDir)
     ? fs.readdirSync(pluginsDir).map((name) => path.join(pluginsDir, name))
@@ -75,18 +75,20 @@ function repoCtx(): RuleContext {
     distDir: path.join(repoRoot, 'dist'),
     envelope: [],
     allPluginDirs,
-    workspace: undefined,
+    workspaceConfig: undefined,
+    fs: createValidationReader(),
     ci: false,
   });
 }
 
-function pluginCtx(plugin: string): RuleContext {
+function pluginCtx(plugin: string) {
   return createRuleContext({
     pluginDir: path.join(repoRoot, 'plugins', plugin),
     repoRoot,
     distDir: path.join(repoRoot, 'dist'),
     envelope: ['claude'],
-    workspace: undefined,
+    workspaceConfig: undefined,
+    fs: createValidationReader(),
     ci: false,
   });
 }

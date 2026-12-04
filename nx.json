@@ -40,7 +40,7 @@
     },
     "check:api-report": {
       "dependsOn": ["check:typecheck"],
-      "inputs": ["production", "^production"],
+      "inputs": ["production", "^production", "{projectRoot}/docs/**/*"],
       "cache": true
     },
     "test": {
@@ -56,7 +56,11 @@
         "{workspaceRoot}/vitest.config.ts",
         "{workspaceRoot}/.github/template-repo.rev",
         { "env": "AIPM_TEMPLATE_REPO" },
-        { "env": "AIPM_REQUIRE_TEMPLATE" }
+        { "env": "AIPM_REQUIRE_TEMPLATE" },
+        "{workspaceRoot}/.github/with-main-core.mjs",
+        { "env": "AIPM_MAIN_CORE_REVISION" },
+        { "env": "AIPM_REQUIRE_MAIN_PARITY" },
+        { "env": "CI" }
       ],
       "cache": true
     },

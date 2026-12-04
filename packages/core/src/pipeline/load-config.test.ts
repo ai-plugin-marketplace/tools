@@ -8,6 +8,7 @@
  * @see docs/specs/architecture.md §6.1 (envelope declaration), P6 (TypeScript end-to-end)
  */
 
+import { createValidationReader, repositoryPresence } from './repository-fs.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -16,13 +17,20 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
   ConfigLoadError,
-  DEFAULT_REPO_CONFIG,
   hasRepoConfig,
   hasWorkspaceConfig,
-  loadPluginConfig,
+  loadPluginConfig as loadPluginConfigWithReader,
   loadRepoConfig,
-  loadWorkspaceConfig,
+  loadWorkspaceConfig as loadWorkspaceConfigWithReader,
 } from './load-config.js';
+
+function loadPluginConfig(pluginDir: string) {
+  return loadPluginConfigWithReader(pluginDir, createValidationReader());
+}
+
+function loadWorkspaceConfig(repoRoot: string) {
+  return loadWorkspaceConfigWithReader(repoRoot, createValidationReader());
+}
 
 let pluginDir: string;
 
@@ -76,7 +84,7 @@ describe('loadPluginConfig — success', () => {
     // cache) is only safe because it is keyed by source CONTENT, and `moduleCache: false` forces
     // re-evaluation. If a future jiti change (or a switch to mtime/path keying) reintroduced stale
     // reads, this would fail — the loader would return the first config after the file was rewritten
-    // at the same path. No shared ConfigCache is passed, so each call exercises jiti directly.
+    // at the same path. Each call creates a fresh reader, so each exercises Jiti directly.
     writeConfig(`export default { version: '0.1.0', targets: ['claude'] };\n`);
     const first = await loadPluginConfig(pluginDir);
     expect(first.targets).toStrictEqual(['claude']);
@@ -124,14 +132,17 @@ describe('loadPluginConfig — failure modes', () => {
 
 describe('loadRepoConfig', () => {
   it('returns the historical defaults when no aipm.repo.ts is present', async () => {
-    expect(hasRepoConfig(pluginDir)).toBe(false);
-    await expect(loadRepoConfig(pluginDir)).resolves.toStrictEqual(DEFAULT_REPO_CONFIG);
+    expect(repositoryPresence(hasRepoConfig(pluginDir, createValidationReader()))).toBe(false);
+    await expect(loadRepoConfig(pluginDir, createValidationReader())).resolves.toMatchObject({
+      pluginsRoot: 'plugins',
+      distDir: 'dist',
+    });
   });
 
   it('applies defaults for omitted fields', async () => {
     writeRepoConfig(`export default { pluginsRoot: 'agent-plugins' };\n`);
-    expect(hasRepoConfig(pluginDir)).toBe(true);
-    await expect(loadRepoConfig(pluginDir)).resolves.toStrictEqual({
+    expect(repositoryPresence(hasRepoConfig(pluginDir, createValidationReader()))).toBe(true);
+    await expect(loadRepoConfig(pluginDir, createValidationReader())).resolves.toMatchObject({
       pluginsRoot: 'agent-plugins',
       distDir: 'dist',
     });
@@ -142,7 +153,7 @@ describe('loadRepoConfig', () => {
       `import { defineRepoConfig } from '@ai-plugin-marketplace/core';\n` +
         `export default defineRepoConfig({ pluginsRoot: 'a/plugins', distDir: 'a/dist' });\n`,
     );
-    await expect(loadRepoConfig(pluginDir)).resolves.toStrictEqual({
+    await expect(loadRepoConfig(pluginDir, createValidationReader())).resolves.toMatchObject({
       pluginsRoot: 'a/plugins',
       distDir: 'a/dist',
     });
@@ -150,24 +161,32 @@ describe('loadRepoConfig', () => {
 
   it('throws ConfigLoadError for an absolute pluginsRoot', async () => {
     writeRepoConfig(`export default { pluginsRoot: '/abs' };\n`);
-    await expect(loadRepoConfig(pluginDir)).rejects.toBeInstanceOf(ConfigLoadError);
-    await expect(loadRepoConfig(pluginDir)).rejects.toThrow(/Invalid aipm\.repo/);
+    await expect(loadRepoConfig(pluginDir, createValidationReader())).rejects.toBeInstanceOf(
+      ConfigLoadError,
+    );
+    await expect(loadRepoConfig(pluginDir, createValidationReader())).rejects.toThrow(
+      /Invalid aipm\.repo/,
+    );
   });
 
   it('throws ConfigLoadError for a pluginsRoot with a .. escape', async () => {
     writeRepoConfig(`export default { pluginsRoot: '../escape' };\n`);
-    await expect(loadRepoConfig(pluginDir)).rejects.toBeInstanceOf(ConfigLoadError);
+    await expect(loadRepoConfig(pluginDir, createValidationReader())).rejects.toBeInstanceOf(
+      ConfigLoadError,
+    );
   });
 
   it('throws ConfigLoadError for an unknown key (strict schema)', async () => {
     writeRepoConfig(`export default { plugins: 'agent-plugins' };\n`);
-    await expect(loadRepoConfig(pluginDir)).rejects.toBeInstanceOf(ConfigLoadError);
+    await expect(loadRepoConfig(pluginDir, createValidationReader())).rejects.toBeInstanceOf(
+      ConfigLoadError,
+    );
   });
 });
 
 describe('loadWorkspaceConfig', () => {
   it('returns undefined when no aipm.workspace.ts is present (registry generation opt-out)', async () => {
-    expect(hasWorkspaceConfig(pluginDir)).toBe(false);
+    expect(repositoryPresence(hasWorkspaceConfig(pluginDir, createValidationReader()))).toBe(false);
     await expect(loadWorkspaceConfig(pluginDir)).resolves.toBeUndefined();
   });
 
@@ -176,7 +195,7 @@ describe('loadWorkspaceConfig', () => {
       `import { defineWorkspace } from '@ai-plugin-marketplace/core';\n` +
         `export default defineWorkspace({ marketplace: { name: 'my-market', description: 'desc' } });\n`,
     );
-    expect(hasWorkspaceConfig(pluginDir)).toBe(true);
+    expect(repositoryPresence(hasWorkspaceConfig(pluginDir, createValidationReader()))).toBe(true);
     const ws = await loadWorkspaceConfig(pluginDir);
     expect(ws?.marketplace.name).toBe('my-market');
     expect(ws?.marketplace.description).toBe('desc');

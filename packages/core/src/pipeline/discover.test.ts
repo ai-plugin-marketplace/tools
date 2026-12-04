@@ -4,14 +4,19 @@
  * @see docs/specs/architecture.md §8.1 ("Why one build signature"), §3.2 (topology)
  */
 
+import { createValidationReader } from './repository-fs.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { discoverPlugins } from './discover.js';
+import { discoverPlugins as discoverPluginsWithReader } from './discover.js';
 import { ConfigLoadError } from './load-config.js';
+
+function discoverPlugins(pluginDir: string) {
+  return discoverPluginsWithReader(pluginDir, createValidationReader());
+}
 
 let root: string;
 

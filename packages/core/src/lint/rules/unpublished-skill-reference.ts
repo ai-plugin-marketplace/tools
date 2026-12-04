@@ -16,11 +16,15 @@
  * @see docs/specs/lint-engine.md §3.2, L-D7, L-D13
  */
 
-import * as fs from 'node:fs';
+import {
+  getRepositoryDocumentRead,
+  repositoryText,
+  repositoryPresence,
+} from '../../pipeline/repository-fs.js';
 import * as path from 'node:path';
 import { offsetToPosition } from '../document.js';
 import { classifyRepoSkills } from '../skill-classification.js';
-import type { Diagnostic, Rule, RuleContext } from '../types.js';
+import type { Diagnostic, InternalRuleContext, InternalRule } from '../types.js';
 import { candidateRelPaths } from './broken-file-ref.js';
 import { docsUrlFor } from './docs-url.js';
 
@@ -40,7 +44,7 @@ function wholeNameMatcher(name: string): RegExp {
   return new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`);
 }
 
-export const unpublishedSkillReferenceRule: Rule = {
+export const unpublishedSkillReferenceRule = {
   meta: {
     id: RULE_ID,
     category: 'correctness',
@@ -50,16 +54,18 @@ export const unpublishedSkillReferenceRule: Rule = {
     // "Unpublished" is defined against the aipm plugins root — aipm-repo only.
     appliesTo: ['aipm-repo'],
   },
-  async check(ctx: RuleContext): Promise<Diagnostic[]> {
-    const skills = await classifyRepoSkills(ctx);
+  async check(ctx: InternalRuleContext): Promise<Diagnostic[]> {
+    const { fs } = ctx;
+    const skills = await classifyRepoSkills(ctx.repoRoot, ctx.distDir, ctx.fs, ctx.scannedFiles);
     if (skills === undefined) return [];
 
+    const classified = skills;
     const publishedNames = new Set(
-      skills.filter((s) => s.skillClass === 'published').map((s) => s.name),
+      classified.filter((s) => s.skillClass === 'published').map((s) => s.name),
     );
     const unpublishedNames = [
       ...new Set(
-        skills
+        classified
           .filter((s) => s.skillClass === 'unpublished' && !publishedNames.has(s.name))
           .map((s) => s.name),
       ),
@@ -69,13 +75,14 @@ export const unpublishedSkillReferenceRule: Rule = {
 
     const diagnostics: Diagnostic[] = [];
     for (const pluginDir of ctx.allPluginDirs) {
-      for (const rel of candidateRelPaths(pluginDir)) {
+      for (const rel of candidateRelPaths(pluginDir, fs)) {
         if (!rel.endsWith('.md')) continue;
         const absPath = path.join(pluginDir, rel);
-        if (!fs.existsSync(absPath)) continue;
+        if (!repositoryPresence(fs.existsSync(absPath))) continue;
         // Prefer the document layer (scan-scope accounting); a file without frontmatter has no
         // document, so read it directly.
-        const text = ctx.getDocument(absPath)?.text ?? fs.readFileSync(absPath, 'utf-8');
+        const { source } = getRepositoryDocumentRead(fs, absPath, ctx.scannedFiles);
+        const text = repositoryText(source ?? fs.readFileSync(absPath, 'utf-8'));
         const file = path.relative(ctx.repoRoot, absPath).split(path.sep).join('/');
 
         for (const { name, re } of matchers) {
@@ -99,4 +106,4 @@ export const unpublishedSkillReferenceRule: Rule = {
     }
     return diagnostics;
   },
-};
+} satisfies InternalRule;

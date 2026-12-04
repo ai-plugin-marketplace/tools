@@ -18,7 +18,14 @@
  */
 
 import { createHash } from 'node:crypto';
-import * as fs from 'node:fs';
+import {
+  repositoryFs as fs,
+  repositoryPresence,
+  repositoryText,
+  parseRepositoryJson,
+  type RepositoryText,
+} from './repository-fs.js';
+import { isRepositoryObject } from './repository-input.js';
 import * as path from 'node:path';
 
 import { buildManagedScaffoldFiles } from './init-template.js';
@@ -58,25 +65,31 @@ export function serializeScaffoldSidecar(entries: readonly SidecarEntry[]): stri
 function readSidecar(repoRoot: string): Map<string, string> {
   const map = new Map<string, string>();
   const abs = sidecarPath(repoRoot);
-  if (!fs.existsSync(abs)) return map;
+  if (!repositoryPresence(fs.existsSync(abs))) return map;
 
   // Read errors (permissions, transient I/O) propagate — they are real operational problems, not a
   // "malformed sidecar" we should silently swallow. Only a JSON parse failure is tolerated.
   const raw = fs.readFileSync(abs, 'utf-8');
-  let parsed: { files?: unknown };
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw) as { files?: unknown };
+    parsed = parseRepositoryJson(raw);
   } catch {
     // A malformed sidecar is treated as absent: every managed file becomes "untracked" and must
     // either already match the current render (adopted) or be resolved via --force.
     return map;
   }
 
-  if (Array.isArray(parsed.files)) {
-    for (const rawEntry of parsed.files) {
-      const entry = rawEntry as Partial<SidecarEntry>;
-      if (typeof entry.path === 'string' && typeof entry.hash === 'string') {
-        map.set(entry.path, entry.hash);
+  if (parsed === null) throw new TypeError("Cannot read properties of null (reading 'files')");
+  if (isRepositoryObject(parsed) && Array.isArray(parsed['files'])) {
+    const entries: unknown[] = parsed['files'];
+    for (const entry of entries) {
+      if (entry === null) throw new TypeError("Cannot read properties of null (reading 'path')");
+      if (
+        isRepositoryObject(entry) &&
+        typeof entry['path'] === 'string' &&
+        typeof entry['hash'] === 'string'
+      ) {
+        map.set(entry['path'], entry['hash']);
       }
     }
   }
@@ -88,7 +101,7 @@ export interface ManagedFileDecisionInput {
   /** Canonical content the toolkit would render for this file. */
   render: string;
   /** Current on-disk content, or `null` when the file is missing. */
-  current: string | null;
+  current: RepositoryText | null;
   /** Hash recorded in the sidecar for this file, or `null` when untracked. */
   recordedHash: string | null;
   /** Whether `--force` was given. */
@@ -124,7 +137,7 @@ export function decideManagedFile(input: ManagedFileDecisionInput): ManagedFileD
 
   if (current === null) return { status: 'recreated', write: true, recordHash: renderHash };
 
-  const currentHash = hashScaffoldContent(current);
+  const currentHash = hashScaffoldContent(repositoryText(current));
   if (currentHash === renderHash)
     return { status: 'unchanged', write: false, recordHash: renderHash };
 
@@ -170,7 +183,7 @@ export function runRefreshScaffold(repoRoot: string, opts: RefreshOptions = {}):
 
   for (const file of buildManagedScaffoldFiles()) {
     const abs = path.join(resolved, file.path);
-    const current = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf-8') : null;
+    const current = repositoryPresence(fs.existsSync(abs)) ? fs.readFileSync(abs, 'utf-8') : null;
     const recordedHash = recorded.get(file.path) ?? null;
 
     const decision = decideManagedFile({ render: file.content, current, recordedHash, force });

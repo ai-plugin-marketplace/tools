@@ -1,3 +1,4 @@
+import { rethrowRepositoryInternalError } from './repository-input.js';
 /**
  * Build orchestrator (§5.2).
  *
@@ -16,7 +17,23 @@
  * @see docs/specs/architecture.md §5.2 (build phase), §5.4 (phase invariants), §7.2, §10.5
  */
 
-import * as fs from 'node:fs';
+import {
+  parseRepositorySentinel,
+  nextRepositoryReadPhase,
+  requireRepositoryReader,
+  requireObservingRepositoryReader,
+  type ObservingRepositoryFs,
+  repositoryText,
+  type RepositoryBytes,
+  repositoryPresence,
+  repositoryListing,
+  repositoryOptional,
+  repositoryPath,
+  repositoryStat,
+  parseRepositoryJson,
+  createValidationReader,
+  type InvocationRepositoryFs,
+} from './repository-fs.js';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -37,25 +54,29 @@ import {
   serializeClaudeHooksJson,
 } from '@ai-plugin-marketplace/normalizer';
 
-import type { AipmWorkspace } from '../config.js';
+import { type ValidatedPluginConfig, type ValidatedWorkspaceConfig } from '../config.js';
 
-import { discoverPlugins } from './discover.js';
+import {
+  loadRegistryPlugins,
+  discoverPlugins,
+  type RegistryPluginInfo,
+  type RegistryPlugins,
+} from './discover.js';
 import {
   assertGeneratorNotDowngraded,
   getGeneratorVersion,
-  type StampedArtifact,
+  stampedArtifact,
+  type ArtifactStamp,
 } from './generator-version.js';
-import { createConfigCache, loadPluginConfig, loadWorkspaceConfig } from './load-config.js';
-import type { ConfigCache } from './load-config.js';
+import { loadPluginConfig, loadWorkspaceConfig } from './load-config.js';
 import {
   applyJsonSentinel,
   isToolkitSentinelFor,
-  readSentinelVersion,
   sidecarContent,
   sidecarPath,
+  type SentinelMode,
 } from './sentinel.js';
-import type { SentinelMode } from './sentinel.js';
-import { runValidate } from './validate.js';
+import { runValidationPhase } from './validate.js';
 import type {
   BuildOptions,
   BuildResult,
@@ -63,6 +84,7 @@ import type {
   GeneratedFile,
   GeneratedFileTarget,
   TargetId,
+  ValidationResult,
 } from './types.js';
 
 // ---------------------------------------------------------------------------
@@ -95,10 +117,13 @@ export interface PluginHookArtifact {
 }
 
 /** First existing hooks YAML candidate (`claude.yaml`, then `claude.yml`), or `undefined`. */
-function findHooksYaml(pluginDir: string): { absPath: string; source: string } | undefined {
+function findHooksYaml(
+  pluginDir: string,
+  fs: InvocationRepositoryFs,
+): { absPath: string; source: string } | undefined {
   for (const name of ['claude.yaml', 'claude.yml']) {
     const absPath = path.join(pluginDir, 'hooks', name);
-    if (fs.existsSync(absPath)) {
+    if (repositoryPresence(fs.existsSync(absPath))) {
       return { absPath, source: `hooks/${name}` };
     }
   }
@@ -134,29 +159,31 @@ function findHooksYaml(pluginDir: string): { absPath: string; source: string } |
  * payload adapter are pure executable scripts and carry no inline sentinel — their companion
  * `.generated` sidecars do.
  *
- * The `version` parameter is the `@ai-plugin-marketplace/core` version stamped into every
- * sentinel-carrying artifact (§4.3.1); it defaults to the installed core version. Both `runBuild`
+ * The installed `@ai-plugin-marketplace/core` version is stamped into every
+ * sentinel-carrying artifact (§4.3.1). Both `runBuild`
  * (writing) and the freshness check (comparing) derive artifacts here, so the stamp cannot drift.
  *
  * @throws {Error} If the hooks YAML is malformed or fails the Claude hooks schema.
  */
 export function computePluginHookArtifacts(
   pluginDir: string,
-  envelope: readonly TargetId[],
-  version: string = getGeneratorVersion(),
-): PluginHookArtifact[] {
-  const yaml = findHooksYaml(pluginDir);
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
+): readonly PluginHookArtifact[] {
+  requireRepositoryReader(fs);
+  const version = getGeneratorVersion(fs);
+  const yaml = findHooksYaml(pluginDir, fs);
   if (!yaml) return [];
 
-  const envelopeSet = new Set(envelope);
+  const envelopeSet = new Set(config.targets);
   const artifacts: PluginHookArtifact[] = [];
-  const yamlContent = fs.readFileSync(yaml.absPath, 'utf-8');
+  const yamlContent = repositoryText(fs.readFileSync(yaml.absPath, 'utf-8'));
 
   // Parsed+validated once, up front, regardless of envelope: `hooks/claude.yaml` is always
   // authored in the Claude Code dialect (this module's own doc), so this is the single source of
   // truth both for gating payload-adapter emission below (issue #58 nit 1) and, when 'claude' is
   // declared, for `hooks/hooks.json` — the YAML is never parsed twice.
-  const parsed = parseClaudeHooksYaml(yamlContent);
+  const parsed = fs.runNormalizer(yaml.absPath, () => parseClaudeHooksYaml(yamlContent));
   const hasHooks = Object.keys(parsed.hooks).length > 0;
 
   // Payload adapter (docs/specs/payload-adapter.md §11, D10): emitted whenever a plugin authors a
@@ -208,26 +235,23 @@ export function computePluginHookArtifacts(
       target: 'claude',
       // Only `hooks` is written: `schemaVersion` is a source-only key, and Claude hosts reject any
       // top-level key in this file beyond $schema, description and hooks.
-      expectedContent: serializeClaudeHooksJson({ hooks: parsed.hooks }),
+      expectedContent: fs.runNormalizer(yaml.absPath, () =>
+        serializeClaudeHooksJson({ hooks: parsed.hooks }),
+      ),
     });
   }
 
   if (envelopeSet.has('cursor')) {
-    // The Cursor transform returns a serialized string; parse it back to an object so the
-    // sentinel sits at the top level. applyJsonSentinel re-serializes 2-space + newline,
-    // matching the transform's own format, so the body round-trips byte-for-byte.
-    const cursorJson = convertClaudeHooksYamlToCursorJson(yamlContent);
-    const cursorObj = JSON.parse(cursorJson) as unknown;
-    // "Has a gating hook?" is derived from the just-parsed converted document (a non-empty gating
-    // Cursor event key), so the source YAML is parsed exactly ONCE for Cursor — no redundant
-    // re-parse (spec §3.3).
-    const hasGatingHook = cursorDocHasGatingHook(cursorObj);
+    const cursorJson = fs.runNormalizer(yaml.absPath, () =>
+      convertClaudeHooksYamlToCursorJson(yamlContent),
+    );
+    const cursorDoc: unknown = JSON.parse(cursorJson);
     artifacts.push({
       absPath: path.join(pluginDir, 'hooks', 'cursor.json'),
       source: yaml.source,
       sentinelMode: 'json-field',
       target: 'cursor',
-      expectedContent: applyJsonSentinel(cursorObj, yaml.source, version),
+      expectedContent: applyJsonSentinel(cursorDoc, yaml.source, version),
     });
 
     // Controller-hook shim (cursor-controller-shim.md §3.3/§3.4): when ≥1 gating-event hook is
@@ -235,7 +259,7 @@ export function computePluginHookArtifacts(
     // runner plus its `.generated` sidecar sentinel (the .mjs is pure executable JS — the strict
     // format can't host an inline sentinel, so the sidecar carrier holds it). Both are compared
     // byte-for-byte by the freshness check. No shim files when no gating-event hook exists.
-    if (hasGatingHook) {
+    if (fs.runNormalizer(yaml.absPath, () => cursorDocHasGatingHook(cursorDoc))) {
       const shimAbsPath = path.join(pluginDir, 'hooks', CURSOR_SHIM_FILENAME);
       artifacts.push({
         absPath: shimAbsPath,
@@ -257,54 +281,31 @@ export function computePluginHookArtifacts(
   return artifacts;
 }
 
-/**
- * The set of `dist/**` bundle trees a plugin's envelope produces. Each entry names the absolute
- * destination directory and a `regenerate` closure that rebuilds the tree into an arbitrary
- * directory — used both to emit the real bundle (build) and to regenerate into a temp dir for
- * the byte-parity freshness compare (§10.5). Bundles are sentinel-less by design.
- */
+/** A Gemini or Kiro bundle derived from the plugin's envelope. */
 export interface DistBundle {
-  target: TargetId;
-  /** Absolute destination directory under `dist/`. */
-  destDir: string;
-  /** Rebuild the bundle into `into` (clears `into` first, per the bundlers' contract). */
-  regenerate: (into: string) => void;
+  readonly pluginDir: string;
+  readonly target: 'gemini' | 'kiro';
+  readonly destDir: string;
 }
 
-/**
- * Compute the `dist/**` bundles a plugin's envelope produces, **without writing**. Shared by
- * build (calls `regenerate(destDir)`) and freshness (calls `regenerate(tempDir)` then compares).
- */
+function regenerateBundle(bundle: DistBundle, into: string, fs: InvocationRepositoryFs): void {
+  const generate = bundle.target === 'gemini' ? bundleGeminiPlugin : bundleKiroPlugin;
+  fs.runNormalizer(bundle.pluginDir, () => generate(bundle.pluginDir, into));
+}
+
+/** Describe the plugin's bundles without writing them. */
 export function computeDistBundles(
   pluginDir: string,
   distDir: string,
-  envelope: readonly TargetId[],
+  config: ValidatedPluginConfig,
 ): DistBundle[] {
-  const pluginName = path.basename(pluginDir);
-  const envelopeSet = new Set(envelope);
-  const bundles: DistBundle[] = [];
-
-  if (envelopeSet.has('gemini')) {
-    bundles.push({
-      target: 'gemini',
-      destDir: path.join(distDir, 'gemini', pluginName),
-      regenerate: (into) => {
-        bundleGeminiPlugin(pluginDir, into);
-      },
-    });
-  }
-
-  if (envelopeSet.has('kiro')) {
-    bundles.push({
-      target: 'kiro',
-      destDir: path.join(distDir, 'kiro', pluginName),
-      regenerate: (into) => {
-        bundleKiroPlugin(pluginDir, into);
-      },
-    });
-  }
-
-  return bundles;
+  return (['gemini', 'kiro'] as const)
+    .filter((target) => config.targets.includes(target))
+    .map((target) => ({
+      pluginDir,
+      target,
+      destDir: path.join(distDir, target, path.basename(pluginDir)),
+    }));
 }
 
 // TODO(spec §4.3): sidecar sentinels for strict-schema dist artifacts (Gemini
@@ -316,40 +317,15 @@ export function computeDistBundles(
 // ---------------------------------------------------------------------------
 
 /**
- * One discovered plugin's contribution to registry generation. The repo-level
- * {@link computeRegistryArtifacts} step assembles these (loading each plugin's `aipm.config.ts`
- * for `description`/`keywords` and its envelope) so the registry generator never re-reads disk.
- */
-export interface RegistryPluginInfo {
-  /** Plugin directory basename (the registry entry `name`). */
-  name: string;
-  /**
-   * The plugin directory relative to the repo root, `./`-prefixed and POSIX-separated (e.g.
-   * `./plugins/<name>`). This is the registry entry's `source` (string for Claude/Cursor, the
-   * `source.path` for Codex). Honors a relocated `pluginsRoot`.
-   */
-  source: string;
-  /** The plugin's declared support envelope (`config.targets`). */
-  envelope: readonly TargetId[];
-  /** Optional one-line description from `aipm.config.ts`; maps to the entry `description`/`tags` host. */
-  description?: string;
-  /** Optional keywords from `aipm.config.ts`; maps to the entry `tags` (Claude/Cursor). */
-  keywords?: readonly string[];
-}
-
-/**
  * A generated marketplace registry file. Like `dist/` bundles, registries are **sentinel-less**:
  * the host schemas are strict and there is no companion sidecar, so freshness is a whole-file
  * regenerate-and-byte-compare against `expectedContent`. Both `runBuild` (which writes the bytes)
  * and the freshness check (which compares disk to the bytes) derive these from one place.
  */
-export interface RegistryArtifact {
-  /** The registry-backed target this file serves. */
-  target: TargetId;
-  /** Absolute path of the registry file (always at the repo root). */
-  absPath: string;
-  /** Exact bytes the build writes (2-space JSON + trailing newline). */
-  expectedContent: string;
+interface RegistryArtifact {
+  readonly target: TargetId;
+  readonly absPath: string;
+  readonly expectedContent: string;
 }
 
 /** The registry-backed targets, ordered. Open Plugins' registry lives at the **repo root** (spec
@@ -376,8 +352,8 @@ const REGISTRY_REL_PATHS: Record<RegistryTarget, readonly string[]> = {
 const ROOT_REGISTRY_TARGETS = ['open-plugins'] as const satisfies readonly RegistryTarget[];
 
 /** Whether a registry-backed target's `marketplace.json` lives at the repo root (collision-guarded). */
-export function isRootRegistryTarget(target: TargetId): boolean {
-  return (ROOT_REGISTRY_TARGETS as readonly TargetId[]).includes(target);
+function isRootRegistryTarget(target: TargetId): boolean {
+  return ROOT_REGISTRY_TARGETS.some((registryTarget) => registryTarget === target);
 }
 
 /**
@@ -421,7 +397,7 @@ function serializeRegistry(obj: unknown): string {
  * (never serialized as `undefined`).
  */
 function buildStringSourceRegistry(
-  workspace: AipmWorkspace,
+  workspace: ValidatedWorkspaceConfig,
   plugins: readonly RegistryPluginInfo[],
 ): Record<string, unknown> {
   const { marketplace } = workspace;
@@ -434,8 +410,8 @@ function buildStringSourceRegistry(
   }
   registry['plugins'] = plugins.map((p) => {
     const entry: Record<string, unknown> = { name: p.name, source: p.source };
-    if (p.description !== undefined) entry['description'] = p.description;
-    if (p.keywords !== undefined) entry['tags'] = [...p.keywords];
+    if (p.config.description !== undefined) entry['description'] = p.config.description;
+    if (p.config.keywords !== undefined) entry['tags'] = [...p.config.keywords];
     return entry;
   });
   return registry;
@@ -448,7 +424,7 @@ function buildStringSourceRegistry(
  * `'Productivity'` (design spec §"Codex").
  */
 function buildCodexRegistry(
-  workspace: AipmWorkspace,
+  workspace: ValidatedWorkspaceConfig,
   plugins: readonly RegistryPluginInfo[],
 ): Record<string, unknown> {
   const { marketplace } = workspace;
@@ -472,7 +448,7 @@ function buildCodexRegistry(
  * path (OP-D4).
  */
 function buildOpenPluginsRegistry(
-  workspace: AipmWorkspace,
+  workspace: ValidatedWorkspaceConfig,
   plugins: readonly RegistryPluginInfo[],
 ): Record<string, unknown> {
   const { marketplace } = workspace;
@@ -482,11 +458,17 @@ function buildOpenPluginsRegistry(
   }
   registry['plugins'] = plugins.map((p) => {
     const entry: Record<string, unknown> = { name: p.name, source: p.source };
-    if (p.description !== undefined) entry['description'] = p.description;
-    if (p.keywords !== undefined) entry['keywords'] = [...p.keywords];
+    if (p.config.description !== undefined) entry['description'] = p.config.description;
+    if (p.config.keywords !== undefined) entry['keywords'] = [...p.config.keywords];
     return entry;
   });
   return registry;
+}
+
+type RegistryArtifacts = readonly RegistryArtifact[];
+
+export function vendorRegistryArtifacts(registries: RegistryArtifacts) {
+  return registries.filter((registry) => !isRootRegistryTarget(registry.target));
 }
 
 /**
@@ -497,8 +479,8 @@ function buildOpenPluginsRegistry(
  * A registry file is produced for each registry-backed target (`claude` → `.claude-plugin/`,
  * `cursor` → `.cursor-plugin/`, `codex` → `.agents/plugins/`, `open-plugins` → repo-root
  * `marketplace.json`) that appears in **at least one** plugin's envelope. Each registry lists
- * exactly the plugins whose envelope includes that target, in the order given (callers pass plugins
- * sorted by discovery). Registries are sentinel-less.
+ * exactly the plugins whose envelope includes that target, in discovery order. Registries are
+ * sentinel-less.
  *
  * The repo-root Open Plugins registry is byte-computed here like any other, but its WRITING is
  * routed through the collision-guarded generated-root sidecar path (OP-D5/VT-4) by the callers.
@@ -509,13 +491,13 @@ function buildOpenPluginsRegistry(
  */
 export function computeRegistryArtifacts(
   repoRoot: string,
-  plugins: readonly RegistryPluginInfo[],
-  workspace: AipmWorkspace,
-): RegistryArtifact[] {
+  plugins: RegistryPlugins,
+  workspace: ValidatedWorkspaceConfig,
+): RegistryArtifacts {
   const artifacts: RegistryArtifact[] = [];
 
   for (const target of REGISTRY_TARGETS) {
-    const members = plugins.filter((p) => p.envelope.includes(target));
+    const members = plugins.filter((p) => p.config.targets.includes(target));
     if (members.length === 0) continue; // no plugin declares this target → no registry file
 
     const obj =
@@ -533,34 +515,6 @@ export function computeRegistryArtifacts(
   }
 
   return artifacts;
-}
-
-/**
- * Assemble the {@link RegistryPluginInfo} for every discovered plugin under `repoRoot`, loading
- * each plugin's `aipm.config.ts` for its envelope, description, and keywords. Shared by `runBuild`
- * and the freshness check so both feed `computeRegistryArtifacts` identical input.
- *
- * @param repoRoot - Absolute repo root (the base for the `./`-prefixed `source`).
- * @param pluginDirs - Absolute plugin directories (already discovery-sorted).
- */
-export async function collectRegistryPlugins(
-  repoRoot: string,
-  pluginDirs: readonly string[],
-  cache?: ConfigCache,
-): Promise<RegistryPluginInfo[]> {
-  const infos: RegistryPluginInfo[] = [];
-  for (const pluginDir of pluginDirs) {
-    const config = await loadPluginConfig(pluginDir, cache);
-    const source = `./${path.relative(repoRoot, pluginDir).split(path.sep).join('/')}`;
-    infos.push({
-      name: path.basename(pluginDir),
-      source,
-      envelope: config.targets,
-      ...(config.description !== undefined ? { description: config.description } : {}),
-      ...(config.keywords !== undefined ? { keywords: config.keywords } : {}),
-    });
-  }
-  return infos;
 }
 
 // ---------------------------------------------------------------------------
@@ -592,12 +546,16 @@ export function rootManifestPath(repoRoot: string): string {
  * at a throwaway temp directory — never the repo root or any real dir. Mirrors the
  * `regenerate`/temp pattern used by {@link computeDistBundles}.
  */
-function bundleHostToTemp(host: SingleArtifactHost, pluginDir: string): string {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `aipm-root-${host}-`));
+function bundleHostToTemp(
+  host: SingleArtifactHost,
+  pluginDir: string,
+  fs: InvocationRepositoryFs,
+): string {
+  const tempDir = repositoryPath(fs.mkdtempSync(path.join(os.tmpdir(), `aipm-root-${host}-`)));
   if (host === 'gemini') {
-    bundleGeminiPlugin(pluginDir, tempDir);
+    fs.runNormalizer(pluginDir, () => bundleGeminiPlugin(pluginDir, tempDir));
   } else {
-    bundleKiroPlugin(pluginDir, tempDir);
+    fs.runNormalizer(pluginDir, () => bundleKiroPlugin(pluginDir, tempDir));
   }
   return tempDir;
 }
@@ -609,12 +567,9 @@ function bundleHostToTemp(host: SingleArtifactHost, pluginDir: string): string {
  * (`open-plugins`). Collision suppression and sidecar attribution key on `owner`.
  */
 interface RootArtifactFile {
-  /** Repo-root-relative POSIX path (e.g. `gemini-extension.json`, `commands/foo.toml`, `marketplace.json`). */
-  relPath: string;
-  /** The target this file belongs to (a single-artifact host or a repo-root registry target). */
-  owner: TargetId;
-  /** Exact bytes to write at the repo root. */
-  content: Buffer;
+  readonly relPath: string;
+  readonly owner: TargetId;
+  readonly content: Buffer | RepositoryBytes;
 }
 
 /**
@@ -623,14 +578,13 @@ interface RootArtifactFile {
  * `single-artifact-host` findings for hosts that more than one plugin declared (whose root artifact
  * is suppressed).
  */
-export interface RootArtifacts {
-  /** Files to write at the repo root (empty if no host is emittable). */
-  files: RootArtifactFile[];
-  /** Repo-root-relative POSIX paths the toolkit generated this run (the tracked set). Sorted. */
-  trackedPaths: string[];
-  /** Hard `single-artifact-host` findings — one per host declared by more than one plugin. */
-  findings: Finding[];
+interface RootArtifacts {
+  readonly files: readonly RootArtifactFile[];
+  readonly trackedPaths: readonly string[];
+  readonly findings: readonly Finding[];
 }
+
+type PriorRootOwnership = readonly string[];
 
 /**
  * Derive the repo-root registry files ({@link ROOT_REGISTRY_TARGETS}) from already-computed registry
@@ -638,9 +592,9 @@ export interface RootArtifacts {
  * path as the single-artifact-host root files (OP-D5/VT-4), so a pre-existing foreign root
  * `marketplace.json` raises `root-artifact-collision` and is never overwritten or orphan-removed.
  */
-export function rootRegistryArtifactFiles(
+function rootRegistryArtifactFiles(
   repoRoot: string,
-  registries: readonly RegistryArtifact[],
+  registries: RegistryArtifacts,
 ): RootArtifactFile[] {
   return registries
     .filter((r) => isRootRegistryTarget(r.target))
@@ -658,12 +612,11 @@ export function rootRegistryArtifactFiles(
  */
 export function mergeRootArtifacts(
   base: RootArtifacts,
-  registryFiles: readonly RootArtifactFile[],
+  repoRoot: string,
+  registries: RegistryArtifacts,
 ): RootArtifacts {
-  const files = [...base.files, ...registryFiles];
-  const trackedPaths = [
-    ...new Set([...base.trackedPaths, ...registryFiles.map((f) => f.relPath)]),
-  ].sort();
+  const files = [...base.files, ...rootRegistryArtifactFiles(repoRoot, registries)];
+  const trackedPaths = [...new Set([...base.trackedPaths, ...files.map((f) => f.relPath)])].sort();
   return { files, trackedPaths, findings: base.findings };
 }
 
@@ -709,15 +662,17 @@ function singleArtifactHostFinding(
  */
 export function computeRootArtifacts(
   repoRoot: string,
-  plugins: readonly RegistryPluginInfo[],
-  _workspace: AipmWorkspace,
+  plugins: RegistryPlugins,
+  _workspace: ValidatedWorkspaceConfig,
+  fs: InvocationRepositoryFs,
 ): RootArtifacts {
+  requireRepositoryReader(fs);
   const files: RootArtifactFile[] = [];
   const trackedPaths = new Set<string>();
   const findings: Finding[] = [];
 
   for (const host of SINGLE_ARTIFACT_HOSTS) {
-    const declarers = plugins.filter((p) => p.envelope.includes(host));
+    const declarers = plugins.filter((p) => p.config.targets.includes(host));
     if (declarers.length === 0) continue; // no plugin declares this host → nothing to emit
     if (declarers.length > 1) {
       // N>1 gate: ambiguous owner. Suppress emission and flag.
@@ -738,8 +693,8 @@ export function computeRootArtifacts(
 
     let tempDir: string | undefined;
     try {
-      tempDir = bundleHostToTemp(host, pluginDir);
-      for (const rel of collectFilesRelative(tempDir)) {
+      tempDir = bundleHostToTemp(host, pluginDir, fs);
+      for (const rel of repositoryListing(fs.listFilesRelative(tempDir))) {
         // Tracked set is POSIX-separated (stable across platforms; the freshness oracle and
         // sidecar compare against this exact form).
         const relPosix = rel.split(path.sep).join('/');
@@ -751,7 +706,7 @@ export function computeRootArtifacts(
         });
       }
     } finally {
-      if (tempDir !== undefined && fs.existsSync(tempDir)) {
+      if (tempDir !== undefined && repositoryPresence(fs.existsSync(tempDir))) {
         fs.rmSync(tempDir, { recursive: true });
       }
     }
@@ -785,22 +740,24 @@ function rootCollisionFinding(owner: TargetId, relPath: string): Finding {
  * never collides. Collision is evaluated PER OWNER: if any of an owner's files collide, that owner
  * is suppressed entirely (no partial writes) and a single finding names the first offending path.
  *
- * Returns the collision findings plus the set of owners that collided (so the caller can skip
- * writing/tracking their files). Pure — no I/O beyond `existsSync`.
+ * Returns the collision findings plus the set of owners that collided so the caller can skip
+ * writing and tracking their files.
  */
 export function detectRootCollisions(
   repoRoot: string,
   artifacts: RootArtifacts,
-  priorTracked: readonly string[],
+  prior: PriorRootOwnership,
+  fs: InvocationRepositoryFs,
 ): { findings: Finding[]; collidedOwners: Set<TargetId> } {
-  const priorSet = new Set(priorTracked);
+  requireRepositoryReader(fs);
+  const priorSet = new Set(prior);
   const findings: Finding[] = [];
   const collidedOwners = new Set<TargetId>();
 
   for (const file of artifacts.files) {
-    if (collidedOwners.has(file.owner)) continue; // already flagged this owner's first collision
+    if (collidedOwners.has(file.owner)) continue;
     const abs = path.join(repoRoot, ...file.relPath.split('/'));
-    if (fs.existsSync(abs) && !priorSet.has(file.relPath)) {
+    if (repositoryPresence(fs.existsSync(abs)) && !priorSet.has(file.relPath)) {
       findings.push(rootCollisionFinding(file.owner, file.relPath));
       collidedOwners.add(file.owner);
     }
@@ -813,7 +770,7 @@ export function detectRootCollisions(
     if (collidedOwners.has(file.owner)) continue;
     const shadow = ROOT_SHADOWED_BY[file.relPath];
     if (shadow === undefined || emitted.has(shadow) || priorSet.has(shadow)) continue;
-    if (fs.existsSync(path.join(repoRoot, ...shadow.split('/')))) {
+    if (repositoryPresence(fs.existsSync(path.join(repoRoot, ...shadow.split('/'))))) {
       findings.push({
         severity: 'hard',
         code: 'root-artifact-collision',
@@ -856,40 +813,30 @@ export function serializeRootManifest(trackedPaths: readonly string[]): string {
  * treated as "nothing tracked yet" (a clean first build), and the collision guard then protects any
  * pre-existing root files. POSIX-separated paths are returned as-is.
  */
-export function readRootManifestPaths(repoRoot: string): string[] {
+export function readRootOwnership(
+  repoRoot: string,
+  fs: InvocationRepositoryFs,
+): PriorRootOwnership {
+  requireRepositoryReader(fs);
+
   const manifestPath = rootManifestPath(repoRoot);
-  if (!fs.existsSync(manifestPath)) return [];
+  if (!repositoryPresence(fs.existsSync(manifestPath))) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as unknown;
+    const parsed = parseRepositoryJson(fs.readFileSync(manifestPath, 'utf-8'));
     if (
       typeof parsed === 'object' &&
       parsed !== null &&
       'paths' in parsed &&
-      Array.isArray((parsed as { paths: unknown }).paths)
+      Array.isArray(parsed.paths)
     ) {
-      const { paths } = parsed as { paths: unknown[] };
+      const paths: unknown[] = parsed.paths;
       return paths.filter((p): p is string => typeof p === 'string');
     }
-  } catch {
+  } catch (error) {
+    rethrowRepositoryInternalError(error);
     // Corrupt sidecar → treat as nothing tracked; the collision guard protects existing files.
   }
   return [];
-}
-
-/** Collect every file path under `dir`, relative to `dir`. Returns `[]` if `dir` is absent. */
-export function collectFilesRelative(dir: string): string[] {
-  if (!fs.existsSync(dir)) return [];
-  const out: string[] = [];
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) {
-      for (const sub of collectFilesRelative(path.join(dir, entry.name))) {
-        out.push(path.join(entry.name, sub));
-      }
-    } else {
-      out.push(entry.name);
-    }
-  }
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -897,7 +844,7 @@ export function collectFilesRelative(dir: string): string[] {
 // ---------------------------------------------------------------------------
 
 /** Write a file ensuring its parent directory exists. */
-function writeFileEnsuringDir(absPath: string, content: string): void {
+function writeFileEnsuringDir(absPath: string, content: string, fs: InvocationRepositoryFs): void {
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
   fs.writeFileSync(absPath, content, 'utf-8');
 }
@@ -912,13 +859,14 @@ function writeFileEnsuringDir(absPath: string, content: string): void {
 function assertHookArtifactsInsidePlugin(
   pluginDir: string,
   hookArtifacts: readonly PluginHookArtifact[],
+  fs: InvocationRepositoryFs,
 ): void {
   const plugin = path.basename(pluginDir);
   // `.native` returns the on-disk spelling, so case-insensitive aliases compare equal.
-  const realPlugin = fs.realpathSync.native(pluginDir);
+  const realPlugin = repositoryPath(fs.realpathSync.native(pluginDir));
   for (const dir of new Set(hookArtifacts.map((a) => path.dirname(a.absPath)))) {
-    if (!fs.existsSync(dir)) continue;
-    const rel = path.relative(realPlugin, fs.realpathSync.native(dir));
+    if (!repositoryPresence(fs.existsSync(dir))) continue;
+    const rel = path.relative(realPlugin, repositoryPath(fs.realpathSync.native(dir)));
     if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       throw new Error(
         `${plugin}: ${path.relative(pluginDir, dir)}/ resolves outside the plugin directory, so ` +
@@ -927,13 +875,11 @@ function assertHookArtifactsInsidePlugin(
     }
   }
   for (const { absPath } of hookArtifacts) {
-    const stat = fs.lstatSync(absPath, { throwIfNoEntry: false });
-    if (stat !== undefined && !stat.isFile()) {
-      throw new Error(
-        `${plugin}: ${path.relative(pluginDir, absPath)} is not a regular file, so aipm build will ` +
-          `not write to it. Replace it with a regular file (or remove it) and rebuild.`,
-      );
-    }
+    fs.requireRegularFileEntry(
+      absPath,
+      `${plugin}: ${path.relative(pluginDir, absPath)} is not a regular file, so aipm build will ` +
+        `not write to it. Replace it with a regular file (or remove it) and rebuild.`,
+    );
   }
 }
 
@@ -943,15 +889,17 @@ function assertHookArtifactsInsidePlugin(
  * build trusts: a truncated marker would make the build refuse its own output. An unchanged file
  * is left alone, and a replaced one keeps its permission bits.
  */
-function writeFileReplacing(absPath: string, content: string): void {
-  const existing = fs.statSync(absPath, { throwIfNoEntry: false });
-  if (existing !== undefined && fs.readFileSync(absPath, 'utf-8') === content) return;
+function writeFileReplacing(absPath: string, content: string, fs: InvocationRepositoryFs): void {
+  const previous = repositoryOptional(fs.statSync(absPath, { throwIfNoEntry: false }));
+  const existing = previous === undefined ? undefined : repositoryStat(previous);
+  if (existing !== undefined && repositoryText(fs.readFileSync(absPath, 'utf-8')) === content)
+    return;
   fs.mkdirSync(path.dirname(absPath), { recursive: true });
   const temp = `${absPath}.${String(process.pid)}.${randomUUID()}.tmp`;
   // `wx` creates the temporary file or fails, so cleanup only ever removes a file this call made.
   // Writing through that descriptor works even when the mode is read-only. A new file gets the
   // usual umask-filtered mode; a replaced one gets the old file's exact mode.
-  const fd = fs.openSync(temp, 'wx', existing?.mode ?? 0o666);
+  const fd = fs.openSync(temp, 'wx', existing === undefined ? 0o666 : existing.mode);
   try {
     try {
       fs.writeFileSync(fd, content, 'utf-8');
@@ -984,13 +932,19 @@ function writeFileReplacing(absPath: string, content: string): void {
 function assertClaudeHooksFileOwned(
   pluginDir: string,
   hookArtifacts: readonly PluginHookArtifact[],
+  fs: InvocationRepositoryFs,
 ): void {
   const hooksJson = path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME);
   if (!hookArtifacts.some((a) => a.absPath === hooksJson)) return;
   const sidecar = sidecarPath(hooksJson);
   const plugin = path.basename(pluginDir);
-  if (fs.existsSync(sidecar)) {
-    if (isToolkitSentinelFor(fs.readFileSync(sidecar, 'utf-8'), 'sidecar', CLAUDE_HOOKS_SOURCES)) {
+  if (repositoryPresence(fs.existsSync(sidecar))) {
+    if (
+      isToolkitSentinelFor(
+        parseRepositorySentinel(fs.readFileSync(sidecar, 'utf-8'), 'sidecar'),
+        CLAUDE_HOOKS_SOURCES,
+      )
+    ) {
       return;
     }
     throw new Error(
@@ -998,9 +952,12 @@ function assertClaudeHooksFileOwned(
         `overwrite it. Remove or rename it, then rebuild.`,
     );
   }
-  if (!fs.existsSync(hooksJson)) return;
+  if (!repositoryPresence(fs.existsSync(hooksJson))) return;
   if (
-    isToolkitSentinelFor(fs.readFileSync(hooksJson, 'utf-8'), 'json-field', CLAUDE_HOOKS_SOURCES)
+    isToolkitSentinelFor(
+      parseRepositorySentinel(fs.readFileSync(hooksJson, 'utf-8'), 'json-field'),
+      CLAUDE_HOOKS_SOURCES,
+    )
   ) {
     return;
   }
@@ -1017,27 +974,26 @@ function assertClaudeHooksFileOwned(
 async function buildOnePlugin(
   pluginDir: string,
   distDir: string,
-  cache?: ConfigCache,
+  fs: InvocationRepositoryFs,
 ): Promise<BuildResult> {
   const start = performance.now();
   const pluginName = path.basename(pluginDir);
 
-  const config = await loadPluginConfig(pluginDir, cache);
-  const envelope = config.targets;
+  const config = await loadPluginConfig(pluginDir, fs);
 
   const artifacts: GeneratedFile[] = [];
 
   // ── In-plugin-dir generated hook JSONs (sentinel-carrying) ────────────────
-  const hookArtifacts = computePluginHookArtifacts(pluginDir, envelope);
-  assertHookArtifactsInsidePlugin(pluginDir, hookArtifacts);
-  assertClaudeHooksFileOwned(pluginDir, hookArtifacts);
+  const hookArtifacts = computePluginHookArtifacts(pluginDir, config, fs);
+  assertHookArtifactsInsidePlugin(pluginDir, hookArtifacts, fs);
+  assertClaudeHooksFileOwned(pluginDir, hookArtifacts, fs);
   for (const hookArtifact of hookArtifacts) {
     if (
       hookArtifact.absPath === sidecarPath(path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME))
     ) {
-      writeFileReplacing(hookArtifact.absPath, hookArtifact.expectedContent);
+      writeFileReplacing(hookArtifact.absPath, hookArtifact.expectedContent, fs);
     } else {
-      writeFileEnsuringDir(hookArtifact.absPath, hookArtifact.expectedContent);
+      writeFileEnsuringDir(hookArtifact.absPath, hookArtifact.expectedContent, fs);
     }
     if (hookArtifact.executable) {
       // writeFileSync's mode argument only applies at file creation, so an existing file (e.g. a
@@ -1053,9 +1009,9 @@ async function buildOnePlugin(
   }
 
   // ── dist/** bundle trees (sentinel-less, byte-parity with oracle) ──────────
-  for (const bundle of computeDistBundles(pluginDir, distDir, envelope)) {
-    bundle.regenerate(bundle.destDir);
-    for (const rel of collectFilesRelative(bundle.destDir)) {
+  for (const bundle of computeDistBundles(pluginDir, distDir, config)) {
+    regenerateBundle(bundle, bundle.destDir, fs);
+    for (const rel of repositoryListing(fs.listFilesRelative(bundle.destDir))) {
       artifacts.push({
         path: path.join(bundle.destDir, rel),
         source: pluginName,
@@ -1081,7 +1037,7 @@ async function buildOnePlugin(
 
 /**
  * Scan the EXISTING (committed) sentinel-carrying hook artifacts under each plugin for their
- * stamped generator version (§4.3.1), returning one {@link StampedArtifact} per artifact that
+ * stamped generator version (§4.3.1), returning one {@link ArtifactStamp} per artifact that
  * carries a readable version stamp. Artifacts that are absent, unstamped (produced before version
  * stamping), or whose stamp is unreadable are simply omitted — they impose no downgrade constraint.
  *
@@ -1092,39 +1048,40 @@ async function buildOnePlugin(
 async function collectStampedArtifacts(
   repoRoot: string,
   pluginDirs: readonly string[],
-  cache: ConfigCache,
-): Promise<StampedArtifact[]> {
-  const stamped: StampedArtifact[] = [];
+  fs: InvocationRepositoryFs,
+): Promise<ArtifactStamp[]> {
+  const stamped: ArtifactStamp[] = [];
   for (const pluginDir of pluginDirs) {
-    const config = await loadPluginConfig(pluginDir, cache);
-    let artifacts: PluginHookArtifact[];
+    const config = await loadPluginConfig(pluginDir, fs);
+    let artifacts: readonly PluginHookArtifact[];
     try {
-      artifacts = computePluginHookArtifacts(pluginDir, config.targets);
+      artifacts = computePluginHookArtifacts(pluginDir, config, fs);
     } catch {
-      // A malformed hooks source can't be enumerated; the build itself will surface the error.
+      // Keep scanning plugin configs. Artifact generation surfaces malformed hooks sources.
       continue;
     }
     for (const artifact of artifacts) {
-      if (!fs.existsSync(artifact.absPath)) continue;
+      if (!repositoryPresence(fs.existsSync(artifact.absPath))) continue;
       const onDisk = fs.readFileSync(artifact.absPath, 'utf-8');
-      const version = readSentinelVersion(onDisk, artifact.sentinelMode);
-      if (version === undefined) continue;
-      stamped.push({
-        path: path.relative(repoRoot, artifact.absPath),
-        version,
-      });
+      const stamp = stampedArtifact(
+        path.relative(repoRoot, artifact.absPath),
+        parseRepositorySentinel(onDisk, artifact.sentinelMode),
+      );
+      if (stamp !== undefined) stamped.push(stamp);
     }
     // Earlier toolkit versions stamped the in-plugin Gemini `hooks/hooks.json` inline
     // (`_generated.version`). When this build replaces that file with Claude's hooks, a newer
     // toolkit stamp there must still block an older generator. Another tool's marker is ignored.
     const hooksJson = path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME);
-    if (artifacts.some((a) => a.absPath === hooksJson) && fs.existsSync(hooksJson)) {
+    if (
+      artifacts.some((a) => a.absPath === hooksJson) &&
+      repositoryPresence(fs.existsSync(hooksJson))
+    ) {
       const onDisk = fs.readFileSync(hooksJson, 'utf-8');
-      const version = isToolkitSentinelFor(onDisk, 'json-field', CLAUDE_HOOKS_SOURCES)
-        ? readSentinelVersion(onDisk, 'json-field')
-        : undefined;
-      if (version !== undefined) {
-        stamped.push({ path: path.relative(repoRoot, hooksJson), version });
+      const sentinel = parseRepositorySentinel(onDisk, 'json-field');
+      if (isToolkitSentinelFor(sentinel, CLAUDE_HOOKS_SOURCES)) {
+        const stamp = stampedArtifact(path.relative(repoRoot, hooksJson), sentinel);
+        if (stamp !== undefined) stamped.push(stamp);
       }
     }
   }
@@ -1135,26 +1092,14 @@ async function collectStampedArtifacts(
 // Public entry point
 // ---------------------------------------------------------------------------
 
-/**
- * Build one plugin or every plugin under a repo root (§8.1). `targetPath` is detected as a single
- * plugin directory (contains `aipm.config.ts`) or a repo root (contains a `plugins/` directory).
- *
- * After emitting artifacts, runs `runValidate(targetPath, { skipFreshness: true })` per §5.4. When
- * `opts.failFast` is set and validation reports hard findings, throws an Error summarizing them;
- * otherwise the build results are returned and the caller (CLI) decides the exit code.
- *
- * @param targetPath - Absolute path to a plugin directory or repo root.
- * @param opts - Build options.
- * @returns One `BuildResult` per built plugin (length-1 for single-plugin input).
- * @throws {Error} If `targetPath` is neither a plugin nor a repo root, a config fails to load,
- *   a transform fails, or (when `failFast`) post-build validation reports hard findings.
- */
-export async function runBuild(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
-  const { repoRoot, pluginDirs, distDir } = await discoverPlugins(targetPath);
-
-  // One per-invocation config memo shared across the build loop and registry collection, so each
-  // plugin's aipm.config.ts is transpiled once rather than reloaded per phase (see ConfigCache).
-  const configCache = createConfigCache();
+async function generateAndValidateBuild(
+  targetPath: string,
+  opts: BuildOptions | undefined,
+  fs: InvocationRepositoryFs,
+  results: BuildResult[],
+) {
+  const discovery = await discoverPlugins(targetPath, fs);
+  const { repoRoot, pluginDirs, distDir } = discovery;
 
   // ── Generator-version downgrade guard (§4.3.1) ────────────────────────────
   // BEFORE writing anything, refuse to build if the installed generator is OLDER than the version
@@ -1162,12 +1107,11 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
   // files to the older generator's output. The guard is all-or-nothing: on a refusal nothing is
   // written, so even sentinel-less artifacts (dist/**, registries) are protected from the stale
   // toolkit. Equal-or-newer installs, unstamped/first-time trees, and `--force-downgrade` proceed.
-  const stampedArtifacts = await collectStampedArtifacts(repoRoot, pluginDirs, configCache);
-  assertGeneratorNotDowngraded(getGeneratorVersion(), stampedArtifacts, opts?.forceDowngrade);
+  const stampedArtifacts = await collectStampedArtifacts(repoRoot, pluginDirs, fs);
+  assertGeneratorNotDowngraded(getGeneratorVersion(fs), stampedArtifacts, opts?.forceDowngrade);
 
-  const results: BuildResult[] = [];
   for (const pluginDir of pluginDirs) {
-    results.push(await buildOnePlugin(pluginDir, distDir, configCache));
+    results.push(await buildOnePlugin(pluginDir, distDir, fs));
   }
 
   // ── Marketplace registries (opt-in via aipm.workspace.ts at the repo root) ──
@@ -1178,29 +1122,28 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
   // Re-discovering from `repoRoot` (rather than reusing `pluginDirs`, which holds only the named
   // plugin for single-plugin input) is what makes the registry repo-complete. When no
   // `aipm.workspace.ts` is present, generation does nothing and the registries stay hand-authored.
-  const workspace = await loadWorkspaceConfig(repoRoot);
+  const workspace = await loadWorkspaceConfig(repoRoot, fs);
   if (workspace !== undefined) {
     // For repo-root input, pluginDirs already covers the whole repo — reuse it (and the warm
     // config cache) instead of re-discovering and reloading. Only single-plugin input needs a
     // repo-wide re-scan to make the registry repo-complete.
     const isRepoRoot = path.resolve(targetPath) === repoRoot;
-    const allPluginDirs = isRepoRoot ? pluginDirs : (await discoverPlugins(repoRoot)).pluginDirs;
-    const registryPlugins = await collectRegistryPlugins(repoRoot, allPluginDirs, configCache);
+    const registryDiscovery = isRepoRoot ? discovery : await discoverPlugins(repoRoot, fs);
+    const registryPlugins = await loadRegistryPlugins(registryDiscovery, repoRoot, fs);
     const registries = computeRegistryArtifacts(repoRoot, registryPlugins, workspace);
     // Split vendor-subdirectory registries (written + orphan-swept here, unchanged) from repo-root
     // registries (open-plugins), whose writing/orphan-removal is collision-guarded via the
     // generated-root sidecar below (OP-D5/VT-4) so a foreign root marketplace.json is never touched.
-    const vendorRegistries = registries.filter((r) => !isRootRegistryTarget(r.target));
-    const rootRegistries = registries.filter((r) => isRootRegistryTarget(r.target));
+    const vendorRegistries = vendorRegistryArtifacts(registries);
     const vendorExpectedPaths = new Set(vendorRegistries.map((r) => r.absPath));
     for (const registry of vendorRegistries) {
-      writeFileEnsuringDir(registry.absPath, registry.expectedContent);
+      writeFileEnsuringDir(registry.absPath, registry.expectedContent, fs);
     }
     // Remove ORPHANED vendor registries: a managed vendor `marketplace.json` for a target no longer
     // declared by any plugin (e.g. the last `claude` plugin was dropped). Only the toolkit-managed
     // vendor registry paths are ever touched — repo-root registries are handled by the sidecar path.
     for (const orphan of managedVendorRegistryPaths(repoRoot)) {
-      if (!vendorExpectedPaths.has(orphan) && fs.existsSync(orphan)) {
+      if (!vendorExpectedPaths.has(orphan) && repositoryPresence(fs.existsSync(orphan))) {
         fs.rmSync(orphan);
       }
     }
@@ -1221,12 +1164,13 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
     // refuses to overwrite non-generated root files (OP-D5), and orphan removal is bounded to the
     // prior tracked set recorded in the committed sidecar manifest. Merging the root registries into
     // the same tracked set (option (a)) unifies every repo-root file the toolkit owns.
-    const priorTracked = readRootManifestPaths(repoRoot);
+    const prior = readRootOwnership(repoRoot, fs);
     const root = mergeRootArtifacts(
-      computeRootArtifacts(repoRoot, registryPlugins, workspace),
-      rootRegistryArtifactFiles(repoRoot, rootRegistries),
+      computeRootArtifacts(repoRoot, registryPlugins, workspace, fs),
+      repoRoot,
+      registries,
     );
-    const { collidedOwners } = detectRootCollisions(repoRoot, root, priorTracked);
+    const { collidedOwners } = detectRootCollisions(repoRoot, root, prior, fs);
 
     // The tracked set is only the paths we actually WRITE — files of a collided (suppressed) owner
     // are neither written nor tracked, so orphan removal can never delete an author-owned collider.
@@ -1248,10 +1192,10 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
     // path the toolkit previously created and now owns the right to delete (e.g. the gemini plugin
     // was dropped, or a second gemini plugin disabled emission via the N=1 gate). Bounded strictly
     // to `priorTracked` — we never delete a file we did not previously record as generated.
-    for (const rel of priorTracked) {
+    for (const rel of prior) {
       if (writtenTracked.has(rel)) continue;
       const abs = path.join(repoRoot, ...rel.split('/'));
-      if (fs.existsSync(abs)) fs.rmSync(abs);
+      if (repositoryPresence(fs.existsSync(abs))) fs.rmSync(abs);
     }
 
     // Write/update the sidecar manifest (itself a generated, freshness-checked artifact). When the
@@ -1259,8 +1203,8 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
     // hosts stays free of an empty `.aipm/` dir; otherwise keep it in sync (including emptying it).
     const manifestAbs = rootManifestPath(repoRoot);
     const trackedSorted = [...writtenTracked].sort();
-    if (trackedSorted.length > 0 || fs.existsSync(manifestAbs)) {
-      writeFileEnsuringDir(manifestAbs, serializeRootManifest(trackedSorted));
+    if (trackedSorted.length > 0 || repositoryPresence(fs.existsSync(manifestAbs))) {
+      writeFileEnsuringDir(manifestAbs, serializeRootManifest(trackedSorted), fs);
       // The sidecar spans every emitted owner (gemini/kiro/open-plugins), so it has no single
       // owning target — record it as `'shared'` rather than attributing it to one of the owners.
       // Only when something was emitted this run: when the manifest is being emptied via orphan
@@ -1277,11 +1221,52 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
   // artifacts, so they are fresh by construction; running it would be redundant work.
   // The published-surface boundary check is skipped too: it concerns contributor files outside the
   // plugins, which is `validate`'s business, not a reason for a build to fail.
-  const validation = await runValidate(targetPath, {
+  const postBuildReader = nextRepositoryReadPhase(fs, () => true);
+  return runValidationPhase(targetPath, postBuildReader, {
     skipFreshness: true,
     skipPublishedSurfaceBoundary: true,
   });
-  if (opts?.failFast && !validation.passed) {
+}
+
+/**
+ * Build one plugin or every plugin under a repo root (§8.1). `targetPath` is detected as a single
+ * plugin directory (contains `aipm.config.ts`) or a repo root (contains a `plugins/` directory).
+ *
+ * After emitting artifacts, runs `runValidate(targetPath, { skipFreshness: true })` per §5.4. When
+ * `opts.failFast` is set and validation reports hard findings, throws an Error summarizing them;
+ * otherwise the build results are returned and the caller (CLI) decides the exit code.
+ *
+ * @param targetPath - Absolute path to a plugin directory or repo root.
+ * @param opts - Build options.
+ * @returns One `BuildResult` per built plugin (length-1 for single-plugin input).
+ * @throws {Error} If `targetPath` is neither a plugin nor a repo root, a config fails to load,
+ *   a transform fails, or (when `failFast`) post-build validation reports hard findings.
+ */
+export async function runBuild(targetPath: string, opts?: BuildOptions): Promise<BuildResult[]> {
+  const results: BuildResult[] = [];
+  const validation = await generateAndValidateBuild(
+    targetPath,
+    opts,
+    createValidationReader(),
+    results,
+  );
+  enforceBuildValidation(validation, opts);
+  return results;
+}
+
+export function runBuildWithReader(
+  targetPath: string,
+  fs: ObservingRepositoryFs,
+  opts: BuildOptions | undefined,
+  results: BuildResult[],
+): Promise<ValidationResult> {
+  requireObservingRepositoryReader(fs);
+  return generateAndValidateBuild(targetPath, opts, fs, results);
+}
+
+export function enforceBuildValidation(validation: ValidationResult, opts?: BuildOptions): void {
+  const failFast = Boolean(opts?.failFast);
+  if (failFast && !validation.passed) {
     const hardFindings = validation.findings.filter((f) => f.severity === 'hard');
     const summary = hardFindings
       .map((f) => `  [${f.plugin ?? '?'}] ${f.code}: ${f.message}`)
@@ -1290,8 +1275,6 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
       `Build produced ${String(hardFindings.length)} hard validation finding(s):\n${summary}`,
     );
   }
-
-  return results;
 }
 
 /**
@@ -1299,8 +1282,21 @@ export async function runBuild(targetPath: string, opts?: BuildOptions): Promise
  * responsible for removing it. Used by the freshness check (§10.5) to byte-compare against the
  * on-disk bundle without disturbing it.
  */
-export function regenerateBundleToTemp(bundle: DistBundle): string {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-freshness-'));
-  bundle.regenerate(tempDir);
-  return tempDir;
+export function regenerateBundleToTemp(bundle: DistBundle, fs: InvocationRepositoryFs): string {
+  const dir = repositoryPath(fs.mkdtempSync(path.join(os.tmpdir(), 'aipm-freshness-')));
+  try {
+    regenerateBundle(bundle, dir, fs);
+    return dir;
+  } catch (error) {
+    removeFailedBundle(dir, fs);
+    throw error;
+  }
+}
+
+function removeFailedBundle(dir: string, fs: InvocationRepositoryFs): void {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // Preserve the bundle generation error.
+  }
 }

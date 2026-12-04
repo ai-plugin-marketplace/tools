@@ -16,6 +16,7 @@
  * @see https://agentskills.io/specification (SKILL.md frontmatter)
  */
 
+import { cliTestEnv } from './test-support/test-env.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -53,7 +54,11 @@ interface CliResult {
 }
 
 function runAipm(args: string[], cwd: string): CliResult {
-  const result = spawnSync(process.execPath, [BIN_PATH, ...args], { cwd, encoding: 'utf-8' });
+  const result = spawnSync(process.execPath, [BIN_PATH, ...args], {
+    cwd,
+    encoding: 'utf-8',
+    env: cliTestEnv(),
+  });
   return { code: result.status ?? -1, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -68,7 +73,7 @@ function listOfferedSkills(repo: string): string[] {
   const result = spawnSync(process.execPath, [SKILLS_BIN_PATH, 'add', repo, '--list'], {
     cwd: repo,
     encoding: 'utf-8',
-    env: { ...process.env, DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1', NO_COLOR: '1', CI: '1' },
+    env: cliTestEnv({ DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1', CI: '1' }),
   });
   expect(result.status, `skills CLI failed:\n${result.stdout}\n${result.stderr}`).toBe(0);
   // eslint-disable-next-line no-control-regex -- stripping ANSI escape sequences from CLI output

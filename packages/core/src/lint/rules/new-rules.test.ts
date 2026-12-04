@@ -1,3 +1,4 @@
+import { createValidationReader } from '../../pipeline/repository-fs.js';
 /**
  * Positive/negative tests for the four new §3.2 correctness rules:
  * `broken-file-ref`, `unknown-hook-event`, `invalid-matcher`, `duplicate-component-name`.
@@ -11,7 +12,6 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { createRuleContext } from '../context.js';
-import type { RuleContext } from '../types.js';
 import { brokenFileRefRule } from './broken-file-ref.js';
 import { duplicateComponentNameRule } from './duplicate-component-name.js';
 import { invalidMatcherRule } from './invalid-matcher.js';
@@ -37,13 +37,14 @@ function write(pluginDir: string, rel: string, content: string | object): void {
   );
 }
 
-function makeCtx(pluginDir: string): RuleContext {
+function makeCtx(pluginDir: string) {
   return createRuleContext({
     pluginDir,
     repoRoot: path.dirname(pluginDir),
     distDir: path.join(path.dirname(pluginDir), 'dist'),
     envelope: ['claude'],
-    workspace: undefined,
+    workspaceConfig: undefined,
+    fs: createValidationReader(),
     ci: false,
   });
 }

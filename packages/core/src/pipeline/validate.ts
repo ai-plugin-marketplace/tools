@@ -2,18 +2,38 @@
  * Cross-target validator for the pipeline layer.
  *
  * Implements §10.1 steps 1, 3, 4, and most of 5 (freshness deferred to Stage 5).
- * Step 2 (per-target schema validation) lives in each target's own validate.ts and is
- * not invoked here — this module is concerned only with cross-target consistency.
+ * Step 2 dispatches each declared target to the normalizer's schema validator.
  *
  * @see docs/specs/architecture.md §6, §8.1, §10.1, §10.2
  */
 
-import * as fs from 'node:fs';
+import { rethrowRepositoryInternalError } from './repository-input.js';
+import {
+  parseRepositorySentinel,
+  generatedArtifactMatches,
+  continueAfterRepositoryReadError,
+  isNormalizerError,
+  isRepositoryWriteError,
+  requireObservingRepositoryReader,
+  requireRepositoryReader,
+  type ObservingRepositoryFs,
+  repositoryText,
+  repositoryBytesEqual,
+  repositoryBytesMatchArtifact,
+  repositoryPresence,
+  repositoryListing,
+  repositoryOptional,
+  repositoryDirent,
+  repositoryStat,
+  parseRepositoryJson,
+  parseRepositoryYaml,
+  createValidationReader,
+  type InvocationRepositoryFs,
+  type RepositoryText,
+  type Dirent,
+} from './repository-fs.js';
 import * as path from 'node:path';
-import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
-import { defineConfig } from '../config.js';
-import type { AipmConfigInput } from '../config.js';
 import {
   CLAUDE_HOOKS_FILENAME,
   CLAUDE_HOOKS_SOURCES,
@@ -26,37 +46,34 @@ import {
   validateVercelPlugin,
 } from '@ai-plugin-marketplace/normalizer';
 import {
-  collectFilesRelative,
-  collectRegistryPlugins,
   computeDistBundles,
   computePluginHookArtifacts,
   computeRegistryArtifacts,
   computeRootArtifacts,
   detectRootCollisions,
-  isRootRegistryTarget,
   managedRegistryPaths,
   managedVendorRegistryPaths,
   mergeRootArtifacts,
-  readRootManifestPaths,
+  readRootOwnership,
+  vendorRegistryArtifacts,
   regenerateBundleToTemp,
   rootManifestPath,
-  rootRegistryArtifactFiles,
   serializeRootManifest,
 } from './build.js';
-import type { RegistryArtifact } from './build.js';
-import { discoverPlugins } from './discover.js';
+import { discoverPlugins, loadRegistryPlugins, type Discovery } from './discover.js';
+import { ConfigLoadError, loadPluginConfig, loadWorkspaceConfig } from './load-config.js';
+import type { ValidatedPluginConfig, ValidatedWorkspaceConfig } from '../config.js';
+import { validatePluginConfig } from '../config-validation.js';
 import {
-  ConfigLoadError,
-  createConfigCache,
-  loadPluginConfig,
-  loadWorkspaceConfig,
-} from './load-config.js';
-import type { ConfigCache } from './load-config.js';
-import type { AipmWorkspace } from '../config.js';
-import type { Finding, TargetId, ValidateOptions, ValidationResult } from './types.js';
-import { isToolkitSentinelFor, sidecarPath, withoutGeneratorVersion } from './sentinel.js';
+  type Finding,
+  type TargetId,
+  type ValidateOptions,
+  type ValidationResult,
+} from './types.js';
+import { isToolkitSentinelFor, sidecarPath } from './sentinel.js';
 import { createRuleContext } from '../lint/context.js';
 import { diagnosticToFinding } from '../lint/diagnostic.js';
+import type { Diagnostic, InternalRule, InternalRuleContext } from '../lint/types.js';
 import {
   defaultMarketplaceNameRule,
   envelopeAdherenceRule,
@@ -64,13 +81,15 @@ import {
   marketplaceRegistrationRule,
   mcpKeySyncRule,
   nameConsistencyRule,
+  versionConsistencyRule,
+} from '../lint/rules/legacy-correctness.js';
+import {
   pluginFreshnessRule,
   registryFreshnessRule,
   rootArtifactFreshnessRule,
-  targetSchemaRule,
-  unpublishedSkillInstallableRule,
-  versionConsistencyRule,
-} from '../lint/rules/index.js';
+} from '../lint/rules/legacy-freshness.js';
+import { targetSchemaRule } from '../lint/rules/legacy-schema.js';
+import { unpublishedSkillInstallableRule } from '../lint/rules/skill-internal-marker.js';
 
 // ---------------------------------------------------------------------------
 // Module-level artifact mappings
@@ -79,7 +98,6 @@ import {
 /**
  * Files (relative to pluginDir) that are exclusively owned by a target. If any of these
  * exist on disk for a target NOT in the envelope, that is an adherence violation.
- * Directories are listed without trailing slash; `existsSync` works for either.
  */
 const TARGET_OWNED_ARTIFACTS: Record<TargetId, string[]> = {
   claude: [
@@ -163,10 +181,11 @@ export function hasMinRequiredArtifact(
   pluginDir: string,
   target: TargetId,
   artifact: string,
+  fs: Pick<InvocationRepositoryFs, 'existsSync'>,
 ): boolean {
-  if (fs.existsSync(path.join(pluginDir, artifact))) return true;
+  if (repositoryPresence(fs.existsSync(path.join(pluginDir, artifact)))) return true;
   const legacy = MIN_REQUIRED_LEGACY[target]?.[artifact];
-  return legacy !== undefined && fs.existsSync(path.join(pluginDir, legacy));
+  return legacy !== undefined && repositoryPresence(fs.existsSync(path.join(pluginDir, legacy)));
 }
 
 // ---------------------------------------------------------------------------
@@ -250,11 +269,19 @@ const mcpConfigSchema = z
   })
   .loose();
 
-/** Read and JSON-parse a file, returning undefined on any error. */
-function tryReadJson(filePath: string): unknown {
+/** Read and JSON-parse an optional file, preserving the legacy fallback for invalid JSON. */
+function tryReadJson(filePath: string, fs: InvocationRepositoryFs): unknown {
+  let content: RepositoryText;
   try {
-    return JSON.parse(fs.readFileSync(filePath, 'utf-8')) as unknown;
-  } catch {
+    content = fs.readFileSync(filePath, 'utf-8');
+  } catch (error) {
+    rethrowRepositoryInternalError(error);
+    return undefined;
+  }
+  try {
+    return parseRepositoryJson(content);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
     return undefined;
   }
 }
@@ -263,13 +290,14 @@ function tryReadJson(filePath: string): unknown {
  * Parse YAML frontmatter from a file whose content starts with "---".
  * Returns the frontmatter object (as unknown) or undefined on parse failure.
  */
-function tryParseFrontmatter(filePath: string): unknown {
+function tryParseFrontmatter(filePath: string, fs: InvocationRepositoryFs): unknown {
   try {
     const content = fs.readFileSync(filePath, 'utf-8');
-    const match = /^---\s*\n([\s\S]*?)\n---/m.exec(content);
+    const match = /^---\s*\n([\s\S]*?)\n---/dm.exec(repositoryText(content));
     if (!match) return undefined;
-    return parseYaml(match[1] ?? '') as unknown;
-  } catch {
+    return parseRepositoryYaml(content, ...(match.indices?.[1] ?? ([0, 0] as const)));
+  } catch (error) {
+    rethrowRepositoryInternalError(error);
     return undefined;
   }
 }
@@ -280,7 +308,7 @@ function tryParseFrontmatter(filePath: string): unknown {
  * for frontmatter — and `\r?\n` so CRLF (Windows) checkouts are detected too. Group 1 is the
  * YAML between the fences.
  */
-const FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---/;
+const FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---/d;
 
 /**
  * Strict-parse a file's YAML frontmatter, returning the parse-error message (first line,
@@ -288,19 +316,21 @@ const FRONTMATTER_RE = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)\r?\n---/;
  * file with no leading `---` frontmatter block is treated as "nothing to validate"
  * (undefined) — the presence/shape of required fields is a separate concern handled elsewhere.
  */
-function frontmatterParseError(filePath: string): string | undefined {
-  let content: string;
+function frontmatterParseError(filePath: string, fs: InvocationRepositoryFs): string | undefined {
+  let content: RepositoryText | undefined;
   try {
-    content = fs.readFileSync(filePath, 'utf-8');
+    content = repositoryOptional(fs.readFileIfPresent(filePath, 'utf-8'));
   } catch {
     return undefined;
   }
-  const match = FRONTMATTER_RE.exec(content);
+  if (content === undefined) return undefined;
+  const match = FRONTMATTER_RE.exec(repositoryText(content));
   if (!match) return undefined;
   try {
-    parseYaml(match[1] ?? '');
+    parseRepositoryYaml(content, ...(match.indices?.[1] ?? ([0, 0] as const)));
     return undefined;
   } catch (err) {
+    rethrowRepositoryInternalError(err);
     const message = err instanceof Error ? err.message : String(err);
     return message.split('\n')[0];
   }
@@ -322,45 +352,51 @@ function frontmatterParseError(filePath: string): string | undefined {
  *
  * @see https://yaml.org/spec/1.2.2/#732-block-mappings — why `": "` in a plain scalar parses as a mapping
  */
-export function validateFrontmatterParses(pluginDir: string, pluginName: string): Finding[] {
+export function validateFrontmatterParses(
+  pluginDir: string,
+  pluginName: string,
+  fs: InvocationRepositoryFs,
+): Finding[] {
   // A POWER.md beside a root plugin.json is superseded (Kiro reads plugin.json), so its
   // frontmatter is not loaded and is not checked.
-  const files: string[] = fs.existsSync(path.join(pluginDir, 'plugin.json'))
+  const files: string[] = repositoryPresence(fs.existsSync(path.join(pluginDir, 'plugin.json')))
     ? []
     : [path.join(pluginDir, 'POWER.md')];
 
   // skills/<name>/SKILL.md — one directory level deep, mirroring discovery elsewhere.
   const skillsDir = path.join(pluginDir, 'skills');
-  if (fs.existsSync(skillsDir)) {
-    let entries: fs.Dirent[] = [];
+  if (repositoryPresence(fs.existsSync(skillsDir))) {
+    let entries: readonly Dirent[] = [];
     try {
-      entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+      entries = repositoryListing(fs.readdirSync(skillsDir, { withFileTypes: true }));
     } catch {
       entries = [];
     }
     for (const entry of entries) {
-      if (entry.isDirectory()) files.push(path.join(skillsDir, entry.name, 'SKILL.md'));
+      if (repositoryDirent(entry).directory)
+        files.push(path.join(skillsDir, repositoryDirent(entry).name, 'SKILL.md'));
     }
   }
 
   // agents/*.md and commands/*.md — flat directories of frontmatter-bearing markdown.
   for (const sub of ['agents', 'commands'] as const) {
     const dir = path.join(pluginDir, sub);
-    if (!fs.existsSync(dir)) continue;
-    let entries: fs.Dirent[] = [];
+    if (!repositoryPresence(fs.existsSync(dir))) continue;
+    let entries: readonly Dirent[] = [];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = repositoryListing(fs.readdirSync(dir, { withFileTypes: true }));
     } catch {
       entries = [];
     }
     for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith('.md')) files.push(path.join(dir, entry.name));
+      if (repositoryPresence(fs.isFileEntry(entry, '.md')))
+        files.push(path.join(dir, repositoryDirent(entry).name));
     }
   }
 
   const findings: Finding[] = [];
   for (const file of files) {
-    const error = frontmatterParseError(file);
+    const error = frontmatterParseError(file, fs);
     if (error !== undefined) {
       findings.push(
         hard(
@@ -431,7 +467,8 @@ interface MarketplaceIdentity {
  */
 function resolveMarketplaceIdentity(
   repoRoot: string,
-  workspace: AipmWorkspace | undefined,
+  workspace: ValidatedWorkspaceConfig | undefined,
+  fs: InvocationRepositoryFs,
 ): MarketplaceIdentity {
   if (workspace !== undefined) {
     const { marketplace } = workspace;
@@ -442,8 +479,8 @@ function resolveMarketplaceIdentity(
   }
 
   for (const registryPath of managedRegistryPaths(repoRoot)) {
-    if (!fs.existsSync(registryPath)) continue;
-    const parsed = registryMetadataSchema.safeParse(tryReadJson(registryPath));
+    if (!repositoryPresence(fs.existsSync(registryPath))) continue;
+    const parsed = registryMetadataSchema.safeParse(tryReadJson(registryPath, fs));
     if (!parsed.success) continue;
     const { name, owner } = parsed.data;
     // Only treat this registry as the identity source once it declares a `name` or an `owner.name`;
@@ -470,9 +507,11 @@ function resolveMarketplaceIdentity(
  */
 export function checkDefaultMarketplaceName(
   repoRoot: string,
-  workspace: AipmWorkspace | undefined,
+  workspace: ValidatedWorkspaceConfig | undefined,
+  fs: InvocationRepositoryFs,
 ): Finding[] {
-  const { name, ownerName } = resolveMarketplaceIdentity(repoRoot, workspace);
+  requireRepositoryReader(fs);
+  const { name, ownerName } = resolveMarketplaceIdentity(repoRoot, workspace, fs);
   const findings: Finding[] = [];
 
   if (name !== undefined && PLACEHOLDER_MARKETPLACE_NAMES.has(name)) {
@@ -501,7 +540,7 @@ export function checkDefaultMarketplaceName(
 // ---------------------------------------------------------------------------
 
 /**
- * Validate an already-loaded `aipm.config.ts` value against AipmConfig's Zod schema.
+ * Validate an already-loaded `aipm.config.ts` value against ValidatedPluginConfig's Zod schema.
  * Loading from disk is the pipeline orchestrator's job (Stage 5). Here we only validate shape.
  * Emits `envelope-invalid` findings on malformed input.
  *
@@ -529,9 +568,7 @@ export function zodEnvelopeIssuesToFindings(
 
 export function validateEnvelopeShape(rawConfig: unknown, pluginName: string): Finding[] {
   try {
-    // defineConfig calls aipmConfigSchema.parse() internally — reuses the canonical validator
-    // without requiring a separate export of the Zod schema from config.ts.
-    defineConfig(rawConfig as AipmConfigInput);
+    validatePluginConfig(rawConfig);
     return [];
   } catch (err) {
     // ZodError carries .issues[] with path, code, message
@@ -557,21 +594,20 @@ export function validateEnvelopeShape(rawConfig: unknown, pluginName: string): F
  */
 export function validateEnvelopeAdherence(
   pluginDir: string,
-  envelope: readonly TargetId[],
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
 ): Finding[] {
+  requireRepositoryReader(fs);
   const findings: Finding[] = [];
-  const envelopeSet = new Set(envelope);
+  const envelopeSet = new Set<string>(config.targets);
   const pluginName = path.basename(pluginDir);
 
   // Check owned artifacts for targets NOT in the envelope
-  for (const [target, artifacts] of Object.entries(TARGET_OWNED_ARTIFACTS) as [
-    TargetId,
-    string[],
-  ][]) {
+  for (const [target, artifacts] of Object.entries(TARGET_OWNED_ARTIFACTS)) {
     if (envelopeSet.has(target)) continue;
     for (const artifact of artifacts) {
       const full = path.join(pluginDir, artifact);
-      if (fs.existsSync(full)) {
+      if (repositoryPresence(fs.existsSync(full))) {
         findings.push(
           hard(
             'envelope-adherence',
@@ -587,13 +623,13 @@ export function validateEnvelopeAdherence(
   // Check shared artifacts: must not exist if none of anyOf is in envelope
   for (const { file, anyOf } of SHARED_ARTIFACTS) {
     const full = path.join(pluginDir, file);
-    if (fs.existsSync(full) && !anyOf.some((t) => envelopeSet.has(t))) {
+    if (repositoryPresence(fs.existsSync(full)) && !anyOf.some((t) => envelopeSet.has(t))) {
       findings.push(
         hard(
           'envelope-adherence',
           pluginName,
           `Artifact '${file}' exists but none of [${anyOf.join(', ')}] is in the support envelope.`,
-          sharedArtifactHint(pluginDir, file, anyOf, envelopeSet),
+          sharedArtifactHint(pluginDir, file, anyOf, envelopeSet, fs),
         ),
       );
     }
@@ -603,8 +639,9 @@ export function validateEnvelopeAdherence(
   // Claude Code, Codex and Open Plugins all load by default. Gemini now reads the copy in its dist
   // bundle, and a Claude build replaces this file, so a copy still marked this way is stale.
   const hooksJson = path.join(pluginDir, 'hooks', 'hooks.json');
-  const hooksJsonStat = fs.statSync(hooksJson, { throwIfNoEntry: false });
-  if (hooksJsonStat !== undefined && !hooksJsonStat.isFile()) {
+  const hooksJsonEntry = repositoryOptional(fs.statSync(hooksJson, { throwIfNoEntry: false }));
+  const hooksJsonStat = hooksJsonEntry === undefined ? undefined : repositoryStat(hooksJsonEntry);
+  if (hooksJsonStat !== undefined && !hooksJsonStat.file) {
     findings.push(
       hard(
         'envelope-adherence',
@@ -615,8 +652,11 @@ export function validateEnvelopeAdherence(
     );
   }
   if (
-    hooksJsonStat?.isFile() === true &&
-    isToolkitSentinelFor(fs.readFileSync(hooksJson, 'utf-8'), 'json-field', CLAUDE_HOOKS_SOURCES)
+    hooksJsonStat?.file === true &&
+    isToolkitSentinelFor(
+      parseRepositorySentinel(fs.readFileSync(hooksJson, 'utf-8'), 'json-field'),
+      CLAUDE_HOOKS_SOURCES,
+    )
   ) {
     findings.push(
       hard(
@@ -630,14 +670,14 @@ export function validateEnvelopeAdherence(
 
   // Check minimum required artifacts for targets IN the envelope
   let legacyManifestMoveHinted = false;
-  for (const target of envelope) {
+  for (const target of config.targets) {
     const required = TARGET_MIN_REQUIRED[target];
     for (const artifact of required) {
-      if (!hasMinRequiredArtifact(pluginDir, target, artifact)) {
+      if (!hasMinRequiredArtifact(pluginDir, target, artifact, fs)) {
         const movesLegacyManifest =
           target === 'open-plugins' &&
           artifact === 'plugin.json' &&
-          fs.existsSync(path.join(pluginDir, LEGACY_OPEN_PLUGINS_MANIFEST));
+          repositoryPresence(fs.existsSync(path.join(pluginDir, LEGACY_OPEN_PLUGINS_MANIFEST)));
         if (movesLegacyManifest) legacyManifestMoveHinted = true;
         findings.push(
           hard(
@@ -656,13 +696,13 @@ export function validateEnvelopeAdherence(
     if (target === 'vercel') {
       const skillsDir = path.join(pluginDir, 'skills');
       let hasSkill = false;
-      if (fs.existsSync(skillsDir)) {
+      if (repositoryPresence(fs.existsSync(skillsDir))) {
         try {
-          const subdirs = fs.readdirSync(skillsDir, { withFileTypes: true });
+          const subdirs = repositoryListing(fs.readdirSync(skillsDir, { withFileTypes: true }));
           for (const dirent of subdirs) {
-            if (dirent.isDirectory()) {
-              const skillMd = path.join(skillsDir, dirent.name, 'SKILL.md');
-              if (fs.existsSync(skillMd)) {
+            if (repositoryDirent(dirent).directory) {
+              const skillMd = path.join(skillsDir, repositoryDirent(dirent).name, 'SKILL.md');
+              if (repositoryPresence(fs.existsSync(skillMd))) {
                 hasSkill = true;
                 break;
               }
@@ -687,7 +727,10 @@ export function validateEnvelopeAdherence(
 
   // A leftover pre-1.0 `.plugin/` directory is read by no target. It is advice rather than a
   // failure, and it is skipped when the missing-manifest finding above already says to move it.
-  if (!legacyManifestMoveHinted && fs.existsSync(path.join(pluginDir, LEGACY_OPEN_PLUGINS_DIR))) {
+  if (
+    !legacyManifestMoveHinted &&
+    repositoryPresence(fs.existsSync(path.join(pluginDir, LEGACY_OPEN_PLUGINS_DIR)))
+  ) {
     findings.push({
       severity: 'soft',
       code: 'envelope-adherence',
@@ -711,12 +754,13 @@ function sharedArtifactHint(
   pluginDir: string,
   file: string,
   anyOf: readonly TargetId[],
-  envelopeSet: ReadonlySet<TargetId>,
+  envelopeSet: ReadonlySet<string>,
+  fs: InvocationRepositoryFs,
 ): string {
   if (
     file === '.mcp.json' &&
     envelopeSet.has('open-plugins') &&
-    !fs.existsSync(path.join(pluginDir, 'mcp.json'))
+    !repositoryPresence(fs.existsSync(path.join(pluginDir, 'mcp.json')))
   ) {
     return `Open Plugins hosts read MCP configuration only from the plugin root's 'mcp.json'. Move '.mcp.json' to 'mcp.json', add "$schema": "${AGENT_PLUGINS_MCP_SCHEMA}", and give each server a 'type' (for example "stdio"), or add at least one of [${anyOf.join(', ')}] to the targets array in aipm.config.ts.`;
   }
@@ -724,10 +768,14 @@ function sharedArtifactHint(
 }
 
 /** Name mismatch between a root `plugin.json` (Open Plugins, or a Kiro power) and its directory. */
-function rootManifestNameFindings(pluginDir: string, expectedName: string): Finding[] {
+function rootManifestNameFindings(
+  pluginDir: string,
+  expectedName: string,
+  fs: InvocationRepositoryFs,
+): Finding[] {
   const manifestPath = path.join(pluginDir, 'plugin.json');
-  if (!fs.existsSync(manifestPath)) return [];
-  const manifest = tryReadJson(manifestPath);
+  if (!repositoryPresence(fs.existsSync(manifestPath))) return [];
+  const manifest = tryReadJson(manifestPath, fs);
   const parsed = z.object({ name: z.string().optional() }).loose().safeParse(manifest);
   if (!parsed.success || parsed.data.name === undefined || parsed.data.name === expectedName) {
     return [];
@@ -746,10 +794,11 @@ function rootManifestVersionFindings(
   pluginDir: string,
   pluginName: string,
   expectedVersion: string,
+  fs: InvocationRepositoryFs,
 ): Finding[] {
   const manifestPath = path.join(pluginDir, 'plugin.json');
-  if (!fs.existsSync(manifestPath)) return [];
-  const manifest = tryReadJson(manifestPath);
+  if (!repositoryPresence(fs.existsSync(manifestPath))) return [];
+  const manifest = tryReadJson(manifestPath, fs);
   const parsed = z.object({ version: z.string().optional() }).loose().safeParse(manifest);
   if (
     !parsed.success ||
@@ -781,17 +830,19 @@ function rootManifestVersionFindings(
  */
 export function validateNameConsistency(
   pluginDir: string,
-  envelope: readonly TargetId[],
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
 ): Finding[] {
+  requireRepositoryReader(fs);
   const findings: Finding[] = [];
   const expectedName = path.basename(pluginDir);
 
-  for (const target of envelope) {
+  for (const target of config.targets) {
     switch (target) {
       case 'claude': {
         const manifestPath = path.join(pluginDir, '.claude-plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ name: z.string().optional() }).loose().safeParse(manifest);
         if (!parsed.success || parsed.data.name === undefined) break;
         if (parsed.data.name !== expectedName) {
@@ -807,8 +858,8 @@ export function validateNameConsistency(
       }
       case 'codex': {
         const manifestPath = path.join(pluginDir, '.codex-plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ name: z.string().optional() }).loose().safeParse(manifest);
         if (!parsed.success || parsed.data.name === undefined) break;
         if (parsed.data.name !== expectedName) {
@@ -824,8 +875,8 @@ export function validateNameConsistency(
       }
       case 'cursor': {
         const manifestPath = path.join(pluginDir, '.cursor-plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ name: z.string().optional() }).loose().safeParse(manifest);
         if (!parsed.success || parsed.data.name === undefined) break;
         if (parsed.data.name !== expectedName) {
@@ -841,8 +892,8 @@ export function validateNameConsistency(
       }
       case 'gemini': {
         const manifestPath = path.join(pluginDir, 'gemini-extension.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ name: z.string() }).loose().safeParse(manifest);
         if (!parsed.success) break;
         if (parsed.data.name !== expectedName) {
@@ -859,15 +910,15 @@ export function validateNameConsistency(
       case 'kiro': {
         // A root `plugin.json` is the power's manifest when present; the open-plugins case checks
         // it, so it is checked here only when that target is not also declared.
-        if (fs.existsSync(path.join(pluginDir, 'plugin.json'))) {
-          if (!envelope.includes('open-plugins')) {
-            findings.push(...rootManifestNameFindings(pluginDir, expectedName));
+        if (repositoryPresence(fs.existsSync(path.join(pluginDir, 'plugin.json')))) {
+          if (!config.targets.includes('open-plugins')) {
+            findings.push(...rootManifestNameFindings(pluginDir, expectedName, fs));
           }
           break;
         }
         const powerMdPath = path.join(pluginDir, 'POWER.md');
-        if (!fs.existsSync(powerMdPath)) break;
-        const fm = tryParseFrontmatter(powerMdPath);
+        if (!repositoryPresence(fs.existsSync(powerMdPath))) break;
+        const fm = tryParseFrontmatter(powerMdPath, fs);
         const parsed = z.object({ name: z.string() }).loose().safeParse(fm);
         if (!parsed.success) break;
         if (parsed.data.name !== expectedName) {
@@ -882,7 +933,7 @@ export function validateNameConsistency(
         break;
       }
       case 'open-plugins': {
-        findings.push(...rootManifestNameFindings(pluginDir, expectedName));
+        findings.push(...rootManifestNameFindings(pluginDir, expectedName, fs));
         break;
       }
       case 'vercel': {
@@ -913,22 +964,22 @@ export function validateNameConsistency(
  *
  * Emits `version-consistency` findings, one per mismatched manifest.
  */
-export async function validateVersionConsistency(
+export function validateVersionConsistency(
   pluginDir: string,
-  envelope: readonly TargetId[],
-  configCache?: ConfigCache,
-): Promise<Finding[]> {
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
+): Finding[] {
+  requireRepositoryReader(fs);
   const findings: Finding[] = [];
   const pluginName = path.basename(pluginDir);
-  const config = await loadPluginConfig(pluginDir, configCache);
   const expectedVersion = config.version;
 
-  for (const target of envelope) {
+  for (const target of config.targets) {
     switch (target) {
       case 'claude': {
         const manifestPath = path.join(pluginDir, '.claude-plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ version: z.string().optional() }).loose().safeParse(manifest);
         if (!parsed.success || parsed.data.version === undefined) break;
         if (parsed.data.version !== expectedVersion) {
@@ -945,8 +996,8 @@ export async function validateVersionConsistency(
       }
       case 'codex': {
         const manifestPath = path.join(pluginDir, '.codex-plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ version: z.string().optional() }).loose().safeParse(manifest);
         if (!parsed.success || parsed.data.version === undefined) break;
         if (parsed.data.version !== expectedVersion) {
@@ -963,8 +1014,8 @@ export async function validateVersionConsistency(
       }
       case 'cursor': {
         const manifestPath = path.join(pluginDir, '.cursor-plugin/plugin.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ version: z.string().optional() }).loose().safeParse(manifest);
         if (!parsed.success || parsed.data.version === undefined) break;
         if (parsed.data.version !== expectedVersion) {
@@ -981,8 +1032,8 @@ export async function validateVersionConsistency(
       }
       case 'gemini': {
         const manifestPath = path.join(pluginDir, 'gemini-extension.json');
-        if (!fs.existsSync(manifestPath)) break;
-        const manifest = tryReadJson(manifestPath);
+        if (!repositoryPresence(fs.existsSync(manifestPath))) break;
+        const manifest = tryReadJson(manifestPath, fs);
         const parsed = z.object({ version: z.string().optional() }).loose().safeParse(manifest);
         if (!parsed.success || parsed.data.version === undefined) break;
         if (parsed.data.version !== expectedVersion) {
@@ -999,15 +1050,17 @@ export async function validateVersionConsistency(
       }
       case 'kiro': {
         // As for names: a root `plugin.json` is checked here only without the open-plugins target.
-        if (fs.existsSync(path.join(pluginDir, 'plugin.json'))) {
-          if (!envelope.includes('open-plugins')) {
-            findings.push(...rootManifestVersionFindings(pluginDir, pluginName, expectedVersion));
+        if (repositoryPresence(fs.existsSync(path.join(pluginDir, 'plugin.json')))) {
+          if (!config.targets.includes('open-plugins')) {
+            findings.push(
+              ...rootManifestVersionFindings(pluginDir, pluginName, expectedVersion, fs),
+            );
           }
           break;
         }
         const powerMdPath = path.join(pluginDir, 'POWER.md');
-        if (!fs.existsSync(powerMdPath)) break;
-        const fm = tryParseFrontmatter(powerMdPath);
+        if (!repositoryPresence(fs.existsSync(powerMdPath))) break;
+        const fm = tryParseFrontmatter(powerMdPath, fs);
         const parsed = z.object({ version: z.string() }).loose().safeParse(fm);
         if (!parsed.success) break;
         if (parsed.data.version !== expectedVersion) {
@@ -1023,7 +1076,7 @@ export async function validateVersionConsistency(
         break;
       }
       case 'open-plugins': {
-        findings.push(...rootManifestVersionFindings(pluginDir, pluginName, expectedVersion));
+        findings.push(...rootManifestVersionFindings(pluginDir, pluginName, expectedVersion, fs));
         break;
       }
       case 'vercel': {
@@ -1047,9 +1100,14 @@ export async function validateVersionConsistency(
  *
  * Emits `mcp-key-sync` findings.
  */
-export function validateMcpKeySync(pluginDir: string, envelope: readonly TargetId[]): Finding[] {
+export function validateMcpKeySync(
+  pluginDir: string,
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
+): Finding[] {
+  requireRepositoryReader(fs);
   const pluginName = path.basename(pluginDir);
-  const envelopeSet = new Set(envelope);
+  const envelopeSet = new Set(config.targets);
 
   const hasClaudeOrCursor = envelopeSet.has('claude') || envelopeSet.has('cursor');
   const hasKiro = envelopeSet.has('kiro');
@@ -1061,10 +1119,14 @@ export function validateMcpKeySync(pluginDir: string, envelope: readonly TargetI
   const kiroMcpPath = path.join(pluginDir, 'mcp.json');
 
   // If either file is missing, skip the sync check (adherence check handles missing files)
-  if (!fs.existsSync(claudeCursorMcpPath) || !fs.existsSync(kiroMcpPath)) return [];
+  if (
+    !repositoryPresence(fs.existsSync(claudeCursorMcpPath)) ||
+    !repositoryPresence(fs.existsSync(kiroMcpPath))
+  )
+    return [];
 
-  const claudeCursorRaw = tryReadJson(claudeCursorMcpPath);
-  const kiroRaw = tryReadJson(kiroMcpPath);
+  const claudeCursorRaw = tryReadJson(claudeCursorMcpPath, fs);
+  const kiroRaw = tryReadJson(kiroMcpPath, fs);
 
   const claudeCursorParsed = mcpConfigSchema.safeParse(claudeCursorRaw);
   const kiroParsed = mcpConfigSchema.safeParse(kiroRaw);
@@ -1175,11 +1237,13 @@ function extractCodexSource(raw: unknown, pluginName: string): SourceExtraction 
 export function validateMarketplaceRegistration(
   pluginDir: string,
   repoRoot: string,
-  envelope: readonly TargetId[],
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
 ): Finding[] {
+  requireRepositoryReader(fs);
   const findings: Finding[] = [];
   const pluginName = path.basename(pluginDir);
-  const envelopeSet = new Set(envelope);
+  const envelopeSet = new Set(config.targets);
 
   // The expected source is the plugin directory's path relative to the repo root (the location
   // hosts resolve `source` against). Default topology → `plugins/<name>`; an embedded marketplace
@@ -1194,7 +1258,7 @@ export function validateMarketplaceRegistration(
     const marketplacePath = path.join(repoRoot, ...marketplaceRel);
     const inEnvelope = envelopeSet.has(target);
 
-    if (!fs.existsSync(marketplacePath)) {
+    if (!repositoryPresence(fs.existsSync(marketplacePath))) {
       if (inEnvelope) {
         findings.push(
           hard(
@@ -1209,7 +1273,7 @@ export function validateMarketplaceRegistration(
       continue;
     }
 
-    const raw = tryReadJson(marketplacePath);
+    const raw = tryReadJson(marketplacePath, fs);
     const extraction = extractSource(raw, pluginName);
 
     if (extraction.status === 'parse-error') {
@@ -1283,13 +1347,15 @@ export function validateMarketplaceRegistration(
 export function validateCrossTarget(
   pluginDir: string,
   repoRoot: string,
-  envelope: readonly TargetId[],
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
 ): Finding[] {
+  requireRepositoryReader(fs);
   return [
-    ...validateEnvelopeAdherence(pluginDir, envelope),
-    ...validateNameConsistency(pluginDir, envelope),
-    ...validateMcpKeySync(pluginDir, envelope),
-    ...validateMarketplaceRegistration(pluginDir, repoRoot, envelope),
+    ...validateEnvelopeAdherence(pluginDir, config, fs),
+    ...validateNameConsistency(pluginDir, config, fs),
+    ...validateMcpKeySync(pluginDir, config, fs),
+    ...validateMarketplaceRegistration(pluginDir, repoRoot, config, fs),
   ];
 }
 
@@ -1298,19 +1364,19 @@ export function validateCrossTarget(
 // ---------------------------------------------------------------------------
 
 /**
- * Per-target schema/filesystem validators, keyed by target ID. Each runs the corresponding
- * target's `validate.ts` entry point and returns its findings (mostly `schema-invalid`). The
- * orchestrator dispatches only for targets in the envelope.
- */
-/**
  * Whether the Claude hooks file at `hooksPath` has a `.generated` sidecar this toolkit wrote. The
  * normalizer asks, because only the build knows which `hooks/hooks.json` it generated (§4.3).
  */
-function isGeneratedClaudeHooksFile(hooksPath: string): boolean {
+function isGeneratedClaudeHooksFile(hooksPath: string, fs: InvocationRepositoryFs): boolean {
   const sidecar = sidecarPath(hooksPath);
+  const stat = repositoryOptional(fs.statSync(sidecar, { throwIfNoEntry: false }));
   return (
-    fs.statSync(sidecar, { throwIfNoEntry: false })?.isFile() === true &&
-    isToolkitSentinelFor(fs.readFileSync(sidecar, 'utf-8'), 'sidecar', CLAUDE_HOOKS_SOURCES)
+    stat !== undefined &&
+    repositoryStat(stat).file &&
+    isToolkitSentinelFor(
+      parseRepositorySentinel(fs.readFileSync(sidecar, 'utf-8'), 'sidecar'),
+      CLAUDE_HOOKS_SOURCES,
+    )
   );
 }
 
@@ -1318,10 +1384,10 @@ function isGeneratedClaudeHooksFile(hooksPath: string): boolean {
  * Flag a toolkit `.generated` marker left beside a `hooks/hooks.json` that no longer exists. The
  * normalizer only asks about a hooks file that is there, so this leftover is checked here.
  */
-function validateStaleClaudeHooksMarker(pluginDir: string): Finding[] {
+function validateStaleClaudeHooksMarker(pluginDir: string, fs: InvocationRepositoryFs): Finding[] {
   const hooksPath = path.join(pluginDir, 'hooks', CLAUDE_HOOKS_FILENAME);
-  if (fs.lstatSync(hooksPath, { throwIfNoEntry: false }) !== undefined) return [];
-  if (!isGeneratedClaudeHooksFile(hooksPath)) return [];
+  if (repositoryOptional(fs.lstatSync(hooksPath)) !== undefined) return [];
+  if (!isGeneratedClaudeHooksFile(hooksPath, fs)) return [];
   return [
     {
       severity: 'hard',
@@ -1334,11 +1400,14 @@ function validateStaleClaudeHooksMarker(pluginDir: string): Finding[] {
 }
 
 /** @internal Per-target validators, shared with `runAddTarget`'s pre-write check. */
-export const TARGET_VALIDATORS: Record<TargetId, (pluginDir: string) => Finding[]> = {
-  claude: (pluginDir) => [
-    ...validateClaudePlugin(pluginDir, { isGeneratedHooksFile: isGeneratedClaudeHooksFile }),
-    ...validateStaleClaudeHooksMarker(pluginDir),
-  ],
+const TARGET_VALIDATORS: Record<
+  TargetId,
+  (pluginDir: string, fs: InvocationRepositoryFs) => Finding[]
+> = {
+  claude: (pluginDir, fs) =>
+    validateClaudePlugin(pluginDir, {
+      isGeneratedHooksFile: (hooksPath) => isGeneratedClaudeHooksFile(hooksPath, fs),
+    }),
   codex: validateCodexPlugin,
   cursor: validateCursorPlugin,
   gemini: validateGeminiPlugin,
@@ -1347,17 +1416,39 @@ export const TARGET_VALIDATORS: Record<TargetId, (pluginDir: string) => Finding[
   vercel: validateVercelPlugin,
 };
 
+export function validateTargetDirectory(
+  pluginDir: string,
+  target: TargetId,
+  fs: InvocationRepositoryFs = createValidationReader(),
+): Finding[] {
+  const findings = fs.runNormalizer(pluginDir, () => TARGET_VALIDATORS[target](pluginDir, fs));
+  if (target === 'claude') findings.push(...validateStaleClaudeHooksMarker(pluginDir, fs));
+  return findings;
+}
+
+export function validateTargetSchema(
+  target: TargetId,
+  pluginDir: string,
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
+): Finding[] {
+  requireRepositoryReader(fs);
+  return config.targets.includes(target) ? validateTargetDirectory(pluginDir, target, fs) : [];
+}
+
 /**
  * Run per-target schema validation for every target in the envelope (§10.1 step 2). Each
- * declared target's `validate.ts` validator is invoked; absent targets are skipped.
+ * declared target's normalizer validator is invoked; absent targets are skipped.
  */
 export function validatePerTargetSchemas(
   pluginDir: string,
-  envelope: readonly TargetId[],
+  config: ValidatedPluginConfig,
+  fs: InvocationRepositoryFs,
 ): Finding[] {
+  requireRepositoryReader(fs);
   const findings: Finding[] = [];
-  for (const target of envelope) {
-    findings.push(...TARGET_VALIDATORS[target](pluginDir));
+  for (const target of config.targets) {
+    findings.push(...validateTargetSchema(target, pluginDir, config, fs));
   }
   return findings;
 }
@@ -1402,17 +1493,32 @@ function freshnessFinding(
 export function checkFreshness(
   pluginDir: string,
   distDir: string,
-  envelope: readonly TargetId[],
+  config: ValidatedPluginConfig,
   ci: boolean,
+  fs: ObservingRepositoryFs,
 ): Finding[] {
+  requireObservingRepositoryReader(fs);
+  return checkPluginFreshness(pluginDir, distDir, config, ci, fs);
+}
+
+export function checkPluginFreshness(
+  pluginDir: string,
+  distDir: string,
+  config: ValidatedPluginConfig,
+  ci: boolean,
+  fs: InvocationRepositoryFs,
+): Finding[] {
+  requireRepositoryReader(fs);
+
   const findings: Finding[] = [];
   const pluginName = path.basename(pluginDir);
 
   // ── In-plugin hook JSONs ──────────────────────────────────────────────────
   let hookArtifacts: ReturnType<typeof computePluginHookArtifacts>;
   try {
-    hookArtifacts = computePluginHookArtifacts(pluginDir, envelope);
+    hookArtifacts = computePluginHookArtifacts(pluginDir, config, fs);
   } catch (err) {
+    if (isNormalizerError(fs, err)) throw err;
     // A malformed hooks source means the transform can't run — surface as freshness drift.
     const message = err instanceof Error ? err.message : String(err);
     return [
@@ -1427,7 +1533,7 @@ export function checkFreshness(
 
   for (const artifact of hookArtifacts) {
     const rel = path.relative(pluginDir, artifact.absPath);
-    if (!fs.existsSync(artifact.absPath)) {
+    if (!repositoryPresence(fs.existsSync(artifact.absPath))) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1442,11 +1548,7 @@ export function checkFreshness(
     // Compare modulo the generator-version stamp (§4.3.1): a differently-versioned but
     // content-identical artifact is NOT stale — version safety is the build downgrade guard's job,
     // not freshness's. Content, source, or structural drift still differs after normalization.
-    const mode = artifact.sentinelMode;
-    if (
-      withoutGeneratorVersion(onDisk, mode) !==
-      withoutGeneratorVersion(artifact.expectedContent, mode)
-    ) {
+    if (!generatedArtifactMatches(onDisk, artifact.expectedContent, artifact.sentinelMode)) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1459,17 +1561,17 @@ export function checkFreshness(
   }
 
   // ── dist/** bundle trees (byte-parity via regeneration) ───────────────────
-  for (const bundle of computeDistBundles(pluginDir, distDir, envelope)) {
+  for (const bundle of computeDistBundles(pluginDir, distDir, config)) {
     let tempDir: string | undefined;
     try {
-      tempDir = regenerateBundleToTemp(bundle);
-      const drift = compareTrees(bundle.destDir, tempDir);
+      tempDir = regenerateBundleToTemp(bundle, fs);
+      const drift = compareTrees(bundle.destDir, tempDir, fs);
       for (const rel of drift) {
         const distRel = path.relative(distDir, path.join(bundle.destDir, rel));
         // A drifted path that isn't on disk at all was never built (e.g. first build hasn't run
         // yet) — report it as `missing`, not `stale`, so the user isn't told a nonexistent file
         // "differs" from expected output (issue #97).
-        if (!fs.existsSync(path.join(bundle.destDir, rel))) {
+        if (!repositoryPresence(fs.existsSync(path.join(bundle.destDir, rel)))) {
           findings.push(
             freshnessFinding(
               ci,
@@ -1490,7 +1592,7 @@ export function checkFreshness(
         );
       }
     } finally {
-      if (tempDir !== undefined && fs.existsSync(tempDir)) {
+      if (tempDir !== undefined && repositoryPresence(fs.existsSync(tempDir))) {
         fs.rmSync(tempDir, { recursive: true });
       }
     }
@@ -1509,26 +1611,29 @@ export function checkFreshness(
  * `freshness` finding — this is what subsumes the source-correctness half of
  * `validateMarketplaceRegistration` (a wrong `source` is now stale, not a separate finding).
  *
- * Generation logic is shared with `runBuild` via `collectRegistryPlugins`/`computeRegistryArtifacts`
+ * Generation logic is shared with `runBuild` via `loadRegistryPlugins`/`computeRegistryArtifacts`
  * so the build output and the freshness oracle cannot drift. Findings are repo-scoped (no `plugin`).
  */
 export async function checkRegistryFreshness(
   repoRoot: string,
-  pluginDirs: readonly string[],
-  workspace: AipmWorkspace,
+  discovery: Discovery,
+  workspace: ValidatedWorkspaceConfig,
   ci: boolean,
-  cache?: ConfigCache,
+  fs: InvocationRepositoryFs,
 ): Promise<Finding[]> {
-  let expected: RegistryArtifact[];
+  requireRepositoryReader(fs);
+
+  let expected: ReturnType<typeof vendorRegistryArtifacts>;
   try {
-    const registryPlugins = await collectRegistryPlugins(repoRoot, pluginDirs, cache);
+    const registryPlugins = await loadRegistryPlugins(discovery, repoRoot, fs);
     // Repo-root registries (open-plugins) are collision-guarded and freshness-checked via the
     // generated-root sidecar path (checkRootArtifactFreshness); exclude them here so their
     // missing/stale/orphan state is reported once, not double-counted.
-    expected = computeRegistryArtifacts(repoRoot, registryPlugins, workspace).filter(
-      (r) => !isRootRegistryTarget(r.target),
+    expected = vendorRegistryArtifacts(
+      computeRegistryArtifacts(repoRoot, registryPlugins, workspace),
     );
   } catch (err) {
+    rethrowRepositoryInternalError(err);
     // A plugin config that won't load is reported per-plugin as envelope-invalid elsewhere; here
     // we surface the inability to compute the registry oracle as repo-scoped freshness drift.
     const message = err instanceof Error ? err.message : String(err);
@@ -1545,7 +1650,7 @@ export async function checkRegistryFreshness(
   const findings: Finding[] = [];
   for (const registry of expected) {
     const rel = path.relative(repoRoot, registry.absPath);
-    if (!fs.existsSync(registry.absPath)) {
+    if (!repositoryPresence(fs.existsSync(registry.absPath))) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1557,7 +1662,7 @@ export async function checkRegistryFreshness(
       continue;
     }
     const onDisk = fs.readFileSync(registry.absPath, 'utf-8');
-    if (onDisk !== registry.expectedContent) {
+    if (repositoryText(onDisk) !== registry.expectedContent) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1574,7 +1679,7 @@ export async function checkRegistryFreshness(
   // but isn't expected — `aipm build` removes these, so its presence means the tree is stale.
   const expectedPaths = new Set(expected.map((r) => r.absPath));
   for (const orphan of managedVendorRegistryPaths(repoRoot)) {
-    if (!expectedPaths.has(orphan) && fs.existsSync(orphan)) {
+    if (!expectedPaths.has(orphan) && repositoryPresence(fs.existsSync(orphan))) {
       const rel = path.relative(repoRoot, orphan);
       findings.push(
         freshnessFinding(
@@ -1613,30 +1718,33 @@ export async function checkRegistryFreshness(
  */
 export async function checkRootArtifactFreshness(
   repoRoot: string,
-  pluginDirs: readonly string[],
-  workspace: AipmWorkspace,
+  discovery: Discovery,
+  workspace: ValidatedWorkspaceConfig,
   ci: boolean,
   skipFreshness: boolean,
-  cache?: ConfigCache,
+  fs: InvocationRepositoryFs,
 ): Promise<Finding[]> {
+  requireRepositoryReader(fs);
+
   let root: ReturnType<typeof computeRootArtifacts>;
   try {
-    const plugins = await collectRegistryPlugins(repoRoot, pluginDirs, cache);
+    const plugins = await loadRegistryPlugins(discovery, repoRoot, fs);
     // Merge the repo-root registries (open-plugins) into the root-artifact set so ONE collision
     // guard, sidecar tracked-set, and orphan sweep cover every repo-root file the toolkit owns
     // (OP-D5/VT-4, option (a)). A foreign root marketplace.json therefore raises
     // `root-artifact-collision` and is never overwritten or orphan-removed.
-    const rootRegistries = computeRegistryArtifacts(repoRoot, plugins, workspace).filter((r) =>
-      isRootRegistryTarget(r.target),
-    );
+    const rootRegistries = computeRegistryArtifacts(repoRoot, plugins, workspace);
     root = mergeRootArtifacts(
-      computeRootArtifacts(repoRoot, plugins, workspace),
-      rootRegistryArtifactFiles(repoRoot, rootRegistries),
+      computeRootArtifacts(repoRoot, plugins, workspace, fs),
+      repoRoot,
+      rootRegistries,
     );
   } catch (err) {
+    rethrowRepositoryInternalError(err);
     // A plugin config that won't load is reported per-plugin as envelope-invalid elsewhere; only
     // surface the inability to compute the root oracle as freshness drift when freshness is checked.
     if (skipFreshness) return [];
+    if (isNormalizerError(fs, err) || isRepositoryWriteError(fs, err)) throw err;
     const message = err instanceof Error ? err.message : String(err);
     return [
       freshnessFinding(
@@ -1656,8 +1764,8 @@ export async function checkRootArtifactFreshness(
 
   // 2. Collision findings against the committed sidecar's tracked set (build's safety guard 3).
   // Also surfaced regardless of `skipFreshness` — a collision is a structural refusal, not drift.
-  const priorTracked = readRootManifestPaths(repoRoot);
-  const collisions = detectRootCollisions(repoRoot, root, priorTracked);
+  const prior = readRootOwnership(repoRoot, fs);
+  const collisions = detectRootCollisions(repoRoot, root, prior, fs);
   const { collidedOwners } = collisions;
   findings.push(...collisions.findings);
 
@@ -1672,7 +1780,7 @@ export async function checkRootArtifactFreshness(
     const rel = file.relPath;
     expectedTracked.push(rel);
     const abs = path.join(repoRoot, ...rel.split('/'));
-    if (!fs.existsSync(abs)) {
+    if (!repositoryPresence(fs.existsSync(abs))) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1684,7 +1792,10 @@ export async function checkRootArtifactFreshness(
       continue;
     }
     const onDisk = fs.readFileSync(abs);
-    if (!onDisk.equals(file.content)) {
+    const matches = Buffer.isBuffer(file.content)
+      ? repositoryBytesMatchArtifact(onDisk, file.content)
+      : repositoryBytesEqual(onDisk, file.content);
+    if (!matches) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1699,10 +1810,10 @@ export async function checkRootArtifactFreshness(
   // 3b. Orphans: any path the committed sidecar recorded that build would no longer write but which
   // still sits on disk. `aipm build` removes these, so their presence means the tree is stale.
   const expectedSet = new Set(expectedTracked);
-  for (const rel of priorTracked) {
+  for (const rel of prior) {
     if (expectedSet.has(rel)) continue;
     const abs = path.join(repoRoot, ...rel.split('/'));
-    if (fs.existsSync(abs)) {
+    if (repositoryPresence(fs.existsSync(abs))) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1719,7 +1830,7 @@ export async function checkRootArtifactFreshness(
   // AND no sidecar exists, the expected state is "no sidecar" — only flag a stale/missing sidecar
   // when one is expected (non-empty tracked set) or one already exists on disk.
   const manifestAbs = rootManifestPath(repoRoot);
-  const manifestExists = fs.existsSync(manifestAbs);
+  const manifestExists = repositoryPresence(fs.existsSync(manifestAbs));
   if (expectedTracked.length > 0 || manifestExists) {
     const expectedManifest = serializeRootManifest(expectedTracked);
     if (!manifestExists) {
@@ -1731,7 +1842,7 @@ export async function checkRootArtifactFreshness(
           'run `aipm build` to generate it.',
         ),
       );
-    } else if (fs.readFileSync(manifestAbs, 'utf-8') !== expectedManifest) {
+    } else if (repositoryText(fs.readFileSync(manifestAbs, 'utf-8')) !== expectedManifest) {
       findings.push(
         freshnessFinding(
           ci,
@@ -1750,9 +1861,13 @@ export async function checkRootArtifactFreshness(
  * Compare two directory trees and return the relative paths that differ (present in only one
  * side, or present in both with differing bytes). An empty result means the trees are identical.
  */
-function compareTrees(actualDir: string, expectedDir: string): string[] {
-  const actual = new Set(collectFilesRelative(actualDir));
-  const expected = new Set(collectFilesRelative(expectedDir));
+function compareTrees(
+  actualDir: string,
+  expectedDir: string,
+  fs: InvocationRepositoryFs,
+): string[] {
+  const actual = new Set(repositoryListing(fs.listFilesRelative(actualDir)));
+  const expected = new Set(repositoryListing(fs.listFilesRelative(expectedDir)));
   const drift = new Set<string>();
 
   for (const rel of actual) {
@@ -1762,7 +1877,7 @@ function compareTrees(actualDir: string, expectedDir: string): string[] {
     }
     const a = fs.readFileSync(path.join(actualDir, rel));
     const b = fs.readFileSync(path.join(expectedDir, rel));
-    if (!a.equals(b)) drift.add(rel);
+    if (!repositoryBytesEqual(a, b)) drift.add(rel);
   }
   for (const rel of expected) {
     if (!actual.has(rel)) drift.add(rel);
@@ -1775,13 +1890,28 @@ function compareTrees(actualDir: string, expectedDir: string): string[] {
 // runValidate — the validate orchestrator (§5.3, §10.1, §10.3)
 // ---------------------------------------------------------------------------
 
+/** Let independent rules run when an observed read prevented one rule from completing. */
+async function checkRule<Context extends InternalRuleContext>(
+  rule: InternalRule<Context>,
+  ctx: Context,
+): Promise<Diagnostic[]> {
+  try {
+    return await rule.check(ctx);
+  } catch (error) {
+    if (isNormalizerError(ctx.fs, error) || !continueAfterRepositoryReadError(ctx.fs, error)) {
+      throw error;
+    }
+    return [];
+  }
+}
+
 /**
  * Validate one plugin or every plugin under a repo root (§5.3). Runs the validators in the order
  * mandated by §10.1 / §10.3:
  *
  *   1. Envelope load + shape validation. A load/shape failure emits `envelope-invalid` and
  *      **skips all further checks for that plugin** (no point validating an undeclared target).
- *   2. Per-target schema validation (each declared target's `validate.ts`). Schema errors
+ *   2. Per-target schema validation (the normalizer's validator for each declared target). Schema errors
  *      **block cross-target checks** for that plugin (§10.3).
  *   3. Envelope adherence.
  *   4. Cross-target consistency (only when the envelope has more than one target and no blocking
@@ -1795,10 +1925,28 @@ function compareTrees(actualDir: string, expectedDir: string): string[] {
  * @param opts - Validate options. `ci` controls freshness severity (default: local/soft).
  * @returns The combined validation result.
  */
-export async function runValidate(
+export function runValidate(
   targetPath: string,
   opts?: ValidateOptions & { ci?: boolean },
 ): Promise<ValidationResult> {
+  return runValidationPhase(targetPath, createValidationReader(), opts);
+}
+
+export function runValidateWithReader(
+  targetPath: string,
+  fs: ObservingRepositoryFs,
+  opts?: ValidateOptions & { ci?: boolean },
+): Promise<ValidationResult> {
+  requireObservingRepositoryReader(fs);
+  return runValidationPhase(targetPath, fs, opts);
+}
+
+export async function runValidationPhase(
+  targetPath: string,
+  fs: InvocationRepositoryFs,
+  opts?: ValidateOptions & { ci?: boolean },
+): Promise<ValidationResult> {
+  requireRepositoryReader(fs);
   const ci = opts?.ci ?? false;
   const skipFreshness = opts?.skipFreshness ?? false;
 
@@ -1808,7 +1956,7 @@ export async function runValidate(
   // the thrown error escape the validator.
   let discovery;
   try {
-    discovery = await discoverPlugins(targetPath);
+    discovery = await discoverPlugins(targetPath, fs);
   } catch (err) {
     if (err instanceof ConfigLoadError) {
       return {
@@ -1821,18 +1969,14 @@ export async function runValidate(
   const { repoRoot, distDir, pluginDirs } = discovery;
   const findings: Finding[] = [];
 
-  // One per-invocation config memo so each plugin's aipm.config.ts is transpiled once — reused by
-  // the main loop below and the repo-level registry freshness step (see ConfigCache).
-  const configCache = createConfigCache();
-
   // Registry generation is opt-in via `aipm.workspace.ts`. When present, the marketplace registries
   // are GENERATED, so their correctness is enforced by the repo-level freshness check below and the
   // per-plugin `validateMarketplaceRegistration` is SKIPPED (it would otherwise double-report). When
   // absent, the historical hand-authored-registry path runs unchanged. An invalid workspace config
   // surfaces as a single repo-scoped finding (parallel to `repo-config-invalid`).
-  let workspace: AipmWorkspace | undefined;
+  let workspace: ValidatedWorkspaceConfig | undefined;
   try {
-    workspace = await loadWorkspaceConfig(repoRoot);
+    workspace = await loadWorkspaceConfig(repoRoot, fs);
   } catch (err) {
     if (err instanceof ConfigLoadError) {
       return {
@@ -1848,10 +1992,9 @@ export async function runValidate(
     const pluginName = path.basename(pluginDir);
 
     // ── 1. Envelope load + shape validation ─────────────────────────────────
-    let envelope: readonly TargetId[];
+    let config: ValidatedPluginConfig;
     try {
-      const config = await loadPluginConfig(pluginDir, configCache);
-      envelope = config.targets;
+      config = await loadPluginConfig(pluginDir, fs);
     } catch (err) {
       // Distinguish "no/invalid config" (envelope-invalid) from unexpected errors. Either way,
       // the envelope is unusable, so we skip every downstream check for this plugin.
@@ -1874,16 +2017,16 @@ export async function runValidate(
       pluginDir,
       repoRoot,
       distDir,
-      envelope,
+      config,
       allPluginDirs: pluginDirs,
-      workspace,
+      workspaceConfig: workspace,
       ci,
       skipFreshness,
-      configCache,
+      fs,
     });
 
     // ── 2. Per-target schema validation ─────────────────────────────────────
-    const schemaFindings = (await targetSchemaRule.check(ctx)).map((d) =>
+    const schemaFindings = (await checkRule(targetSchemaRule, ctx)).map((d) =>
       diagnosticToFinding(d, ci),
     );
     findings.push(...schemaFindings);
@@ -1891,36 +2034,42 @@ export async function runValidate(
 
     // ── 3. Envelope adherence ───────────────────────────────────────────────
     findings.push(
-      ...(await envelopeAdherenceRule.check(ctx)).map((d) => diagnosticToFinding(d, ci)),
+      ...(await checkRule(envelopeAdherenceRule, ctx)).map((d) => diagnosticToFinding(d, ci)),
     );
 
     // ── 3b. Frontmatter validity ────────────────────────────────────────────
     // Host-agnostic: invalid YAML frontmatter loads on lenient hosts (Claude) but fails on
     // strict ones (Codex). Runs for every plugin regardless of target envelope.
     findings.push(
-      ...(await frontmatterParsesRule.check(ctx)).map((d) => diagnosticToFinding(d, ci)),
+      ...(await checkRule(frontmatterParsesRule, ctx)).map((d) => diagnosticToFinding(d, ci)),
     );
 
     // ── 4. Cross-target consistency (§10.1 step 4: multi-target only; §10.3: schema blocks) ──
-    if (envelope.length > 1 && !hasBlockingSchemaError) {
+    if (config.targets.length > 1 && !hasBlockingSchemaError) {
       findings.push(
-        ...(await nameConsistencyRule.check(ctx)).map((d) => diagnosticToFinding(d, ci)),
+        ...(await checkRule(nameConsistencyRule, ctx)).map((d) => diagnosticToFinding(d, ci)),
       );
       findings.push(
-        ...(await versionConsistencyRule.check(ctx)).map((d) => diagnosticToFinding(d, ci)),
+        ...(await checkRule(versionConsistencyRule, ctx)).map((d) => diagnosticToFinding(d, ci)),
       );
-      findings.push(...(await mcpKeySyncRule.check(ctx)).map((d) => diagnosticToFinding(d, ci)));
+      findings.push(
+        ...(await checkRule(mcpKeySyncRule, ctx)).map((d) => diagnosticToFinding(d, ci)),
+      );
       // When registries are generated, their correctness is enforced by freshness below — skip the
       // hand-authored-registry check to avoid double findings (design spec, locked decision 2).
       if (!generatesRegistries) {
         findings.push(
-          ...(await marketplaceRegistrationRule.check(ctx)).map((d) => diagnosticToFinding(d, ci)),
+          ...(await checkRule(marketplaceRegistrationRule, ctx)).map((d) =>
+            diagnosticToFinding(d, ci),
+          ),
         );
       }
     }
 
     // ── 5. Freshness ─────────────────────────────────────────────────────────
-    findings.push(...(await pluginFreshnessRule.check(ctx)).map((d) => diagnosticToFinding(d, ci)));
+    findings.push(
+      ...(await checkRule(pluginFreshnessRule, ctx)).map((d) => diagnosticToFinding(d, ci)),
+    );
   }
 
   // ── 6. Repo-level default/placeholder marketplace-name check (always SOFT) ──
@@ -1937,13 +2086,13 @@ export async function runValidate(
       distDir,
       envelope: [],
       allPluginDirs: pluginDirs,
-      workspace,
+      workspaceConfig: workspace,
       ci,
       skipFreshness,
-      configCache,
+      fs,
     });
     findings.push(
-      ...(await defaultMarketplaceNameRule.check(repoLevelCtx)).map((d) =>
+      ...(await checkRule(defaultMarketplaceNameRule, repoLevelCtx)).map((d) =>
         diagnosticToFinding(d, ci),
       ),
     );
@@ -1964,27 +2113,28 @@ export async function runValidate(
     // config cache) rather than re-discovering and reloading. Single-plugin input needs a
     // repo-wide re-scan so the oracle stays repo-complete.
     const isRepoRoot = path.resolve(targetPath) === repoRoot;
-    const allPluginDirs = isRepoRoot ? pluginDirs : (await discoverPlugins(repoRoot)).pluginDirs;
+    const registryDiscovery = isRepoRoot ? discovery : await discoverPlugins(repoRoot, fs);
     const repoScopedCtx = createRuleContext({
       pluginDir: repoRoot,
       repoRoot,
       distDir,
       envelope: [],
-      allPluginDirs,
-      workspace,
+      allPluginDirs: registryDiscovery.pluginDirs,
+      registryDiscovery,
+      workspaceConfig: workspace,
       ci,
       skipFreshness,
-      configCache,
+      fs,
     });
     if (!skipFreshness) {
       findings.push(
-        ...(await registryFreshnessRule.check(repoScopedCtx)).map((d) =>
+        ...(await checkRule(registryFreshnessRule, repoScopedCtx)).map((d) =>
           diagnosticToFinding(d, ci),
         ),
       );
     }
     findings.push(
-      ...(await rootArtifactFreshnessRule.check(repoScopedCtx)).map((d) =>
+      ...(await checkRule(rootArtifactFreshnessRule, repoScopedCtx)).map((d) =>
         diagnosticToFinding(d, ci),
       ),
     );
@@ -2005,12 +2155,12 @@ export async function runValidate(
       distDir,
       envelope: [],
       allPluginDirs: pluginDirs,
-      workspace,
+      workspaceConfig: workspace,
       ci,
       skipFreshness,
-      configCache,
+      fs,
     });
-    for (const diagnostic of await unpublishedSkillInstallableRule.check(boundaryCtx)) {
+    for (const diagnostic of await checkRule(unpublishedSkillInstallableRule, boundaryCtx)) {
       // `Finding.plugin` means "the plugin this finding is about". An unpublished skill belongs to
       // no plugin, so the field is left unset rather than carrying the diagnostic's file path; the
       // message already names the file.

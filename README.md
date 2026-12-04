@@ -31,6 +31,26 @@ Then ask your agent to _"add AI plugin marketplace support to this repo"_ and th
 | [`@ai-plugin-marketplace/core`](./packages/core) | Build pipeline, validation, scaffolding. Programmatic API. |
 | [`@ai-plugin-marketplace/cli`](./packages/cli)   | `aipm` binary. Thin wrapper around `core`.                 |
 
+For programmatic builds that need both per-plugin results and standalone validation findings, use
+`buildWithOutcome()`. The invocation’s reader covers core’s own repository reads, including
+top-level config lookups. It checks negative presence results for lookup errors and reports failed
+reads as hard, plugin-free `freshness-io` findings.
+
+The normalizer’s internal reads and error handling, subprocess reads, and config-loader reads are
+outside the reader’s scope. As on main, the normalizer may treat a failed read as absence or
+return a schema finding, such as the soft finding for an unreadable Open Plugins `mcp.json`.
+With `failFast` enabled, `buildWithOutcome()` preserves the original rejection from `build()`.
+Observed failures tolerated by post-build validation still produce hard, plugin-free
+`freshness-io` findings, including a failed repo-root bundle temp directory creation followed by
+successful standalone validation. Standalone validation failures, including escaped normalizer
+exceptions, return completed build results with a hard, plugin-free finding naming the path and
+`validation.passed: false` in either mode.
+
+Compiled parity covers main’s Open Plugins root `plugin.json` requirement and Kiro’s migration
+advisory for a legacy `POWER.md`. Legacy `validate()` now removes its temporary bundle
+directory when freshness regeneration throws. Main leaves the partial directory. See
+[core operations](./packages/core/README.md#operations) for the full contract.
+
 Plugin authors depend only on `@ai-plugin-marketplace/cli`. The consumer flow:
 
 ```sh

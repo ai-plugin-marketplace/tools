@@ -38,6 +38,27 @@ pnpm add -D @ai-plugin-marketplace/cli
 | `aipm add-target <plugin> <target>` | Scaffold target-specific files for an existing plugin                                                                                               |
 | `aipm list-targets`                 | List target IDs this toolkit version knows about                                                                                                    |
 
+### Plugin names
+
+The CLI accepts plugin names for `build`, `validate`, `lint`, `add-target`, and
+`check-support`. Plugin name lookup runs only when the original command reports its
+plugin-not-found diagnostic for a bare name. The core API continues to take paths.
+
+The CLI runs `git rev-parse --show-toplevel` with the caller’s environment and
+a one-second deadline. It walks from the working directory to that top level
+and uses the first directory with `aipm.repo.ts`, `aipm.workspace.ts`, or a
+`plugins/` directory. It reads `pluginsRoot` with core’s repo config loader
+(default `plugins/`) and checks exactly `<pluginsRoot>/<name>`, with the name as
+given. If marketplace discovery recognizes the candidate as a plugin, the
+command calls the same core operation with that explicit path. If Git cannot
+identify a worktree in time or lookup fails, the command reports the original
+error.
+
+Lookup adds one repo config load before the command runs with the selected
+path. When `aipm.repo.ts` is present, its evaluation and imports can emit Node
+runtime diagnostics, including loader debug output, warnings, and deprecations
+under the caller’s Node settings.
+
 ### Flags
 
 | Flag                           | Applies to           | Description                                                                                                             |

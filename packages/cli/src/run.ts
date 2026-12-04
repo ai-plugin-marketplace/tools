@@ -152,6 +152,37 @@ function resolvePluginDir(arg: string): string {
   return path.join(process.cwd(), 'plugins', arg);
 }
 
+async function withPluginName<T>(
+  name: string,
+  target: string,
+  missingMessage: string,
+  operation: (target: string) => Promise<T>,
+): Promise<{ result: T; selected?: string }> {
+  try {
+    return { result: await operation(target) };
+  } catch (error) {
+    if (
+      name === '' ||
+      name === '.' ||
+      name === '..' ||
+      path.basename(name) !== name ||
+      !(error instanceof Error) ||
+      Object.getPrototypeOf(error) !== Error.prototype ||
+      error.message !== missingMessage ||
+      'code' in error ||
+      'cause' in error
+    ) {
+      throw error;
+    }
+    const selected = await import('./plugin-name.js').then(
+      ({ findNamedPlugin }) => findNamedPlugin(name),
+      () => undefined,
+    );
+    if (selected === undefined) throw error;
+    return { result: await operation(selected), selected };
+  }
+}
+
 /** Format a single finding as `[plugin] code (severity): message`, with an indented hint line. */
 function formatFinding(f: Finding): string {
   const scope = f.plugin !== undefined ? `[${f.plugin}] ` : '';
@@ -300,8 +331,13 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         const forceDowngrade = rest.includes('--force-downgrade');
         // Resolve the target from the first non-flag positional so `aipm build --force-downgrade`
         // does not mistake the flag for a path.
-        const target = rest.find((a) => !a.startsWith('-')) ?? process.cwd();
-        const results = await build(target, { forceDowngrade });
+        const argument = rest.find((a) => !a.startsWith('-')) ?? process.cwd();
+        const { result: results, selected } = await withPluginName(
+          argument,
+          argument,
+          `Path '${argument}' does not exist.`,
+          (target) => build(target, { forceDowngrade }),
+        );
         const artifactCount = results.reduce((n, r) => n + r.artifacts.length, 0);
         // §5.4: build runs validate before reporting success. The success summary is written
         // only when validate passes — printing it unconditionally would put a "Built N
@@ -309,7 +345,7 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         // thinking the run succeeded (issue #97).
         // The published-surface boundary check is left to `aipm validate`: an unmarked contributor
         // skill elsewhere in the repo is not a reason for a build to fail.
-        const result = await validate(target, { skipPublishedSurfaceBoundary: true });
+        const result = await validate(selected ?? argument, { skipPublishedSurfaceBoundary: true });
         if (result.passed) {
           out.write(
             `Built ${String(results.length)} plugin(s), ${String(artifactCount)} artifact(s).\n`,
@@ -321,7 +357,12 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
 
       case 'validate': {
         const target = rest[0] ?? process.cwd();
-        const result = await validate(target);
+        const { result } = await withPluginName(
+          target,
+          target,
+          `Path '${target}' does not exist.`,
+          validate,
+        );
         const passed = reportValidation(result, out);
         return passed ? 0 : 1;
       }
@@ -397,7 +438,12 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
         const target =
           rest.find((arg, i) => !arg.startsWith('-') && !consumed.has(i)) ?? process.cwd();
 
-        const result = await lint(target);
+        const { result } = await withPluginName(
+          target,
+          target,
+          `Path '${target}' does not exist.`,
+          lint,
+        );
         // L-D6: an unrecognized --rule ruleId (typo) is itself a warn diagnostic, checked against
         // both this run's diagnostics and the full registry — see the function's doc comment for
         // why it must run against result.diagnostics BEFORE applyRuleSeverityOverrides.
@@ -447,7 +493,13 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           err.write("aipm: 'check-support' requires a <plugin> argument.\n");
           return 2;
         }
-        const report = await checkSupport(resolvePluginDir(plugin));
+        const pluginDir = resolvePluginDir(plugin);
+        const { result: report } = await withPluginName(
+          plugin,
+          pluginDir,
+          `Plugin directory does not exist: ${pluginDir}`,
+          checkSupport,
+        );
         reportSupport(report, out);
         return 0;
       }
@@ -464,8 +516,14 @@ export async function run(argv: readonly string[], opts: RunOptions = {}): Promi
           err.write(`aipm: unknown target '${target}'. Known: ${known.join(', ')}.\n`);
           return 2;
         }
-        const outcome = await addTarget(resolvePluginDir(plugin), target as TargetId);
-        reportAddTarget(outcome, plugin, out);
+        const pluginDir = resolvePluginDir(plugin);
+        const { result: outcome, selected } = await withPluginName(
+          plugin,
+          pluginDir,
+          `Plugin directory does not exist: ${pluginDir}`,
+          (pluginDir) => addTarget(pluginDir, target as TargetId),
+        );
+        reportAddTarget(outcome, selected ?? plugin, out);
         return 0;
       }
 
